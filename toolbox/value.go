@@ -1,0 +1,281 @@
+package toolbox
+
+import (
+	"math/rand"
+	"slices"
+)
+
+type OpType int
+
+const (
+	OpUnknown OpType = iota
+	OpConcrete
+	OpAdd
+	OpDenseLayer
+	OpReLU
+)
+
+type Value struct {
+	ID int
+	Op OpType
+
+	// The inputs of this node.
+	X []*Value
+
+	// The output of this node, filled out during forward evaluation
+	Y  *AF32
+	YT *AF32 // Transpose, calculated during forward evaluation
+
+	// Scratch value filled out during forward computation, to save the gradient
+	// of the output with respect to each input.  Not used by all operation
+	// types.
+	DYDX []*AF32
+
+	// Gradient of loss with respect to output, filled out during
+	// backpropagation.
+	DJDY  *AF32
+	DJDYT *AF32 // Transpose, calculated during for efficiency
+}
+
+func Concrete(y *AF32) *Value {
+	yT := AF32CopyShape(y)
+	AF32Transpose(y, yT)
+
+	return &Value{
+		Op:   OpConcrete,
+		Y:    y,
+		YT:   yT,
+		DJDY: AF32CopyShape(yT),
+	}
+}
+
+func Add(a, b *Value) *Value {
+	if !slices.Equal(a.Y.Shape, b.Y.Shape) {
+		panic("a.Output.Shape != b.Output.Shape")
+	}
+
+	y := AF32CopyShape(a.Y)
+	yT := AF32CopyShape(a.Y)
+	AF32Transpose(a.Y, yT)
+
+	return &Value{
+		Op:   OpAdd,
+		X:    []*Value{a, b},
+		Y:    y,
+		YT:   yT,
+		DJDY: MakeAF32(a.Y.Shape...),
+	}
+}
+
+// DenseLayer is a helper construct an OpDenseLayer node.  It has good
+// initialization for weights.
+//   - w (outputSize, inputSize)
+//   - x (batchSize, inputSize)
+//   - b (outputSize)
+//
+// Result has shape (batchSize, outputSize)
+func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/, *Value /*w*/, *Value /*b*/) {
+	w := Concrete(MakeAF32(outputSize, inputSize))
+	for i := 0; i < outputSize; i++ {
+		for j := 0; j < inputSize; j++ {
+			// Magical weight initialization copied from keras.
+			w.Y.Set2(i, j, float32(r.NormFloat64())*0.1)
+		}
+	}
+
+	b := Concrete(MakeAF32(outputSize))
+	for i := 0; i < outputSize; i++ {
+		b.Y.Set1(i, 0.1)
+	}
+
+	v := &Value{
+		Op: OpDenseLayer,
+		X:  []*Value{w, x, b},
+		Y:  MakeAF32(x.Y.Shape[0], w.Y.Shape[1]),
+		YT: MakeAF32(w.Y.Shape[1], x.Y.Shape[0]),
+	}
+
+	return v, w, b
+}
+
+func ReLUValue(x *Value) *Value {
+	return &Value{
+		Op:   OpReLU,
+		X:    []*Value{x},
+		DYDX: []*AF32{MakeAF32(x.Y.Shape...)},
+		Y:    MakeAF32(x.Y.Shape...),
+	}
+}
+
+// TopologicalSort sorts the value DAG rooted at roots so that each node comes
+// before any of its inputs.  This is the correct order for backprop, but the
+// output should be reversed for forward evaluation.
+func TopologicalSort(roots []*Value) []*Value {
+	visited := map[int]bool{}
+
+	var sorted []*Value
+
+	workStack := roots
+	for len(workStack) != 0 {
+		cur := workStack[len(workStack)-1]
+		workStack = workStack[:len(workStack)-1]
+
+		sorted = append(sorted, cur)
+		visited[cur.ID] = true
+
+		for _, inp := range cur.X {
+			if !visited[inp.ID] {
+				workStack = append(workStack, inp)
+			}
+		}
+	}
+
+	return sorted
+}
+
+// Number walks the expression DAG from the given outputs, assigning each node a
+// unique ID.
+func Number(roots []*Value) {
+	nextID := 1
+
+	workStack := roots
+	for len(workStack) != 0 {
+		cur := workStack[len(workStack)-1]
+		workStack = workStack[:len(workStack)-1]
+
+		cur.ID = nextID
+		nextID++
+
+		for _, inp := range cur.X {
+			if inp.ID == 0 {
+				workStack = append(workStack, inp)
+			}
+		}
+	}
+}
+
+func ForwardEvaluate(roots []*Value) {
+	order := TopologicalSort(roots)
+	slices.Reverse(order)
+
+	for _, cur := range order {
+		switch cur.Op {
+		case OpConcrete:
+			// Nothing to do --- the concrete value is already in output.
+
+		case OpAdd:
+			a := cur.X[0]
+			b := cur.X[1]
+			for i := 0; i < len(cur.Y.V); i++ {
+				cur.Y.V[i] = a.Y.V[i] + b.Y.V[i]
+			}
+
+		case OpReLU:
+			a := cur.X[0]
+			for i := 0; i < len(cur.Y.V); i++ {
+				if a.Y.V[i] >= 0 {
+					cur.Y.V[i] = a.Y.V[i]
+				} else {
+					cur.Y.V[i] = 0
+				}
+			}
+			reluActivationGradient(a.Y.V, cur.DYDX[0].V)
+
+		case OpDenseLayer:
+			w := cur.X[0]
+			x := cur.X[1]
+			b := cur.X[2]
+
+			inputSize := x.Y.Shape[1]
+			batchSize := cur.Y.Shape[0]
+			outputSize := cur.Y.Shape[1]
+			for k := 0; k < batchSize; k++ {
+				for i := 0; i < outputSize; i++ {
+					z := denseDot2SIMD(
+						w.Y.V[i*inputSize:i*inputSize+inputSize],
+						x.Y.V[k*inputSize:k*inputSize+inputSize],
+					)
+					z += b.Y.At1(i)
+					cur.Y.Set2(k, i, z)
+				}
+			}
+		default:
+			panic("unknown node.Op")
+		}
+
+		// Compute the transpose of the output
+		AF32Transpose(cur.Y, cur.YT)
+	}
+}
+
+func Backpropagate(roots []*Value) {
+	order := TopologicalSort(roots)
+
+	for _, cur := range order {
+		// The nodes processed before us have filled up cur.DJDY with the full
+		// gradient of the loss with respect to the output of this node.
+
+		AF32Transpose(cur.DJDY, cur.DJDYT)
+
+		switch cur.Op {
+		case OpConcrete:
+			// Nothing to do --- this node has no inputs, so GradientOfLossWRTOutput
+			// is the correct gradient of the output with respect to the concrete
+			// value.
+
+		case OpAdd:
+			a := cur.X[0]
+			for i := 0; i < len(a.DJDY.V); i++ {
+				a.DJDY.V[i] += cur.DJDY.V[i]
+			}
+			b := cur.X[1]
+			for i := 0; i < len(b.DJDY.V); i++ {
+				b.DJDY.V[i] += cur.DJDY.V[i]
+			}
+
+		case OpReLU:
+			// Only one input: dj/dx = dj/dy * dy/dx
+			for i := 0; i < len(cur.X[0].Y.V); i++ {
+				cur.X[0].DJDY.V[i] += cur.DJDY.V[i] * cur.DYDX[0].V[i]
+			}
+
+		case OpDenseLayer:
+			w := cur.X[0]
+			x := cur.X[1]
+			b := cur.X[2]
+
+			inputSize := x.Y.Shape[1]
+			batchSize := cur.Y.Shape[0]
+			outputSize := cur.Y.Shape[1]
+
+			// y = wx + b, dy/dw is x
+			for i := 0; i < outputSize; i++ {
+				for j := 0; j < inputSize; j++ {
+					grad := denseDot2SIMD(
+						cur.DJDYT.V[i*batchSize:i*batchSize+batchSize],
+						x.YT.V[j*batchSize:j*batchSize+batchSize],
+					)
+					w.DJDY.Set2(i, j, grad)
+				}
+			}
+
+			// y = wx + b, dy/db is 1
+			for i := 0; i < outputSize; i++ {
+				b.DJDY.V[i] += 1 * cur.DJDY.V[i]
+			}
+
+			// y = wx + b, dy/dx is w
+			for k := 0; k < batchSize; k++ {
+				for j := 0; j < inputSize; j++ {
+					grad := denseDot2SIMD(
+						cur.DJDY.V[k*outputSize:k*outputSize+outputSize],
+						w.YT.V[j*outputSize:j*outputSize+outputSize],
+					)
+					x.DJDY.Set2(k, j, grad)
+				}
+			}
+
+		}
+
+	}
+}

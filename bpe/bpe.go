@@ -148,7 +148,25 @@ func gpt2TakeOneOrMoreFollowedByNot(input []rune, pred func(rune) bool, npred fu
 	return nil, nil
 }
 
-func GPT2TokenizerTable(specialTokens []string) map[string]int {
+func GPT2TokensToStrings() []string {
+	stringsToTokens := map[string]int{}
+	if err := json.Unmarshal(gpt2EncoderJSON, &stringsToTokens); err != nil {
+		panic(err)
+	}
+
+	tokensToStrings := make([]string, len(stringsToTokens))
+	for k, v := range stringsToTokens {
+		tokRunes := []rune(k)
+		for i := range tokRunes {
+			tokRunes[i] = gpt2UnmungeRune(tokRunes[i])
+		}
+
+		tokensToStrings[v] = string(tokRunes)
+	}
+	return tokensToStrings
+}
+
+func GPT2StringsToTokens() map[string]int {
 	tokenTable := map[string]int{}
 	if err := json.Unmarshal(gpt2EncoderJSON, &tokenTable); err != nil {
 		panic(err)
@@ -277,15 +295,21 @@ func GPT2Tokenize(input string, specialTokens []string, mergeTable map[string]in
 			// imagine what breakage or misunderstanding of character encodings made
 			// them feel this was necessary.
 			for i := range wordChunk {
-				if wordChunk[i] <= 32 || wordChunk[i] >= 127 {
-					wordChunk[i] = wordChunk[i] + 0x100
-				}
+				wordChunk[i] = gpt2MungeRune(wordChunk[i])
 			}
 
 			tokens = append(tokens, BPEBreak(wordChunk, mergeTable)...)
 		}
 
 	}
+}
+
+func GPT2Untokenize(tokens []int, tokenToString []string) string {
+	var out strings.Builder
+	for _, tok := range tokens {
+		out.WriteString(tokenToString[tok])
+	}
+	return out.String()
 }
 
 func BPEBreak(input []rune, mergeTable map[string]int) []int {
@@ -332,4 +356,18 @@ func BPEBreak(input []rune, mergeTable map[string]int) []int {
 	log.Printf("original=%q mergeables=%q tokens=%v", input, mergeables, tokens)
 
 	return tokens
+}
+
+func gpt2MungeRune(in rune) rune {
+	if in <= 32 || in >= 127 {
+		return in + 256
+	}
+	return in
+}
+
+func gpt2UnmungeRune(in rune) rune {
+	if in >= 256 {
+		return in - 256
+	}
+	return in
 }

@@ -136,7 +136,7 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 
 	for epoch := 0; epoch < 5; epoch++ {
 		for batch := 0; batch < len(xs); batch++ {
-			net.AdamStep(xs[batch], ys[batch], aep, 1)
+			net.AdamStep(xs[batch], ys[batch], aep)
 		}
 
 		// Shuffle batches so we present them in a different order in the next epoch.
