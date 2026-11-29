@@ -38,15 +38,20 @@ type Value struct {
 }
 
 func Concrete(y *AF32) *Value {
-	yT := AF32CopyShape(y)
-	AF32Transpose(y, yT)
-
-	return &Value{
+	v := &Value{
 		Op:   OpConcrete,
 		Y:    y,
-		YT:   yT,
-		DJDY: AF32CopyShape(yT),
+		DJDY: AF32CopyShape(y),
 	}
+
+	// Transposes only make sense for matrices.
+	if len(y.Shape) == 2 {
+		v.YT = AF32CopyShape(y)
+		AF32Transpose(y, v.YT)
+		v.DJDYT = AF32CopyShape(y)
+	}
+
+	return v
 }
 
 func Add(a, b *Value) *Value {
@@ -89,22 +94,29 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 	}
 
 	v := &Value{
-		Op: OpDenseLayer,
-		X:  []*Value{w, x, b},
-		Y:  MakeAF32(x.Y.Shape[0], w.Y.Shape[1]),
-		YT: MakeAF32(w.Y.Shape[1], x.Y.Shape[0]),
+		Op:    OpDenseLayer,
+		X:     []*Value{w, x, b},
+		Y:     MakeAF32(x.Y.Shape[0], w.Y.Shape[0]),
+		YT:    MakeAF32(w.Y.Shape[0], x.Y.Shape[0]),
+		DJDY:  MakeAF32(x.Y.Shape[0], w.Y.Shape[0]),
+		DJDYT: MakeAF32(w.Y.Shape[0], x.Y.Shape[0]),
 	}
 
 	return v, w, b
 }
 
 func ReLUValue(x *Value) *Value {
-	return &Value{
+	v := &Value{
 		Op:   OpReLU,
 		X:    []*Value{x},
 		DYDX: []*AF32{MakeAF32(x.Y.Shape...)},
 		Y:    MakeAF32(x.Y.Shape...),
+		DJDY: MakeAF32(x.Y.Shape...),
 	}
+	if len(x.Y.Shape) == 2 {
+		v.YT = MakeAF32(x.Y.Shape[1], x.Y.Shape[0])
+	}
+	return v
 }
 
 // TopologicalSort sorts the value DAG rooted at roots so that each node comes
@@ -115,7 +127,7 @@ func TopologicalSort(roots []*Value) []*Value {
 
 	var sorted []*Value
 
-	workStack := roots
+	workStack := slices.Clone(roots)
 	for len(workStack) != 0 {
 		cur := workStack[len(workStack)-1]
 		workStack = workStack[:len(workStack)-1]
@@ -138,7 +150,7 @@ func TopologicalSort(roots []*Value) []*Value {
 func Number(roots []*Value) {
 	nextID := 1
 
-	workStack := roots
+	workStack := slices.Clone(roots)
 	for len(workStack) != 0 {
 		cur := workStack[len(workStack)-1]
 		workStack = workStack[:len(workStack)-1]
@@ -203,19 +215,31 @@ func ForwardEvaluate(roots []*Value) {
 			panic("unknown node.Op")
 		}
 
-		// Compute the transpose of the output
-		AF32Transpose(cur.Y, cur.YT)
+		// Compute the transpose of the output, if a consumer needs it.
+		if cur.YT != nil {
+			AF32Transpose(cur.Y, cur.YT)
+		}
 	}
 }
 
 func Backpropagate(roots []*Value) {
 	order := TopologicalSort(roots)
 
+	// Gradients are accumulated into each node's DJDY, so clear out the values
+	// from the previous pass.  The roots' DJDY was filled in by the caller.
+	for _, cur := range order {
+		if !slices.Contains(roots, cur) {
+			clear(cur.DJDY.V)
+		}
+	}
+
 	for _, cur := range order {
 		// The nodes processed before us have filled up cur.DJDY with the full
 		// gradient of the loss with respect to the output of this node.
 
-		AF32Transpose(cur.DJDY, cur.DJDYT)
+		if cur.DJDYT != nil {
+			AF32Transpose(cur.DJDY, cur.DJDYT)
+		}
 
 		switch cur.Op {
 		case OpConcrete:
@@ -255,13 +279,14 @@ func Backpropagate(roots []*Value) {
 						cur.DJDYT.V[i*batchSize:i*batchSize+batchSize],
 						x.YT.V[j*batchSize:j*batchSize+batchSize],
 					)
-					w.DJDY.Set2(i, j, grad)
+					w.DJDY.Set2(i, j, w.DJDY.At2(i, j)+grad)
 				}
 			}
 
-			// y = wx + b, dy/db is 1
+			// y = wx + b, dy/db is 1.  b is broadcast across the batch, so sum
+			// the gradient over the batch.
 			for i := 0; i < outputSize; i++ {
-				b.DJDY.V[i] += 1 * cur.DJDY.V[i]
+				b.DJDY.V[i] += denseSum(cur.DJDYT.V[i*batchSize : i*batchSize+batchSize])
 			}
 
 			// y = wx + b, dy/dx is w
@@ -271,11 +296,19 @@ func Backpropagate(roots []*Value) {
 						cur.DJDY.V[k*outputSize:k*outputSize+outputSize],
 						w.YT.V[j*outputSize:j*outputSize+outputSize],
 					)
-					x.DJDY.Set2(k, j, grad)
+					x.DJDY.Set2(k, j, x.DJDY.At2(k, j)+grad)
 				}
 			}
 
 		}
 
 	}
+}
+
+func denseSum(v []float32) float32 {
+	var sum float32
+	for _, e := range v {
+		sum += e
+	}
+	return sum
 }

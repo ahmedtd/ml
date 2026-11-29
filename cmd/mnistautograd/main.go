@@ -72,7 +72,6 @@ func (c *TrainCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...interf
 }
 
 func (c *TrainCommand) executeErr(ctx context.Context) error {
-
 	xTrain, yTrain, xTest, yTest, err := loadMNIST(c.dataFile)
 	if err != nil {
 		return fmt.Errorf("while loading MNIST data set: %w", err)
@@ -152,71 +151,83 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 			for i := 0; i < len(b1.Y.V); i++ {
 				b1.Y.V[i] -= alpha * b1.DJDY.V[i]
 			}
-
-			// Shuffle batches so we present them in a different order in the next epoch.
-			r.Shuffle(len(xs), func(i, j int) {
-				xs[i], xs[j] = xs[j], xs[i]
-				ys[i], ys[j] = ys[j], ys[i]
-			})
-
-			// Check performance on the train data set
-			trainPred := net.Apply(xTrain)
-			numCorrectTrain := 0
-			for k := 0; k < trainPred.Shape[0]; k++ {
-				digit := 0
-				score := math32.Inf(-1)
-				for i := 0; i < 10; i++ {
-					if trainPred.At2(k, i) > score {
-						digit = i
-						score = trainPred.At2(k, i)
-					}
-				}
-
-				if float32(digit) == yTrain.At1(k) {
-					numCorrectTrain++
-				}
-			}
-			trainPercent := float32(numCorrectTrain) / float32(yTrain.Shape[0]) * float32(100)
-
-			// Check performance on the test data set.
-			testPred := net.Apply(xTest)
-			numCorrectTest := 0
-			for k := 0; k < testPred.Shape[0]; k++ {
-				digit := 0
-				score := math32.Inf(-1)
-				for i := 0; i < 10; i++ {
-					if testPred.At2(k, i) > score {
-						digit = i
-						score = testPred.At2(k, i)
-					}
-				}
-
-				if float32(digit) == yTest.At1(k) {
-					numCorrectTest++
-				}
-			}
-			testPercent := float32(numCorrectTest) / float32(yTest.Shape[0]) * float32(100)
-
-			log.Printf("epoch %d training-loss=%f training-pct=%.1f testing-loss=%f testing-pct=%.1f",
-				epoch,
-				net.Loss(yTrain, trainPred, xTrain.Shape[0]),
-				trainPercent,
-				net.Loss(yTest, testPred, xTest.Shape[0]),
-				testPercent,
-			)
-		}
-	}
-
-	aep := net.MakeAdamParameters(0.01, batchSize)
-
-	for epoch := 0; epoch < 5; epoch++ {
-		for batch := 0; batch < len(xs); batch++ {
-			net.AdamStep(xs[batch], ys[batch], aep)
 		}
 
+		// Shuffle batches so we present them in a different order in the next epoch.
+		r.Shuffle(len(xs), func(i, j int) {
+			xs[i], xs[j] = xs[j], xs[i]
+			ys[i], ys[j] = ys[j], ys[i]
+		})
+
+		// Check performance on the train and test data sets.
+		trainLoss, trainPercent := evaluate(x0, y3, xTrain, yTrain)
+		testLoss, testPercent := evaluate(x0, y3, xTest, yTest)
+
+		log.Printf("epoch %d training-loss=%f training-pct=%.1f testing-loss=%f testing-pct=%.1f",
+			epoch,
+			trainLoss,
+			trainPercent,
+			testLoss,
+			testPercent,
+		)
 	}
 
 	return nil
+}
+
+// evaluate runs the full data set (x, y) through the graph rooted at out, whose
+// input is x0, and returns the average loss and the percentage of samples
+// classified correctly.
+//
+// The graph has a fixed batch size (the first dimension of x0.Y), so the data
+// set is pushed through in batch-sized chunks.  The final chunk is padded with
+// zeros, and the padding rows are ignored when scoring.
+func evaluate(x0, out *toolbox.Value, x, y *toolbox.AF32) (loss float32, percent float32) {
+	batchSize := x0.Y.Shape[0]
+	inputSize := x0.Y.Shape[1]
+	outputSize := out.Y.Shape[1]
+	numSamples := x.Shape[0]
+
+	// Don't clobber whatever batch the caller had installed as the input.
+	savedInput := x0.Y
+	defer func() { x0.Y = savedInput }()
+
+	chunk := toolbox.MakeAF32(batchSize, inputSize)
+	x0.Y = chunk
+
+	numCorrect := 0
+	for start := 0; start < numSamples; start += batchSize {
+		n := min(batchSize, numSamples-start)
+
+		copy(chunk.V, x.V[start*inputSize:(start+n)*inputSize])
+		clear(chunk.V[n*inputSize:])
+
+		toolbox.ForwardEvaluate([]*toolbox.Value{out})
+
+		// Only score the rows that correspond to real samples.
+		pred := toolbox.AF32Reshape(&toolbox.AF32{V: out.Y.V[:n*outputSize]}, n, outputSize)
+		labels := toolbox.AF32Reshape(&toolbox.AF32{V: y.V[start : start+n]}, n)
+
+		loss += toolbox.SparseCategoricalCrossEntropyLoss(labels, pred, numSamples)
+
+		for k := 0; k < n; k++ {
+			digit := 0
+			score := math32.Inf(-1)
+			for i := 0; i < outputSize; i++ {
+				if pred.At2(k, i) > score {
+					digit = i
+					score = pred.At2(k, i)
+				}
+			}
+
+			if float32(digit) == labels.At1(k) {
+				numCorrect++
+			}
+		}
+	}
+
+	percent = float32(numCorrect) / float32(numSamples) * float32(100)
+	return loss, percent
 }
 
 func (c *TrainCommand) loadCheckpoint(net *toolbox.Network, aep *toolbox.AdamEvaluationParameters) error {
