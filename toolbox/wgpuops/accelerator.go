@@ -9,12 +9,9 @@ package wgpuops
 import (
 	"context"
 	"fmt"
-	"math"
-	"slices"
 	"time"
 	"unsafe"
 
-	"github.com/ahmedtd/ml/toolbox"
 	"github.com/gogpu/gputypes"
 	"github.com/gogpu/wgpu"
 )
@@ -34,8 +31,14 @@ type Accelerator struct {
 	queue    *wgpu.Queue
 	limits   gputypes.Limits
 
-	dense *kernel
-	relu  *kernel
+	matmul  *kernel
+	rowDot2 *kernel
+	relu    *kernel
+
+	// placeholder is a small buffer bound to kernel inputs that are unused
+	// for a particular call (e.g. matmul's gate and bias), since every
+	// binding in a bind group must be filled.
+	placeholder *wgpu.Buffer
 }
 
 // Options configures NewAccelerator.
@@ -80,13 +83,26 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	rw := gputypes.BufferBindingTypeStorage
 	uni := gputypes.BufferBindingTypeUniform
 
-	acc.dense, err = newKernel(acc.device, "dense", denseWGSL, ro, ro, ro, rw, uni)
+	acc.matmul, err = newKernel(acc.device, "matmul", matmulWGSL, ro, ro, ro, ro, rw, uni)
+	if err != nil {
+		return nil, err
+	}
+	acc.rowDot2, err = newKernel(acc.device, "row-dot2", rowDot2WGSL, ro, ro, rw, uni)
 	if err != nil {
 		return nil, err
 	}
 	acc.relu, err = newKernel(acc.device, "relu", reluWGSL, rw, uni)
 	if err != nil {
 		return nil, err
+	}
+
+	acc.placeholder, err = acc.device.CreateBuffer(&wgpu.BufferDescriptor{
+		Label: "placeholder",
+		Size:  16,
+		Usage: wgpu.BufferUsageStorage,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("while creating placeholder buffer: %w", err)
 	}
 
 	return acc, nil
@@ -99,12 +115,16 @@ func (acc *Accelerator) AdapterInfo() gputypes.AdapterInfo {
 
 // Close releases all GPU resources held by the Accelerator.
 func (acc *Accelerator) Close() {
-	for _, k := range []*kernel{acc.relu, acc.dense} {
+	if acc.placeholder != nil {
+		acc.placeholder.Release()
+		acc.placeholder = nil
+	}
+	for _, k := range []*kernel{acc.relu, acc.rowDot2, acc.matmul} {
 		if k != nil {
 			k.release()
 		}
 	}
-	acc.relu, acc.dense = nil, nil
+	acc.relu, acc.rowDot2, acc.matmul = nil, nil, nil
 	if acc.device != nil {
 		acc.device.Release()
 		acc.device = nil
@@ -118,185 +138,6 @@ func (acc *Accelerator) Close() {
 		acc.instance.Release()
 		acc.instance = nil
 	}
-}
-
-// Dense computes the linear part of a dense layer, a = x * transpose(w) + b:
-//
-//	a[k, i] = sum_j w[i, j] * x[k, j] + b[i]
-//
-// Shapes follow toolbox.Layer.Apply:
-//   - w: (OutputSize, InputSize)
-//   - x: (BatchSize, InputSize)
-//   - b: (OutputSize)
-//   - a: (BatchSize, OutputSize)
-func (acc *Accelerator) Dense(w, x, b, a *toolbox.AF32) error {
-	if len(w.Shape) != 2 {
-		return fmt.Errorf("w must be rank 2, got shape %v", w.Shape)
-	}
-	if len(x.Shape) != 2 {
-		return fmt.Errorf("x must be rank 2, got shape %v", x.Shape)
-	}
-	outputSize, inputSize := w.Shape[0], w.Shape[1]
-	batchSize := x.Shape[0]
-	if x.Shape[1] != inputSize {
-		return fmt.Errorf("x shape %v incompatible with w shape %v", x.Shape, w.Shape)
-	}
-	if !slices.Equal(b.Shape, []int{outputSize}) {
-		return fmt.Errorf("b shape %v, want [%d]", b.Shape, outputSize)
-	}
-	if !slices.Equal(a.Shape, []int{batchSize, outputSize}) {
-		return fmt.Errorf("a shape %v, want [%d %d]", a.Shape, batchSize, outputSize)
-	}
-	for name, t := range map[string]*toolbox.AF32{"w": w, "x": x, "b": b, "a": a} {
-		if err := checkAF32(name, t); err != nil {
-			return err
-		}
-	}
-	if len(a.V) == 0 {
-		return nil
-	}
-	for name, t := range map[string]*toolbox.AF32{"w": w, "x": x, "b": b, "a": a} {
-		if err := acc.checkBindingSize(name, len(t.V)); err != nil {
-			return err
-		}
-	}
-
-	wgX := ceilDiv(outputSize, denseTile)
-	wgY := ceilDiv(batchSize, denseTile)
-	if maxWG := int(acc.limits.MaxComputeWorkgroupsPerDimension); wgX > maxWG || wgY > maxWG {
-		return fmt.Errorf("dense dispatch of %dx%d workgroups exceeds device limit of %d per dimension", wgX, wgY, maxWG)
-	}
-
-	var bufs bufferList
-	defer bufs.release()
-
-	// A zero-sized inputSize leaves w and x empty, but zero-sized buffers
-	// can't be bound, so substitute a placeholder.  The shader never reads
-	// them in that case.
-	wBuf, err := bufs.upload(acc, "dense-w", nonEmpty(w.V), 0)
-	if err != nil {
-		return err
-	}
-	xBuf, err := bufs.upload(acc, "dense-x", nonEmpty(x.V), 0)
-	if err != nil {
-		return err
-	}
-	bBuf, err := bufs.upload(acc, "dense-b", b.V, 0)
-	if err != nil {
-		return err
-	}
-	aSize := uint64(len(a.V)) * 4
-	aBuf, err := bufs.create(acc, "dense-a", aSize, wgpu.BufferUsageStorage|wgpu.BufferUsageCopySrc)
-	if err != nil {
-		return err
-	}
-	staging, err := bufs.create(acc, "dense-staging", aSize, wgpu.BufferUsageMapRead|wgpu.BufferUsageCopyDst)
-	if err != nil {
-		return err
-	}
-	params, err := bufs.params(acc, uint32(batchSize), uint32(inputSize), uint32(outputSize))
-	if err != nil {
-		return err
-	}
-
-	bg, err := acc.dense.bindGroup(acc.device, wBuf, xBuf, bBuf, aBuf, params)
-	if err != nil {
-		return err
-	}
-	defer bg.Release()
-
-	err = acc.submit(func(enc *wgpu.CommandEncoder) error {
-		if err := dispatch(enc, acc.dense, bg, uint32(wgX), uint32(wgY)); err != nil {
-			return err
-		}
-		enc.CopyBufferToBuffer(aBuf, 0, staging, 0, aSize)
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	return readback(staging, a.V)
-}
-
-// ReLUActivation computes z = max(z, 0) elementwise, in place.  z may have any
-// shape.
-func (acc *Accelerator) ReLUActivation(z *toolbox.AF32) error {
-	if err := checkAF32("z", z); err != nil {
-		return err
-	}
-	if len(z.V) == 0 {
-		return nil
-	}
-	if err := acc.checkBindingSize("z", len(z.V)); err != nil {
-		return err
-	}
-	n := len(z.V)
-	size := uint64(n) * 4
-
-	var bufs bufferList
-	defer bufs.release()
-
-	zBuf, err := bufs.upload(acc, "relu-z", z.V, wgpu.BufferUsageCopySrc)
-	if err != nil {
-		return err
-	}
-	params, err := bufs.params(acc, uint32(n))
-	if err != nil {
-		return err
-	}
-	staging, err := bufs.create(acc, "relu-staging", size, wgpu.BufferUsageMapRead|wgpu.BufferUsageCopyDst)
-	if err != nil {
-		return err
-	}
-
-	bg, err := acc.relu.bindGroup(acc.device, zBuf, params)
-	if err != nil {
-		return err
-	}
-	defer bg.Release()
-
-	numWG := min(ceilDiv(n, reluWorkgroupSize), reluMaxWorkgroups)
-	err = acc.submit(func(enc *wgpu.CommandEncoder) error {
-		if err := dispatch(enc, acc.relu, bg, uint32(numWG), 1); err != nil {
-			return err
-		}
-		enc.CopyBufferToBuffer(zBuf, 0, staging, 0, size)
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	return readback(staging, z.V)
-}
-
-// checkAF32 verifies that t's storage matches its shape.
-func checkAF32(name string, t *toolbox.AF32) error {
-	n := 1
-	for _, s := range t.Shape {
-		if s < 0 {
-			return fmt.Errorf("%s has invalid shape %v", name, t.Shape)
-		}
-		n *= s
-	}
-	if n != len(t.V) {
-		return fmt.Errorf("%s has shape %v (%d elements) but storage of length %d", name, t.Shape, n, len(t.V))
-	}
-	return nil
-}
-
-// checkBindingSize verifies that a tensor of n float32s fits in a single
-// storage buffer binding, and that it can be indexed with u32 in the shaders.
-func (acc *Accelerator) checkBindingSize(name string, n int) error {
-	if uint64(n)*4 > acc.limits.MaxStorageBufferBindingSize {
-		return fmt.Errorf("%s is %d bytes, exceeding device max storage buffer binding size of %d", name, uint64(n)*4, acc.limits.MaxStorageBufferBindingSize)
-	}
-	// Leave headroom for the grid-stride loops' i + stride.
-	if uint64(n) > math.MaxUint32-reluMaxWorkgroups*reluWorkgroupSize {
-		return fmt.Errorf("%s has %d elements, too many to index with u32", name, n)
-	}
-	return nil
 }
 
 // submit records commands with record, then submits them to the queue.
