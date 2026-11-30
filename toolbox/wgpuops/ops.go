@@ -36,89 +36,32 @@ func (acc *Accelerator) Dense(w, x, b, a *array.AF32) error {
 		return err
 	}
 
-	return acc.runMatmul("dense", batchSize, outputSize, inputSize, x.V, nil, w.V, b.V, a.V)
+	return acc.runMatmul("dense", batchSize, outputSize, inputSize, 0, x.V, nil, w.V, b.V, a.V)
 }
 
-// BackpropDjdw is the equivalent of simdops.Accelerator.BackpropDjdw:
+// BackpropDjdw computes the gradient of the loss with respect to a dense
+// layer's weights:
 //
-//	djdw[i, j] = sum_k djdaT[i, k] * dadzT[i, k] * xT[j, k]
-//
-// Shapes:
-//   - xT: (InputSize, BatchSize), the transposed layer input
-//   - djdaT: (OutputSize, BatchSize), the transposed gradient of the loss wrt a
-//   - dadzT: (OutputSize, BatchSize), the transposed activation gradient
-//   - djdw: (OutputSize, InputSize), output
-func (acc *Accelerator) BackpropDjdw(xT, djdaT, dadzT, djdw *array.AF32) error {
-	if err := array.CheckRank("xT", xT, 2); err != nil {
-		return err
-	}
-	if err := array.CheckRank("djdaT", djdaT, 2); err != nil {
-		return err
-	}
-	inputSize, batchSize := xT.Shape[0], xT.Shape[1]
-	outputSize := djdaT.Shape[0]
-	if err := array.CheckShape("djdaT", djdaT, outputSize, batchSize); err != nil {
-		return err
-	}
-	var dadzTV []float32
-	if dadzT != nil {
-		if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
-			return err
-		}
-		dadzTV = dadzT.V
-	}
-	if err := array.CheckShape("djdw", djdw, outputSize, inputSize); err != nil {
-		return err
-	}
-
-	return acc.runMatmul("djdw", outputSize, inputSize, batchSize, djdaT.V, dadzTV, xT.V, nil, djdw.V)
-}
-
-// BackpropDjdb is the equivalent of simdops.Accelerator.BackpropDjdb:
-//
-//	djdb[i] = sum_k djdaT[i, k] * dadzT[i, k]
+//	djdw[i, j] = sum_k djda[k, i] * dadz[k, i] * x[k, j]
 //
 // Shapes:
-//   - djdaT: (OutputSize, BatchSize), the transposed gradient of the loss wrt a
-//   - dadzT: (OutputSize, BatchSize), the transposed activation gradient
-//   - djdb: (OutputSize) or (OutputSize, 1), output
-func (acc *Accelerator) BackpropDjdb(djdaT, dadzT, djdb *array.AF32) error {
-	if err := array.CheckRank("djdaT", djdaT, 2); err != nil {
-		return err
-	}
-	outputSize, batchSize := djdaT.Shape[0], djdaT.Shape[1]
-	var dadzTV []float32
-	if dadzT != nil {
-		if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
-			return err
-		}
-		dadzTV = dadzT.V
-	}
-	if array.CheckShape("djdb", djdb, outputSize) != nil && array.CheckShape("djdb", djdb, outputSize, 1) != nil {
-		return fmt.Errorf("djdb has shape %v, want [%d] or [%d 1]", djdb.Shape, outputSize, outputSize)
-	}
-
-	return acc.runRowDot2("djdb", outputSize, batchSize, djdaT.V, dadzTV, djdb.V)
-}
-
-// BackpropDjdx is the equivalent of simdops.Accelerator.BackpropDjdx:
-//
-//	djdx[k, j] = sum_i djda[k, i] * dadz[k, i] * wT[j, i]
-//
-// Shapes:
+//   - x: (BatchSize, InputSize), the layer input
 //   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
-//   - dadz: (BatchSize, OutputSize), the activation gradient
-//   - wT: (InputSize, OutputSize), the transposed layer weights
-//   - djdx: (BatchSize, InputSize), output
-func (acc *Accelerator) BackpropDjdx(djda, dadz, wT, djdx *array.AF32) error {
+//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to treat
+//     it as all ones
+//   - djdw: (OutputSize, InputSize), output
+func (acc *Accelerator) BackpropDjdw(x, djda, dadz, djdw *array.AF32) error {
+	if err := array.CheckRank("x", x, 2); err != nil {
+		return err
+	}
 	if err := array.CheckRank("djda", djda, 2); err != nil {
 		return err
 	}
-	if err := array.CheckRank("wT", wT, 2); err != nil {
+	batchSize, inputSize := x.Shape[0], x.Shape[1]
+	outputSize := djda.Shape[1]
+	if err := array.CheckShape("djda", djda, batchSize, outputSize); err != nil {
 		return err
 	}
-	batchSize, outputSize := djda.Shape[0], djda.Shape[1]
-	inputSize := wT.Shape[0]
 	var dadzV []float32
 	if dadz != nil {
 		if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
@@ -126,14 +69,81 @@ func (acc *Accelerator) BackpropDjdx(djda, dadz, wT, djdx *array.AF32) error {
 		}
 		dadzV = dadz.V
 	}
-	if err := array.CheckShape("wT", wT, inputSize, outputSize); err != nil {
+	if err := array.CheckShape("djdw", djdw, outputSize, inputSize); err != nil {
+		return err
+	}
+
+	// djdw = transpose(djda ⊙ dadz) * x, contracting over the batch.  In the
+	// matmul's terms, L = djda and R = x are both stored batch-major.
+	return acc.runMatmul("djdw", outputSize, inputSize, batchSize, matmulFlagLKMajor|matmulFlagRKMajor, djda.V, dadzV, x.V, nil, djdw.V)
+}
+
+// BackpropDjdb computes the gradient of the loss with respect to a dense
+// layer's biases:
+//
+//	djdb[i] = sum_k djda[k, i] * dadz[k, i]
+//
+// Shapes:
+//   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
+//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to treat
+//     it as all ones
+//   - djdb: (OutputSize) or (OutputSize, 1), output
+func (acc *Accelerator) BackpropDjdb(djda, dadz, djdb *array.AF32) error {
+	if err := array.CheckRank("djda", djda, 2); err != nil {
+		return err
+	}
+	batchSize, outputSize := djda.Shape[0], djda.Shape[1]
+	var dadzV []float32
+	if dadz != nil {
+		if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
+			return err
+		}
+		dadzV = dadz.V
+	}
+	if array.CheckShape("djdb", djdb, outputSize) != nil && array.CheckShape("djdb", djdb, outputSize, 1) != nil {
+		return fmt.Errorf("djdb has shape %v, want [%d] or [%d 1]", djdb.Shape, outputSize, outputSize)
+	}
+
+	return acc.runColDot2("djdb", batchSize, outputSize, djda.V, dadzV, djdb.V)
+}
+
+// BackpropDjdx computes the gradient of the loss with respect to a dense
+// layer's input:
+//
+//	djdx[k, j] = sum_i djda[k, i] * dadz[k, i] * w[i, j]
+//
+// Shapes:
+//   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
+//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to treat
+//     it as all ones
+//   - w: (OutputSize, InputSize), the layer weights
+//   - djdx: (BatchSize, InputSize), output
+func (acc *Accelerator) BackpropDjdx(djda, dadz, w, djdx *array.AF32) error {
+	if err := array.CheckRank("djda", djda, 2); err != nil {
+		return err
+	}
+	if err := array.CheckRank("w", w, 2); err != nil {
+		return err
+	}
+	batchSize, outputSize := djda.Shape[0], djda.Shape[1]
+	inputSize := w.Shape[1]
+	var dadzV []float32
+	if dadz != nil {
+		if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
+			return err
+		}
+		dadzV = dadz.V
+	}
+	if err := array.CheckShape("w", w, outputSize, inputSize); err != nil {
 		return err
 	}
 	if err := array.CheckShape("djdx", djdx, batchSize, inputSize); err != nil {
 		return err
 	}
 
-	return acc.runMatmul("djdx", batchSize, inputSize, outputSize, djda.V, dadzV, wT.V, nil, djdx.V)
+	// djdx = (djda ⊙ dadz) * w, contracting over the outputs.  In the
+	// matmul's terms, R = w is stored output-major.
+	return acc.runMatmul("djdx", batchSize, inputSize, outputSize, matmulFlagRKMajor, djda.V, dadzV, w.V, nil, djdx.V)
 }
 
 // ReLUActivation computes z = max(z, 0) elementwise, in place.  z may have any
@@ -251,10 +261,12 @@ func (acc *Accelerator) ReLUActivationGradient(z, dadz *array.AF32) error {
 }
 
 // runMatmul computes out = (l ⊙ g) * transpose(r) + bias on the GPU; see
-// matmulWGSL.  l and g are (m, k), r is (n, k), bias is (n), out is (m, n).
-// g and bias may be nil.  All dimensions must already have been validated
-// against the slice lengths.
-func (acc *Accelerator) runMatmul(label string, m, n, k int, l, g, r, bias, out []float32) error {
+// matmulWGSL.  Logically, l and g are (m, k), r is (n, k), bias is (n), and out
+// is (m, n).  layout may include matmulFlagLKMajor, meaning l and g are stored
+// as (k, m), and matmulFlagRKMajor, meaning r is stored as (k, n).  g and bias
+// may be nil.  All dimensions must already have been validated against the
+// slice lengths.
+func (acc *Accelerator) runMatmul(label string, m, n, k int, layout uint32, l, g, r, bias, out []float32) error {
 	if len(out) == 0 {
 		return nil
 	}
@@ -287,7 +299,7 @@ func (acc *Accelerator) runMatmul(label string, m, n, k int, l, g, r, bias, out 
 		return err
 	}
 
-	var flags uint32
+	flags := layout
 	gBuf := acc.placeholder
 	if g != nil {
 		flags |= matmulFlagGate
@@ -339,13 +351,13 @@ func (acc *Accelerator) runMatmul(label string, m, n, k int, l, g, r, bias, out 
 	return readback(staging, out)
 }
 
-// runRowDot2 computes out[r] = sum_t x[r, t] * y[r, t] on the GPU, for (m, k)
+// runColDot2 computes out[c] = sum_r x[r, c] * y[r, c] on the GPU, for (m, n)
 // x and y.  y may be nil, in which case it is treated as all ones.
-func (acc *Accelerator) runRowDot2(label string, m, k int, x, y, out []float32) error {
+func (acc *Accelerator) runColDot2(label string, m, n int, x, y, out []float32) error {
 	if len(out) == 0 {
 		return nil
 	}
-	if k == 0 {
+	if m == 0 {
 		clear(out)
 		return nil
 	}
@@ -374,7 +386,7 @@ func (acc *Accelerator) runRowDot2(label string, m, k int, x, y, out []float32) 
 			return err
 		}
 	}
-	outSize := uint64(len(out)) * 4
+	outSize := uint64(n) * 4
 	outBuf, err := bufs.create(acc, label+"-out", outSize, wgpu.BufferUsageStorage|wgpu.BufferUsageCopySrc)
 	if err != nil {
 		return err
@@ -383,20 +395,20 @@ func (acc *Accelerator) runRowDot2(label string, m, k int, x, y, out []float32) 
 	if err != nil {
 		return err
 	}
-	params, err := bufs.params(acc, uint32(m), uint32(k), hasY)
+	params, err := bufs.params(acc, uint32(m), uint32(n), hasY)
 	if err != nil {
 		return err
 	}
 
-	bg, err := acc.rowDot2.bindGroup(acc.device, xBuf, yBuf, outBuf, params)
+	bg, err := acc.colDot2.bindGroup(acc.device, xBuf, yBuf, outBuf, params)
 	if err != nil {
 		return err
 	}
 	defer bg.Release()
 
-	numWG := min(m, int(acc.limits.MaxComputeWorkgroupsPerDimension))
+	numWG := min(ceilDiv(n, colDot2WorkgroupSize), colDot2MaxWorkgroups)
 	err = acc.submit(func(enc *wgpu.CommandEncoder) error {
-		if err := dispatch(enc, acc.rowDot2, bg, uint32(numWG), 1); err != nil {
+		if err := dispatch(enc, acc.colDot2, bg, uint32(numWG), 1); err != nil {
 			return err
 		}
 		enc.CopyBufferToBuffer(outBuf, 0, staging, 0, outSize)
@@ -406,7 +418,7 @@ func (acc *Accelerator) runRowDot2(label string, m, k int, x, y, out []float32) 
 		return err
 	}
 
-	return readback(staging, out)
+	return readback(staging, out[:n])
 }
 
 // checkBindingSize verifies that a tensor of n float32s fits in a single

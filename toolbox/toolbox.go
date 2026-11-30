@@ -329,10 +329,7 @@ type AdamEvaluationParameters struct {
 
 	batchSize int
 
-	wTranspose []*array.AF32
-
-	dadz, a, djda                            []*array.AF32
-	dadzTranspose, aTranspose, djdaTranspose []*array.AF32
+	dadz, a, djda []*array.AF32
 
 	// The current weight gradients per-layer
 	djdw, djdb []*array.AF32
@@ -487,13 +484,9 @@ func (net *Network) MakeAdamParameters(acc Accelerator, alpha float32, batchSize
 		batchSize: batchSize,
 	}
 
-	aep.wTranspose = make([]*array.AF32, len(net.Layers))
 	aep.dadz = make([]*array.AF32, len(net.Layers))
-	aep.dadzTranspose = make([]*array.AF32, len(net.Layers))
 	aep.a = make([]*array.AF32, len(net.Layers))
-	aep.aTranspose = make([]*array.AF32, len(net.Layers))
 	aep.djda = make([]*array.AF32, len(net.Layers))
-	aep.djdaTranspose = make([]*array.AF32, len(net.Layers))
 	aep.djdw = make([]*array.AF32, len(net.Layers))
 	aep.djdb = make([]*array.AF32, len(net.Layers))
 	aep.oldMW = make([]*array.AF32, len(net.Layers))
@@ -505,13 +498,9 @@ func (net *Network) MakeAdamParameters(acc Accelerator, alpha float32, batchSize
 	aep.newMB = make([]*array.AF32, len(net.Layers))
 	aep.newVB = make([]*array.AF32, len(net.Layers))
 	for l := 0; l < len(net.Layers); l++ {
-		aep.wTranspose[l] = array.MakeAF32(net.Layers[l].InputSize, net.Layers[l].OutputSize)
 		aep.dadz[l] = array.MakeAF32(batchSize, net.Layers[l].OutputSize)
-		aep.dadzTranspose[l] = array.AF32CopyShape(aep.dadz[l])
 		aep.a[l] = array.MakeAF32(batchSize, net.Layers[l].OutputSize)
-		aep.aTranspose[l] = array.AF32CopyShape(aep.a[l])
 		aep.djda[l] = array.MakeAF32(batchSize, net.Layers[l].OutputSize)
-		aep.djdaTranspose[l] = array.AF32CopyShape(aep.djda[l])
 		aep.djdw[l] = array.MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
 		aep.djdb[l] = array.MakeAF32(net.Layers[l].OutputSize, 1)
 		aep.oldMW[l] = array.MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
@@ -545,20 +534,6 @@ func (net *Network) Adam(acc Accelerator, x, y *array.AF32, alpha float32, steps
 func (net *Network) AdamStep(x, y *array.AF32, aep *AdamEvaluationParameters) error {
 	start := time.Now()
 
-	// Create transposed copies of djda, dadz, and a/x.  Backprop calculations of djdw
-	// and djdb are better with k being the inner dimension.  Backprop
-	// calculation of djdx is better with i as the inner dimension.
-	xTranspose := array.AF32CopyShape(x)
-	array.AF32Transpose(x, xTranspose)
-
-	// Backprop of djdx wants the weights transposed.  Do this at the start of
-	// each step (rather than after the weight update) so that it's correct on
-	// the first step and after the weights are replaced, e.g. by loading a
-	// checkpoint.
-	for l := range net.Layers {
-		array.AF32Transpose(net.Layers[l].W, aep.wTranspose[l])
-	}
-
 	forwardStart := time.Now()
 
 	// Forward application, saving the activation gradients at each layer.
@@ -570,8 +545,6 @@ func (net *Network) AdamStep(x, y *array.AF32, aep *AdamEvaluationParameters) er
 		if err := net.Layers[l].Apply(aep.acc, in, aep.a[l], aep.dadz[l]); err != nil {
 			return fmt.Errorf("while applying layer %d: %w", l, err)
 		}
-		array.AF32Transpose(aep.a[l], aep.aTranspose[l])
-		array.AF32Transpose(aep.dadz[l], aep.dadzTranspose[l])
 	}
 
 	aep.Timings.Forward += time.Since(forwardStart)
@@ -593,20 +566,18 @@ func (net *Network) AdamStep(x, y *array.AF32, aep *AdamEvaluationParameters) er
 
 	// Backprop.  djdx of layer l is the djda of layer l-1.
 	for l := len(net.Layers) - 1; l >= 0; l-- {
-		array.AF32Transpose(aep.djda[l], aep.djdaTranspose[l])
-
-		inT := xTranspose
+		in := x
 		if l > 0 {
-			inT = aep.aTranspose[l-1]
+			in = aep.a[l-1]
 		}
-		if err := aep.acc.BackpropDjdw(inT, aep.djdaTranspose[l], aep.dadzTranspose[l], aep.djdw[l]); err != nil {
+		if err := aep.acc.BackpropDjdw(in, aep.djda[l], aep.dadz[l], aep.djdw[l]); err != nil {
 			return fmt.Errorf("while computing djdw for layer %d: %w", l, err)
 		}
-		if err := aep.acc.BackpropDjdb(aep.djdaTranspose[l], aep.dadzTranspose[l], aep.djdb[l]); err != nil {
+		if err := aep.acc.BackpropDjdb(aep.djda[l], aep.dadz[l], aep.djdb[l]); err != nil {
 			return fmt.Errorf("while computing djdb for layer %d: %w", l, err)
 		}
 		if l > 0 {
-			if err := aep.acc.BackpropDjdx(aep.djda[l], aep.dadz[l], aep.wTranspose[l], aep.djda[l-1]); err != nil {
+			if err := aep.acc.BackpropDjdx(aep.djda[l], aep.dadz[l], net.Layers[l].W, aep.djda[l-1]); err != nil {
 				return fmt.Errorf("while computing djdx for layer %d: %w", l, err)
 			}
 		}

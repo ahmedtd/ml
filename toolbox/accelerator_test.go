@@ -42,12 +42,6 @@ func randAF32(r *rand.Rand, shape ...int) *array.AF32 {
 	return t
 }
 
-func transposed(t *array.AF32) *array.AF32 {
-	out := array.MakeAF32(t.Shape[1], t.Shape[0])
-	array.AF32Transpose(t, out)
-	return out
-}
-
 // checkClose compares got against a float64 reference.  absSum is the sum of
 // absolute values of the terms that went into each reference element;
 // implementations accumulate in float32 in different orders, so the allowed
@@ -144,7 +138,7 @@ func TestAcceleratorConformance(t *testing.T) {
 
 				// BackpropDjdw
 				djdw := array.MakeAF32(outputSize, inputSize)
-				if err := acc.BackpropDjdw(transposed(x), transposed(djda), transposed(dadz), djdw); err != nil {
+				if err := acc.BackpropDjdw(x, djda, dadz, djdw); err != nil {
 					t.Fatalf("BackpropDjdw: %v", err)
 				}
 				want = make([]float64, outputSize*inputSize)
@@ -162,7 +156,7 @@ func TestAcceleratorConformance(t *testing.T) {
 
 				// BackpropDjdb
 				djdb := array.MakeAF32(outputSize, 1)
-				if err := acc.BackpropDjdb(transposed(djda), transposed(dadz), djdb); err != nil {
+				if err := acc.BackpropDjdb(djda, dadz, djdb); err != nil {
 					t.Fatalf("BackpropDjdb: %v", err)
 				}
 				want = make([]float64, outputSize)
@@ -178,7 +172,7 @@ func TestAcceleratorConformance(t *testing.T) {
 
 				// BackpropDjdx
 				djdx := array.MakeAF32(batchSize, inputSize)
-				if err := acc.BackpropDjdx(djda, dadz, transposed(w), djdx); err != nil {
+				if err := acc.BackpropDjdx(djda, dadz, w, djdx); err != nil {
 					t.Fatalf("BackpropDjdx: %v", err)
 				}
 				want = make([]float64, batchSize*inputSize)
@@ -203,7 +197,7 @@ func TestAcceleratorConformance(t *testing.T) {
 					}
 				}
 
-				if err := acc.BackpropDjdw(transposed(x), transposed(djda), nil, djdw); err != nil {
+				if err := acc.BackpropDjdw(x, djda, nil, djdw); err != nil {
 					t.Fatalf("BackpropDjdw(nil dadzT): %v", err)
 				}
 				want = make([]float64, outputSize*inputSize)
@@ -219,7 +213,7 @@ func TestAcceleratorConformance(t *testing.T) {
 				}
 				checkClose(t, "BackpropDjdw(nil dadzT)", djdw, want, absSum)
 
-				if err := acc.BackpropDjdb(transposed(djda), nil, djdb); err != nil {
+				if err := acc.BackpropDjdb(djda, nil, djdb); err != nil {
 					t.Fatalf("BackpropDjdb(nil dadzT): %v", err)
 				}
 				want = make([]float64, outputSize)
@@ -233,7 +227,7 @@ func TestAcceleratorConformance(t *testing.T) {
 				}
 				checkClose(t, "BackpropDjdb(nil dadzT)", djdb, want, absSum)
 
-				if err := acc.BackpropDjdx(djda, nil, transposed(w), djdx); err != nil {
+				if err := acc.BackpropDjdx(djda, nil, w, djdx); err != nil {
 					t.Fatalf("BackpropDjdx(nil dadz): %v", err)
 				}
 				want = make([]float64, batchSize*inputSize)

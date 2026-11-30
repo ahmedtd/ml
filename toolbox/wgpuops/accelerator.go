@@ -32,7 +32,7 @@ type Accelerator struct {
 	limits   gputypes.Limits
 
 	matmul   *kernel
-	rowDot2  *kernel
+	colDot2  *kernel
 	relu     *kernel
 	reluGrad *kernel
 
@@ -88,7 +88,7 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	if err != nil {
 		return nil, err
 	}
-	acc.rowDot2, err = newKernel(acc.device, "row-dot2", rowDot2WGSL, ro, ro, rw, uni)
+	acc.colDot2, err = newKernel(acc.device, "col-dot2", colDot2WGSL, ro, ro, rw, uni)
 	if err != nil {
 		return nil, err
 	}
@@ -124,12 +124,12 @@ func (acc *Accelerator) Close() {
 		acc.placeholder.Release()
 		acc.placeholder = nil
 	}
-	for _, k := range []*kernel{acc.relu, acc.reluGrad, acc.rowDot2, acc.matmul} {
+	for _, k := range []*kernel{acc.relu, acc.reluGrad, acc.colDot2, acc.matmul} {
 		if k != nil {
 			k.release()
 		}
 	}
-	acc.relu, acc.reluGrad, acc.rowDot2, acc.matmul = nil, nil, nil, nil
+	acc.relu, acc.reluGrad, acc.colDot2, acc.matmul = nil, nil, nil, nil
 	if acc.device != nil {
 		acc.device.Release()
 		acc.device = nil

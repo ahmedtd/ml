@@ -27,8 +27,7 @@ type Value struct {
 	X []*Value
 
 	// The output of this node, filled out during forward evaluation
-	Y  *array.AF32
-	YT *array.AF32 // Transpose, calculated during forward evaluation
+	Y *array.AF32
 
 	// Scratch value filled out during forward computation, to save the gradient
 	// of the output with respect to each input.  Not used by all operation
@@ -37,8 +36,7 @@ type Value struct {
 
 	// Gradient of loss with respect to output, filled out during
 	// backpropagation.
-	DJDY  *array.AF32
-	DJDYT *array.AF32 // Transpose, calculated during for efficiency
+	DJDY *array.AF32
 
 	// Scratch space for this node's contribution to the gradient of the loss
 	// with respect to each input, filled out during backpropagation.  The
@@ -67,14 +65,6 @@ func Concrete(y *array.AF32) *Value {
 		Y:    y,
 		DJDY: array.AF32CopyShape(y),
 	}
-
-	// Transposes only make sense for matrices.
-	if len(y.Shape) == 2 {
-		v.YT = array.AF32CopyShape(y)
-		array.AF32Transpose(y, v.YT)
-		v.DJDYT = array.AF32CopyShape(y)
-	}
-
 	return v
 }
 
@@ -91,15 +81,10 @@ func Add(a, b *Value) *Value {
 		panic("a.Output.Shape != b.Output.Shape")
 	}
 
-	y := array.AF32CopyShape(a.Y)
-	yT := array.AF32CopyShape(a.Y)
-	array.AF32Transpose(a.Y, yT)
-
 	return &Value{
 		Op:   OpAdd,
 		X:    []*Value{a, b},
-		Y:    y,
-		YT:   yT,
+		Y:    array.AF32CopyShape(a.Y),
 		DJDY: array.MakeAF32(a.Y.Shape...),
 	}
 }
@@ -125,19 +110,12 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 		b.Y.Set1(i, 0.1)
 	}
 
-	// Backprop needs the transpose of the input.
-	if x.YT == nil {
-		x.YT = array.MakeAF32(x.Y.Shape[1], x.Y.Shape[0])
-	}
-
 	batchSize := x.Y.Shape[0]
 	v := &Value{
-		Op:    OpDenseLayer,
-		X:     []*Value{w, x, b},
-		Y:     array.MakeAF32(batchSize, outputSize),
-		YT:    array.MakeAF32(outputSize, batchSize),
-		DJDY:  array.MakeAF32(batchSize, outputSize),
-		DJDYT: array.MakeAF32(outputSize, batchSize),
+		Op:   OpDenseLayer,
+		X:    []*Value{w, x, b},
+		Y:    array.MakeAF32(batchSize, outputSize),
+		DJDY: array.MakeAF32(batchSize, outputSize),
 		DJDX: []*array.AF32{
 			array.AF32CopyShape(w.Y),
 			array.AF32CopyShape(x.Y),
@@ -149,17 +127,13 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 }
 
 func ReLUValue(x *Value) *Value {
-	v := &Value{
+	return &Value{
 		Op:   OpReLU,
 		X:    []*Value{x},
 		DYDX: []*array.AF32{array.MakeAF32(x.Y.Shape...)},
 		Y:    array.MakeAF32(x.Y.Shape...),
 		DJDY: array.MakeAF32(x.Y.Shape...),
 	}
-	if len(x.Y.Shape) == 2 {
-		v.YT = array.MakeAF32(x.Y.Shape[1], x.Y.Shape[0])
-	}
-	return v
 }
 
 // TopologicalSort sorts the value DAG rooted at roots so that each node comes
@@ -250,11 +224,6 @@ func ForwardEvaluate(acc toolbox.Accelerator, roots []*Value) error {
 		default:
 			return fmt.Errorf("unknown op %v", cur.Op)
 		}
-
-		// Compute the transpose of the output, if a consumer needs it.
-		if cur.YT != nil {
-			array.AF32Transpose(cur.Y, cur.YT)
-		}
 	}
 
 	return nil
@@ -300,10 +269,6 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 		// The nodes processed before us have filled up cur.DJDY with the full
 		// gradient of the loss with respect to the output of this node.
 
-		if cur.DJDYT != nil {
-			array.AF32Transpose(cur.DJDY, cur.DJDYT)
-		}
-
 		switch cur.Op {
 		case OpConcrete:
 			// Nothing to do --- this node has no inputs, so GradientOfLossWRTOutput
@@ -337,19 +302,19 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 			// ones.
 
 			if needsGrad[w] {
-				if err := acc.BackpropDjdw(x.YT, cur.DJDYT, nil, djdw); err != nil {
+				if err := acc.BackpropDjdw(x.Y, cur.DJDY, nil, djdw); err != nil {
 					return fmt.Errorf("while computing dense layer weight gradient: %w", err)
 				}
 				addInto(w.DJDY, djdw)
 			}
 			if needsGrad[b] {
-				if err := acc.BackpropDjdb(cur.DJDYT, nil, djdb); err != nil {
+				if err := acc.BackpropDjdb(cur.DJDY, nil, djdb); err != nil {
 					return fmt.Errorf("while computing dense layer bias gradient: %w", err)
 				}
 				addInto(b.DJDY, djdb)
 			}
 			if needsGrad[x] {
-				if err := acc.BackpropDjdx(cur.DJDY, nil, w.YT, djdx); err != nil {
+				if err := acc.BackpropDjdx(cur.DJDY, nil, w.Y, djdx); err != nil {
 					return fmt.Errorf("while computing dense layer input gradient: %w", err)
 				}
 				addInto(x.DJDY, djdx)

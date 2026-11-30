@@ -103,54 +103,54 @@ func (Accelerator) ReLUActivationGradient(z, dadz *array.AF32) error {
 // BackpropDjdw computes the gradient of the loss with respect to a dense
 // layer's weights:
 //
-//	djdw[i, j] = sum_k djdaT[i, k] * dadzT[i, k] * xT[j, k]
+//	djdw[i, j] = sum_k djda[k, i] * dadz[k, i] * x[k, j]
 //
 // Shapes:
-//   - xT: (InputSize, BatchSize), the transposed layer input
-//   - djdaT: (OutputSize, BatchSize), the transposed gradient of the loss wrt a
-//   - dadzT: (OutputSize, BatchSize), the transposed activation gradient
+//   - x: (BatchSize, InputSize), the layer input
+//   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
+//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to treat
+//     it as all ones
 //   - djdw: (OutputSize, InputSize), output
-func (Accelerator) BackpropDjdw(xT, djdaT, dadzT, djdw *array.AF32) error {
-	if err := array.CheckRank("xT", xT, 2); err != nil {
+func (Accelerator) BackpropDjdw(x, djda, dadz, djdw *array.AF32) error {
+	if err := array.CheckRank("x", x, 2); err != nil {
 		return err
 	}
-	if err := array.CheckRank("djdaT", djdaT, 2); err != nil {
+	if err := array.CheckRank("djda", djda, 2); err != nil {
 		return err
 	}
-	inputSize, batchSize := xT.Shape[0], xT.Shape[1]
-	outputSize := djdaT.Shape[0]
-	if err := array.CheckShape("djdaT", djdaT, outputSize, batchSize); err != nil {
+	batchSize, inputSize := x.Shape[0], x.Shape[1]
+	outputSize := djda.Shape[1]
+	if err := array.CheckShape("djda", djda, batchSize, outputSize); err != nil {
 		return err
 	}
-	if dadzT != nil {
-		if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
+	var dadzV []float32
+	if dadz != nil {
+		if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
 			return err
 		}
+		dadzV = dadz.V
 	}
 	if err := array.CheckShape("djdw", djdw, outputSize, inputSize); err != nil {
 		return err
 	}
 
-	// With an activation gradient, djdz = djda ⊙ dadz is the same for every
-	// column of djdw, so compute it once per row rather than in the inner
-	// loop.
-	var djdzRow []float32
-	if dadzT != nil {
-		djdzRow = make([]float32, batchSize)
-	}
+	// Each djdw[i, j] is a dot product over the batch, so transpose djdz =
+	// djda ⊙ dadz and x to make the batch index the contiguous one in both.
+	djdzTBuf := getScratch(outputSize * batchSize)
+	defer putScratch(djdzTBuf)
+	djdzT := *djdzTBuf
+	transposeMul(djdzT, djda.V, dadzV, batchSize, outputSize)
+
+	xTBuf := getScratch(inputSize * batchSize)
+	defer putScratch(xTBuf)
+	xT := *xTBuf
+	transposeMul(xT, x.V, nil, batchSize, inputSize)
 
 	for i := 0; i < outputSize; i++ {
-		gRow := djdaT.V[i*batchSize : i*batchSize+batchSize]
-		if dadzT != nil {
-			dadzRow := dadzT.V[i*batchSize : i*batchSize+batchSize]
-			for k := range djdzRow {
-				djdzRow[k] = gRow[k] * dadzRow[k]
-			}
-			gRow = djdzRow
-		}
+		djdzRow := djdzT[i*batchSize : i*batchSize+batchSize]
 		djdwRow := djdw.V[i*inputSize : i*inputSize+inputSize]
 		for j := range djdwRow {
-			djdwRow[j] = denseDot2SIMD(gRow, xT.V[j*batchSize:j*batchSize+batchSize])
+			djdwRow[j] = denseDot2SIMD(djdzRow, xT[j*batchSize:j*batchSize+batchSize])
 		}
 	}
 	return nil
@@ -159,19 +159,20 @@ func (Accelerator) BackpropDjdw(xT, djdaT, dadzT, djdw *array.AF32) error {
 // BackpropDjdb computes the gradient of the loss with respect to a dense
 // layer's biases:
 //
-//	djdb[i] = sum_k djdaT[i, k] * dadzT[i, k]
+//	djdb[i] = sum_k djda[k, i] * dadz[k, i]
 //
 // Shapes:
-//   - djdaT: (OutputSize, BatchSize), the transposed gradient of the loss wrt a
-//   - dadzT: (OutputSize, BatchSize), the transposed activation gradient
+//   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
+//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to treat
+//     it as all ones
 //   - djdb: (OutputSize) or (OutputSize, 1), output
-func (Accelerator) BackpropDjdb(djdaT, dadzT, djdb *array.AF32) error {
-	if err := array.CheckRank("djdaT", djdaT, 2); err != nil {
+func (Accelerator) BackpropDjdb(djda, dadz, djdb *array.AF32) error {
+	if err := array.CheckRank("djda", djda, 2); err != nil {
 		return err
 	}
-	outputSize, batchSize := djdaT.Shape[0], djdaT.Shape[1]
-	if dadzT != nil {
-		if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
+	batchSize, outputSize := djda.Shape[0], djda.Shape[1]
+	if dadz != nil {
+		if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
 			return err
 		}
 	}
@@ -179,17 +180,22 @@ func (Accelerator) BackpropDjdb(djdaT, dadzT, djdb *array.AF32) error {
 		return fmt.Errorf("djdb has shape %v, want [%d] or [%d 1]", djdb.Shape, outputSize, outputSize)
 	}
 
-	for i := 0; i < outputSize; i++ {
-		djdaRow := djdaT.V[i*batchSize : i*batchSize+batchSize]
-		if dadzT == nil {
-			var sum float32
-			for _, v := range djdaRow {
-				sum += v
+	// Sum the rows of djda ⊙ dadz.  Walking row by row keeps every access
+	// contiguous, so no transpose is needed.
+	out := djdb.V[:outputSize]
+	clear(out)
+	for k := 0; k < batchSize; k++ {
+		djdaRow := djda.V[k*outputSize : k*outputSize+outputSize]
+		if dadz == nil {
+			for i, v := range djdaRow {
+				out[i] += v
 			}
-			djdb.V[i] = sum
 			continue
 		}
-		djdb.V[i] = denseDot2SIMD(djdaRow, dadzT.V[i*batchSize:i*batchSize+batchSize])
+		dadzRow := dadz.V[k*outputSize : k*outputSize+outputSize]
+		for i, v := range djdaRow {
+			out[i] += v * dadzRow[i]
+		}
 	}
 	return nil
 }
@@ -197,38 +203,49 @@ func (Accelerator) BackpropDjdb(djdaT, dadzT, djdb *array.AF32) error {
 // BackpropDjdx computes the gradient of the loss with respect to a dense
 // layer's input:
 //
-//	djdx[k, j] = sum_i djda[k, i] * dadz[k, i] * wT[j, i]
+//	djdx[k, j] = sum_i djda[k, i] * dadz[k, i] * w[i, j]
 //
 // Shapes:
 //   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
-//   - dadz: (BatchSize, OutputSize), the activation gradient
-//   - wT: (InputSize, OutputSize), the transposed layer weights
+//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to treat
+//     it as all ones
+//   - w: (OutputSize, InputSize), the layer weights
 //   - djdx: (BatchSize, InputSize), output
-func (Accelerator) BackpropDjdx(djda, dadz, wT, djdx *array.AF32) error {
+func (Accelerator) BackpropDjdx(djda, dadz, w, djdx *array.AF32) error {
 	if err := array.CheckRank("djda", djda, 2); err != nil {
 		return err
 	}
-	if err := array.CheckRank("wT", wT, 2); err != nil {
+	if err := array.CheckRank("w", w, 2); err != nil {
 		return err
 	}
 	batchSize, outputSize := djda.Shape[0], djda.Shape[1]
-	inputSize := wT.Shape[0]
+	inputSize := w.Shape[1]
 	if dadz != nil {
 		if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
 			return err
 		}
 	}
-	if err := array.CheckShape("wT", wT, inputSize, outputSize); err != nil {
+	if err := array.CheckShape("w", w, outputSize, inputSize); err != nil {
 		return err
 	}
 	if err := array.CheckShape("djdx", djdx, batchSize, inputSize); err != nil {
 		return err
 	}
 
-	// As in BackpropDjdw, compute djdz = djda ⊙ dadz once per row.
+	// Each djdx[k, j] is a dot product over the outputs, so transpose w to
+	// make the output index the contiguous one.
+	wTBuf := getScratch(inputSize * outputSize)
+	defer putScratch(wTBuf)
+	wT := *wTBuf
+	transposeMul(wT, w.V, nil, outputSize, inputSize)
+
+	// djdz = djda ⊙ dadz is the same for every column of a djdx row, so
+	// compute it once per row rather than in the inner loop.
 	var djdzRow []float32
 	if dadz != nil {
-		djdzRow = make([]float32, outputSize)
+		djdzRowBuf := getScratch(outputSize)
+		defer putScratch(djdzRowBuf)
+		djdzRow = *djdzRowBuf
 	}
 
 	for k := 0; k < batchSize; k++ {
@@ -242,7 +259,7 @@ func (Accelerator) BackpropDjdx(djda, dadz, wT, djdx *array.AF32) error {
 		}
 		djdxRow := djdx.V[k*inputSize : k*inputSize+inputSize]
 		for j := range djdxRow {
-			djdxRow[j] = denseDot2SIMD(gRow, wT.V[j*outputSize:j*outputSize+outputSize])
+			djdxRow[j] = denseDot2SIMD(gRow, wT[j*outputSize:j*outputSize+outputSize])
 		}
 	}
 	return nil
