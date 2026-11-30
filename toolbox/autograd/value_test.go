@@ -1,11 +1,32 @@
 package autograd
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 
+	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/simdops"
+	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
+
+// testAccelerators returns every toolbox.Accelerator implementation that can
+// run in this environment, keyed by name.
+func testAccelerators(t *testing.T) map[string]toolbox.Accelerator {
+	t.Helper()
+	accs := map[string]toolbox.Accelerator{
+		"simd": simdops.Accelerator{},
+	}
+	wacc, err := wgpuops.NewAccelerator(nil)
+	if err != nil {
+		t.Logf("Skipping wgpu accelerator: %v", err)
+	} else {
+		t.Cleanup(wacc.Close)
+		accs["wgpu"] = wacc
+	}
+	return accs
+}
 
 // checkTopologicalOrder verifies that order contains every node reachable from
 // roots exactly once, and that each node comes before all of its inputs.
@@ -122,35 +143,158 @@ func TestNumber(t *testing.T) {
 // TestSharedInputGradient evaluates out = ReLU(x) + x, where x feeds out along
 // two paths, and checks the value and the gradient dout/dx = ReLU'(x) + 1.
 func TestSharedInputGradient(t *testing.T) {
-	xv := array.MakeAF32(2, 3)
-	copy(xv.V, []float32{-2, -0.5, 0.25, 1, 3, -1})
-	x := Concrete(xv)
-	out := Add(ReLUValue(x), x)
-	roots := []*Value{out}
+	for accName, acc := range testAccelerators(t) {
+		t.Run(accName, func(t *testing.T) {
+			xv := array.MakeAF32(2, 3)
+			copy(xv.V, []float32{-2, -0.5, 0.25, 1, 3, -1})
+			x := Concrete(xv)
+			out := Add(ReLUValue(x), x)
+			roots := []*Value{out}
 
-	ForwardEvaluate(roots)
-	for i, v := range xv.V {
-		want := max(v, 0) + v
-		if out.Y.V[i] != want {
-			t.Errorf("out.Y.V[%d] = %v, want %v", i, out.Y.V[i], want)
-		}
+			if err := ForwardEvaluate(acc, roots); err != nil {
+				t.Fatalf("ForwardEvaluate: %v", err)
+			}
+			for i, v := range xv.V {
+				want := max(v, 0) + v
+				if out.Y.V[i] != want {
+					t.Errorf("out.Y.V[%d] = %v, want %v", i, out.Y.V[i], want)
+				}
+			}
+
+			// Run backprop twice to check that gradients from the previous
+			// pass are cleared rather than accumulated.
+			for pass := range 2 {
+				for i := range out.DJDY.V {
+					out.DJDY.V[i] = 1
+				}
+				if err := Backpropagate(acc, roots); err != nil {
+					t.Fatalf("Backpropagate: %v", err)
+				}
+				for i, v := range xv.V {
+					want := float32(1)
+					if v > 0 {
+						want = 2
+					}
+					if x.DJDY.V[i] != want {
+						t.Errorf("pass %d: x.DJDY.V[%d] = %v for x = %v, want %v", pass, i, x.DJDY.V[i], v, want)
+					}
+				}
+			}
+		})
 	}
+}
 
-	// Run backprop twice to check that gradients from the previous pass are
-	// cleared rather than accumulated.
-	for pass := range 2 {
-		for i := range out.DJDY.V {
-			out.DJDY.V[i] = 1
-		}
-		Backpropagate(roots)
-		for i, v := range xv.V {
-			want := float32(1)
-			if v > 0 {
-				want = 2
+// TestDenseGradients checks forward evaluation and backprop through dense
+// layers against a float64 reference, on the graph
+//
+//	out = ReLU(x * transpose(w1) + b1) + (x * transpose(w2) + b2)
+//
+// in which x feeds two dense layers, so its gradient has two contributions.
+// The loss is taken to be sum(c ⊙ out) for a fixed random c, so dJ/dout = c.
+func TestDenseGradients(t *testing.T) {
+	const batchSize, inputSize, outputSize = 5, 7, 3
+
+	for accName, acc := range testAccelerators(t) {
+		t.Run(accName, func(t *testing.T) {
+			r := rand.New(rand.NewSource(1))
+			xv := array.MakeAF32(batchSize, inputSize)
+			for i := range xv.V {
+				xv.V[i] = r.Float32()*2 - 1
 			}
-			if x.DJDY.V[i] != want {
-				t.Errorf("pass %d: x.DJDY.V[%d] = %v for x = %v, want %v", pass, i, x.DJDY.V[i], v, want)
+			x := Concrete(xv)
+			z1, w1, b1 := DenseLayer(inputSize, outputSize, x, r)
+			z2, w2, b2 := DenseLayer(inputSize, outputSize, x, r)
+			for _, b := range []*Value{b1, b2} {
+				for i := range b.Y.V {
+					b.Y.V[i] = r.Float32()*2 - 1
+				}
 			}
-		}
+			out := Add(ReLUValue(z1), z2)
+			roots := []*Value{out}
+
+			if err := ForwardEvaluate(acc, roots); err != nil {
+				t.Fatalf("ForwardEvaluate: %v", err)
+			}
+			c := out.DJDY
+			for i := range c.V {
+				c.V[i] = r.Float32()*2 - 1
+			}
+			if err := Backpropagate(acc, roots); err != nil {
+				t.Fatalf("Backpropagate: %v", err)
+			}
+
+			// float64 reference.
+			dense := func(w, b *Value, k, i int) float64 {
+				z := float64(b.Y.V[i])
+				for j := range inputSize {
+					z += float64(w.Y.At2(i, j)) * float64(x.Y.At2(k, j))
+				}
+				return z
+			}
+			wantOut := make([]float64, batchSize*outputSize)
+			g1 := make([]float64, batchSize*outputSize) // dJ/dz1
+			g2 := make([]float64, batchSize*outputSize) // dJ/dz2
+			for k := range batchSize {
+				for i := range outputSize {
+					idx := k*outputSize + i
+					zz1 := dense(w1, b1, k, i)
+					wantOut[idx] = max(zz1, 0) + dense(w2, b2, k, i)
+					if zz1 > 0 {
+						g1[idx] = float64(c.V[idx])
+					}
+					g2[idx] = float64(c.V[idx])
+				}
+			}
+			wantDJDX := make([]float64, batchSize*inputSize)
+			for k := range batchSize {
+				for j := range inputSize {
+					for i := range outputSize {
+						wantDJDX[k*inputSize+j] += g1[k*outputSize+i]*float64(w1.Y.At2(i, j)) + g2[k*outputSize+i]*float64(w2.Y.At2(i, j))
+					}
+				}
+			}
+			wantDJDW := func(g []float64) []float64 {
+				out := make([]float64, outputSize*inputSize)
+				for i := range outputSize {
+					for j := range inputSize {
+						for k := range batchSize {
+							out[i*inputSize+j] += g[k*outputSize+i] * float64(x.Y.At2(k, j))
+						}
+					}
+				}
+				return out
+			}
+			wantDJDB := func(g []float64) []float64 {
+				out := make([]float64, outputSize)
+				for i := range outputSize {
+					for k := range batchSize {
+						out[i] += g[k*outputSize+i]
+					}
+				}
+				return out
+			}
+
+			for _, check := range []struct {
+				name string
+				got  *array.AF32
+				want []float64
+			}{
+				{"out.Y", out.Y, wantOut},
+				{"x.DJDY", x.DJDY, wantDJDX},
+				{"w1.DJDY", w1.DJDY, wantDJDW(g1)},
+				{"w2.DJDY", w2.DJDY, wantDJDW(g2)},
+				{"b1.DJDY", b1.DJDY, wantDJDB(g1)},
+				{"b2.DJDY", b2.DJDY, wantDJDB(g2)},
+			} {
+				if len(check.got.V) != len(check.want) {
+					t.Fatalf("%s has %d elements, want %d", check.name, len(check.got.V), len(check.want))
+				}
+				for i := range check.want {
+					if math.Abs(float64(check.got.V[i])-check.want[i]) > 1e-5 {
+						t.Errorf("%s.V[%d] = %v, want %v", check.name, i, check.got.V[i], check.want[i])
+					}
+				}
+			}
+		})
 	}
 }

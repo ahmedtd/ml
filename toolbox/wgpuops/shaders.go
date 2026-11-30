@@ -120,14 +120,14 @@ fn main(
 const rowDot2WorkgroupSize = 256
 
 // rowDot2WGSL computes out[r] = sum_t X[r, t] * Y[r, t] for (M, K) row-major
-// X and Y.  Each workgroup reduces one row at a time, grid-striding over rows
+// X and Y.  If params.hasY is 0, Y is not read and is treated as all ones.  Each workgroup reduces one row at a time, grid-striding over rows
 // so that M may exceed the per-dimension dispatch limit.
 const rowDot2WGSL = `
 struct Params {
     M: u32,
     K: u32,
+    hasY: u32,
     _pad0: u32,
-    _pad1: u32,
 }
 
 @group(0) @binding(0) var<storage, read> X: array<f32>;
@@ -145,6 +145,7 @@ fn main(
 ) {
     let M = params.M;
     let K = params.K;
+    let hasY = params.hasY != 0u;
 
     // The loop bound depends only on workgroup-uniform values, so every
     // invocation in the workgroup reaches the barriers together.
@@ -152,7 +153,11 @@ fn main(
         let base = r * K;
         var acc = 0.0;
         for (var t = lid.x; t < K; t = t + 256u) {
-            acc = acc + X[base + t] * Y[base + t];
+            if (hasY) {
+                acc = acc + X[base + t] * Y[base + t];
+            } else {
+                acc = acc + X[base + t];
+            }
         }
         scratch[lid.x] = acc;
         workgroupBarrier();

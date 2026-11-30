@@ -60,14 +60,18 @@ func (acc *Accelerator) BackpropDjdw(xT, djdaT, dadzT, djdw *array.AF32) error {
 	if err := array.CheckShape("djdaT", djdaT, outputSize, batchSize); err != nil {
 		return err
 	}
-	if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
-		return err
+	var dadzTV []float32
+	if dadzT != nil {
+		if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
+			return err
+		}
+		dadzTV = dadzT.V
 	}
 	if err := array.CheckShape("djdw", djdw, outputSize, inputSize); err != nil {
 		return err
 	}
 
-	return acc.runMatmul("djdw", outputSize, inputSize, batchSize, djdaT.V, dadzT.V, xT.V, nil, djdw.V)
+	return acc.runMatmul("djdw", outputSize, inputSize, batchSize, djdaT.V, dadzTV, xT.V, nil, djdw.V)
 }
 
 // BackpropDjdb is the equivalent of simdops.Accelerator.BackpropDjdb:
@@ -83,14 +87,18 @@ func (acc *Accelerator) BackpropDjdb(djdaT, dadzT, djdb *array.AF32) error {
 		return err
 	}
 	outputSize, batchSize := djdaT.Shape[0], djdaT.Shape[1]
-	if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
-		return err
+	var dadzTV []float32
+	if dadzT != nil {
+		if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
+			return err
+		}
+		dadzTV = dadzT.V
 	}
 	if array.CheckShape("djdb", djdb, outputSize) != nil && array.CheckShape("djdb", djdb, outputSize, 1) != nil {
 		return fmt.Errorf("djdb has shape %v, want [%d] or [%d 1]", djdb.Shape, outputSize, outputSize)
 	}
 
-	return acc.runRowDot2("djdb", outputSize, batchSize, djdaT.V, dadzT.V, djdb.V)
+	return acc.runRowDot2("djdb", outputSize, batchSize, djdaT.V, dadzTV, djdb.V)
 }
 
 // BackpropDjdx is the equivalent of simdops.Accelerator.BackpropDjdx:
@@ -111,8 +119,12 @@ func (acc *Accelerator) BackpropDjdx(djda, dadz, wT, djdx *array.AF32) error {
 	}
 	batchSize, outputSize := djda.Shape[0], djda.Shape[1]
 	inputSize := wT.Shape[0]
-	if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
-		return err
+	var dadzV []float32
+	if dadz != nil {
+		if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
+			return err
+		}
+		dadzV = dadz.V
 	}
 	if err := array.CheckShape("wT", wT, inputSize, outputSize); err != nil {
 		return err
@@ -121,7 +133,7 @@ func (acc *Accelerator) BackpropDjdx(djda, dadz, wT, djdx *array.AF32) error {
 		return err
 	}
 
-	return acc.runMatmul("djdx", batchSize, inputSize, outputSize, djda.V, dadz.V, wT.V, nil, djdx.V)
+	return acc.runMatmul("djdx", batchSize, inputSize, outputSize, djda.V, dadzV, wT.V, nil, djdx.V)
 }
 
 // ReLUActivation computes z = max(z, 0) elementwise, in place.  z may have any
@@ -328,7 +340,7 @@ func (acc *Accelerator) runMatmul(label string, m, n, k int, l, g, r, bias, out 
 }
 
 // runRowDot2 computes out[r] = sum_t x[r, t] * y[r, t] on the GPU, for (m, k)
-// x and y.
+// x and y.  y may be nil, in which case it is treated as all ones.
 func (acc *Accelerator) runRowDot2(label string, m, k int, x, y, out []float32) error {
 	if len(out) == 0 {
 		return nil
@@ -353,9 +365,14 @@ func (acc *Accelerator) runRowDot2(label string, m, k int, x, y, out []float32) 
 	if err != nil {
 		return err
 	}
-	yBuf, err := bufs.upload(acc, label+"-y", y, 0)
-	if err != nil {
-		return err
+	var hasY uint32
+	yBuf := acc.placeholder
+	if y != nil {
+		hasY = 1
+		yBuf, err = bufs.upload(acc, label+"-y", y, 0)
+		if err != nil {
+			return err
+		}
 	}
 	outSize := uint64(len(out)) * 4
 	outBuf, err := bufs.create(acc, label+"-out", outSize, wgpu.BufferUsageStorage|wgpu.BufferUsageCopySrc)
@@ -366,7 +383,7 @@ func (acc *Accelerator) runRowDot2(label string, m, k int, x, y, out []float32) 
 	if err != nil {
 		return err
 	}
-	params, err := bufs.params(acc, uint32(m), uint32(k))
+	params, err := bufs.params(acc, uint32(m), uint32(k), hasY)
 	if err != nil {
 		return err
 	}

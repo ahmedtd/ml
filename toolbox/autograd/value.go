@@ -1,11 +1,12 @@
 package autograd
 
 import (
+	"fmt"
 	"math/rand"
 	"slices"
 
+	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
-	"github.com/ahmedtd/ml/toolbox/simdops"
 )
 
 type OpType int
@@ -38,6 +39,13 @@ type Value struct {
 	// backpropagation.
 	DJDY  *array.AF32
 	DJDYT *array.AF32 // Transpose, calculated during for efficiency
+
+	// Scratch space for this node's contribution to the gradient of the loss
+	// with respect to each input, filled out during backpropagation.  The
+	// accelerator writes it here, and it is then added into the input's DJDY
+	// (an input may feed several nodes, so contributions must be summed).
+	// Not used by all operation types.
+	DJDX []*array.AF32
 
 	// Trainable marks a parameter: a concrete value that an optimizer should
 	// update using DJDY.  See Parameter.
@@ -112,6 +120,11 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 		b.Y.Set1(i, 0.1)
 	}
 
+	// Backprop needs the transpose of the input.
+	if x.YT == nil {
+		x.YT = array.MakeAF32(x.Y.Shape[1], x.Y.Shape[0])
+	}
+
 	v := &Value{
 		Op:    OpDenseLayer,
 		X:     []*Value{w, x, b},
@@ -119,6 +132,11 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 		YT:    array.MakeAF32(w.Y.Shape[0], x.Y.Shape[0]),
 		DJDY:  array.MakeAF32(x.Y.Shape[0], w.Y.Shape[0]),
 		DJDYT: array.MakeAF32(w.Y.Shape[0], x.Y.Shape[0]),
+		DJDX: []*array.AF32{
+			array.AF32CopyShape(w.Y),
+			array.AF32CopyShape(x.Y),
+			array.AF32CopyShape(b.Y),
+		},
 	}
 
 	return v, w, b
@@ -187,7 +205,9 @@ func Number(roots []*Value) {
 	}
 }
 
-func ForwardEvaluate(roots []*Value) {
+// ForwardEvaluate computes Y for every node reachable from roots, using acc
+// for the tensor operations.
+func ForwardEvaluate(acc toolbox.Accelerator, roots []*Value) error {
 	order := TopologicalSort(roots)
 	slices.Reverse(order)
 
@@ -205,37 +225,24 @@ func ForwardEvaluate(roots []*Value) {
 
 		case OpReLU:
 			a := cur.X[0]
-			for i := 0; i < len(cur.Y.V); i++ {
-				if a.Y.V[i] >= 0 {
-					cur.Y.V[i] = a.Y.V[i]
-				} else {
-					cur.Y.V[i] = 0
-				}
+			if err := acc.ReLUActivationGradient(a.Y, cur.DYDX[0]); err != nil {
+				return fmt.Errorf("while computing ReLU gradient: %w", err)
 			}
-			if err := (simdops.Accelerator{}).ReLUActivationGradient(a.Y, cur.DYDX[0]); err != nil {
-				panic(err)
+			copy(cur.Y.V, a.Y.V)
+			if err := acc.ReLUActivation(cur.Y); err != nil {
+				return fmt.Errorf("while computing ReLU: %w", err)
 			}
 
 		case OpDenseLayer:
 			w := cur.X[0]
 			x := cur.X[1]
 			b := cur.X[2]
-
-			inputSize := x.Y.Shape[1]
-			batchSize := cur.Y.Shape[0]
-			outputSize := cur.Y.Shape[1]
-			for k := 0; k < batchSize; k++ {
-				for i := 0; i < outputSize; i++ {
-					z := simdops.DenseDot2(
-						w.Y.V[i*inputSize:i*inputSize+inputSize],
-						x.Y.V[k*inputSize:k*inputSize+inputSize],
-					)
-					z += b.Y.At1(i)
-					cur.Y.Set2(k, i, z)
-				}
+			if err := acc.Dense(w.Y, x.Y, b.Y, cur.Y); err != nil {
+				return fmt.Errorf("while computing dense layer: %w", err)
 			}
+
 		default:
-			panic("unknown node.Op")
+			return fmt.Errorf("unknown op %v", cur.Op)
 		}
 
 		// Compute the transpose of the output, if a consumer needs it.
@@ -243,9 +250,15 @@ func ForwardEvaluate(roots []*Value) {
 			array.AF32Transpose(cur.Y, cur.YT)
 		}
 	}
+
+	return nil
 }
 
-func Backpropagate(roots []*Value) {
+// Backpropagate computes DJDY for every node reachable from roots, using acc
+// for the tensor operations.  The caller must have filled in each root's DJDY
+// with the gradient of the loss with respect to that root, and run
+// ForwardEvaluate.
+func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 	order := TopologicalSort(roots)
 
 	// Gradients are accumulated into each node's DJDY, so clear out the values
@@ -287,51 +300,40 @@ func Backpropagate(roots []*Value) {
 			}
 
 		case OpDenseLayer:
+			// y = x * transpose(w) + b
 			w := cur.X[0]
 			x := cur.X[1]
 			b := cur.X[2]
+			djdw, djdx, djdb := cur.DJDX[0], cur.DJDX[1], cur.DJDX[2]
 
-			inputSize := x.Y.Shape[1]
-			batchSize := cur.Y.Shape[0]
-			outputSize := cur.Y.Shape[1]
-
-			// y = wx + b, dy/dw is x
-			for i := 0; i < outputSize; i++ {
-				for j := 0; j < inputSize; j++ {
-					grad := simdops.DenseDot2(
-						cur.DJDYT.V[i*batchSize:i*batchSize+batchSize],
-						x.YT.V[j*batchSize:j*batchSize+batchSize],
-					)
-					w.DJDY.Set2(i, j, w.DJDY.At2(i, j)+grad)
-				}
+			// There's no activation function folded into this node, so pass
+			// a nil activation gradient.
+			if err := acc.BackpropDjdw(x.YT, cur.DJDYT, nil, djdw); err != nil {
+				return fmt.Errorf("while computing dense layer weight gradient: %w", err)
+			}
+			if err := acc.BackpropDjdb(cur.DJDYT, nil, djdb); err != nil {
+				return fmt.Errorf("while computing dense layer bias gradient: %w", err)
+			}
+			if err := acc.BackpropDjdx(cur.DJDY, nil, w.YT, djdx); err != nil {
+				return fmt.Errorf("while computing dense layer input gradient: %w", err)
 			}
 
-			// y = wx + b, dy/db is 1.  b is broadcast across the batch, so sum
-			// the gradient over the batch.
-			for i := 0; i < outputSize; i++ {
-				b.DJDY.V[i] += denseSum(cur.DJDYT.V[i*batchSize : i*batchSize+batchSize])
-			}
+			addInto(w.DJDY, djdw)
+			addInto(x.DJDY, djdx)
+			addInto(b.DJDY, djdb)
 
-			// y = wx + b, dy/dx is w
-			for k := 0; k < batchSize; k++ {
-				for j := 0; j < inputSize; j++ {
-					grad := simdops.DenseDot2(
-						cur.DJDY.V[k*outputSize:k*outputSize+outputSize],
-						w.YT.V[j*outputSize:j*outputSize+outputSize],
-					)
-					x.DJDY.Set2(k, j, x.DJDY.At2(k, j)+grad)
-				}
-			}
-
+		default:
+			return fmt.Errorf("unknown op %v", cur.Op)
 		}
-
 	}
+
+	return nil
 }
 
-func denseSum(v []float32) float32 {
-	var sum float32
-	for _, e := range v {
-		sum += e
+// addInto computes dst += src elementwise.
+func addInto(dst, src *array.AF32) {
+	d := dst.V[:len(src.V)]
+	for i, v := range src.V {
+		d[i] += v
 	}
-	return sum
 }

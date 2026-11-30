@@ -122,8 +122,10 @@ func (Accelerator) BackpropDjdw(xT, djdaT, dadzT, djdw *array.AF32) error {
 	if err := array.CheckShape("djdaT", djdaT, outputSize, batchSize); err != nil {
 		return err
 	}
-	if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
-		return err
+	if dadzT != nil {
+		if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
+			return err
+		}
 	}
 	if err := array.CheckShape("djdw", djdw, outputSize, inputSize); err != nil {
 		return err
@@ -131,8 +133,14 @@ func (Accelerator) BackpropDjdw(xT, djdaT, dadzT, djdw *array.AF32) error {
 
 	for i := 0; i < outputSize; i++ {
 		djdaRow := djdaT.V[i*batchSize : i*batchSize+batchSize]
-		dadzRow := dadzT.V[i*batchSize : i*batchSize+batchSize]
 		djdwRow := djdw.V[i*inputSize : i*inputSize+inputSize]
+		if dadzT == nil {
+			for j := range djdwRow {
+				djdwRow[j] = denseDot2SIMD(djdaRow, xT.V[j*batchSize:j*batchSize+batchSize])
+			}
+			continue
+		}
+		dadzRow := dadzT.V[i*batchSize : i*batchSize+batchSize]
 		for j := range djdwRow {
 			djdwRow[j] = denseDot3SIMD(djdaRow, dadzRow, xT.V[j*batchSize:j*batchSize+batchSize])
 		}
@@ -154,15 +162,26 @@ func (Accelerator) BackpropDjdb(djdaT, dadzT, djdb *array.AF32) error {
 		return err
 	}
 	outputSize, batchSize := djdaT.Shape[0], djdaT.Shape[1]
-	if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
-		return err
+	if dadzT != nil {
+		if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
+			return err
+		}
 	}
 	if array.CheckShape("djdb", djdb, outputSize) != nil && array.CheckShape("djdb", djdb, outputSize, 1) != nil {
 		return fmt.Errorf("djdb has shape %v, want [%d] or [%d 1]", djdb.Shape, outputSize, outputSize)
 	}
 
 	for i := 0; i < outputSize; i++ {
-		djdb.V[i] = denseDot2SIMD(djdaT.V[i*batchSize:i*batchSize+batchSize], dadzT.V[i*batchSize:i*batchSize+batchSize])
+		djdaRow := djdaT.V[i*batchSize : i*batchSize+batchSize]
+		if dadzT == nil {
+			var sum float32
+			for _, v := range djdaRow {
+				sum += v
+			}
+			djdb.V[i] = sum
+			continue
+		}
+		djdb.V[i] = denseDot2SIMD(djdaRow, dadzT.V[i*batchSize:i*batchSize+batchSize])
 	}
 	return nil
 }
@@ -186,8 +205,10 @@ func (Accelerator) BackpropDjdx(djda, dadz, wT, djdx *array.AF32) error {
 	}
 	batchSize, outputSize := djda.Shape[0], djda.Shape[1]
 	inputSize := wT.Shape[0]
-	if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
-		return err
+	if dadz != nil {
+		if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
+			return err
+		}
 	}
 	if err := array.CheckShape("wT", wT, inputSize, outputSize); err != nil {
 		return err
@@ -198,8 +219,14 @@ func (Accelerator) BackpropDjdx(djda, dadz, wT, djdx *array.AF32) error {
 
 	for k := 0; k < batchSize; k++ {
 		djdaRow := djda.V[k*outputSize : k*outputSize+outputSize]
-		dadzRow := dadz.V[k*outputSize : k*outputSize+outputSize]
 		djdxRow := djdx.V[k*inputSize : k*inputSize+inputSize]
+		if dadz == nil {
+			for j := range djdxRow {
+				djdxRow[j] = denseDot2SIMD(djdaRow, wT.V[j*outputSize:j*outputSize+outputSize])
+			}
+			continue
+		}
+		dadzRow := dadz.V[k*outputSize : k*outputSize+outputSize]
 		for j := range djdxRow {
 			djdxRow[j] = denseDot3SIMD(djdaRow, dadzRow, wT.V[j*outputSize:j*outputSize+outputSize])
 		}

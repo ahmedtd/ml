@@ -16,6 +16,8 @@ import (
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/simdops"
+	"github.com/ahmedtd/ml/toolbox/wgpuops"
 	"github.com/chewxy/math32"
 	"github.com/google/subcommands"
 	"github.com/sbinet/npyio/npz"
@@ -40,6 +42,8 @@ type TrainCommand struct {
 	fromCheckpointFile string
 	outputWeightFile   string
 
+	accelerator string
+
 	cpuProfileFile string
 }
 
@@ -62,6 +66,8 @@ func (c *TrainCommand) SetFlags(f *flag.FlagSet) {
 	//f.StringVar(&c.fromCheckpointFile, "from-checkpoint", "", "Path to initial weights to load for training")
 	f.StringVar(&c.outputWeightFile, "output-weight-file", "mnist-out.safetensors", "Path to save trained weights (safetensors format)")
 
+	f.StringVar(&c.accelerator, "accelerator", "simd", "Where to run the heavy math: \"simd\" (CPU) or \"wgpu\" (GPU)")
+
 	f.StringVar(&c.cpuProfileFile, "cpu-profile", "", "Write a CPU profile")
 }
 
@@ -74,6 +80,22 @@ func (c *TrainCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...interf
 }
 
 func (c *TrainCommand) executeErr(ctx context.Context) error {
+	var acc toolbox.Accelerator
+	switch c.accelerator {
+	case "simd":
+		acc = simdops.Accelerator{}
+	case "wgpu":
+		wacc, err := wgpuops.NewAccelerator(nil)
+		if err != nil {
+			return fmt.Errorf("while initializing wgpu accelerator: %w", err)
+		}
+		defer wacc.Close()
+		log.Printf("Using GPU adapter %q", wacc.AdapterInfo().Name)
+		acc = wacc
+	default:
+		return fmt.Errorf("unknown accelerator %q; want \"simd\" or \"wgpu\"", c.accelerator)
+	}
+
 	xTrain, yTrain, xTest, yTest, err := loadMNIST(c.dataFile)
 	if err != nil {
 		return fmt.Errorf("while loading MNIST data set: %w", err)
@@ -126,13 +148,17 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 
 			// Set the graph inputs and run forward eval.
 			x0.Y = x
-			autograd.ForwardEvaluate([]*autograd.Value{y3})
+			if err := autograd.ForwardEvaluate(acc, []*autograd.Value{y3}); err != nil {
+				return fmt.Errorf("while evaluating network: %w", err)
+			}
 
 			// Evaluate gradient of loss, and write it into DJDY of the top layer.
 			toolbox.SparseCategoricalCrossEntropyLossGradient(y, y3.Y, y3.DJDY)
 
 			// Push the gradient down through the evaluation graph.
-			autograd.Backpropagate([]*autograd.Value{y3})
+			if err := autograd.Backpropagate(acc, []*autograd.Value{y3}); err != nil {
+				return fmt.Errorf("while backpropagating: %w", err)
+			}
 
 			// Update the weights and biases.
 			adam.Step([]*autograd.Value{y3})
@@ -145,8 +171,14 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 		})
 
 		// Check performance on the train and test data sets.
-		trainLoss, trainPercent := evaluate(x0, y3, xTrain, yTrain)
-		testLoss, testPercent := evaluate(x0, y3, xTest, yTest)
+		trainLoss, trainPercent, err := evaluate(acc, x0, y3, xTrain, yTrain)
+		if err != nil {
+			return fmt.Errorf("while evaluating on training set: %w", err)
+		}
+		testLoss, testPercent, err := evaluate(acc, x0, y3, xTest, yTest)
+		if err != nil {
+			return fmt.Errorf("while evaluating on test set: %w", err)
+		}
 
 		log.Printf("epoch %d training-loss=%f training-pct=%.1f testing-loss=%f testing-pct=%.1f",
 			epoch,
@@ -167,7 +199,7 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 // The graph has a fixed batch size (the first dimension of x0.Y), so the data
 // set is pushed through in batch-sized chunks.  The final chunk is padded with
 // zeros, and the padding rows are ignored when scoring.
-func evaluate(x0, out *autograd.Value, x, y *array.AF32) (loss float32, percent float32) {
+func evaluate(acc toolbox.Accelerator, x0, out *autograd.Value, x, y *array.AF32) (loss float32, percent float32, err error) {
 	batchSize := x0.Y.Shape[0]
 	inputSize := x0.Y.Shape[1]
 	outputSize := out.Y.Shape[1]
@@ -187,7 +219,9 @@ func evaluate(x0, out *autograd.Value, x, y *array.AF32) (loss float32, percent 
 		copy(chunk.V, x.V[start*inputSize:(start+n)*inputSize])
 		clear(chunk.V[n*inputSize:])
 
-		autograd.ForwardEvaluate([]*autograd.Value{out})
+		if err := autograd.ForwardEvaluate(acc, []*autograd.Value{out}); err != nil {
+			return 0, 0, err
+		}
 
 		// Only score the rows that correspond to real samples.
 		pred := array.AF32Reshape(&array.AF32{V: out.Y.V[:n*outputSize]}, n, outputSize)
@@ -212,7 +246,7 @@ func evaluate(x0, out *autograd.Value, x, y *array.AF32) (loss float32, percent 
 	}
 
 	percent = float32(numCorrect) / float32(numSamples) * float32(100)
-	return loss, percent
+	return loss, percent, nil
 }
 
 func (c *TrainCommand) loadCheckpoint(net *toolbox.Network, aep *toolbox.AdamEvaluationParameters) error {

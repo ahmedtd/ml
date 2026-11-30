@@ -193,6 +193,61 @@ func TestAcceleratorConformance(t *testing.T) {
 					}
 				}
 				checkClose(t, "BackpropDjdx", djdx, want, absSum)
+
+				// The backprop methods again, with a nil activation gradient,
+				// which should be treated as all ones.  Fill the outputs with
+				// garbage first, to check that they are overwritten.
+				for _, out := range []*array.AF32{djdw, djdb, djdx} {
+					for i := range out.V {
+						out.V[i] = 42
+					}
+				}
+
+				if err := acc.BackpropDjdw(transposed(x), transposed(djda), nil, djdw); err != nil {
+					t.Fatalf("BackpropDjdw(nil dadzT): %v", err)
+				}
+				want = make([]float64, outputSize*inputSize)
+				absSum = make([]float64, outputSize*inputSize)
+				for i := range outputSize {
+					for j := range inputSize {
+						for k := range batchSize {
+							p := float64(djda.At2(k, i)) * float64(x.At2(k, j))
+							want[i*inputSize+j] += p
+							absSum[i*inputSize+j] += math.Abs(p)
+						}
+					}
+				}
+				checkClose(t, "BackpropDjdw(nil dadzT)", djdw, want, absSum)
+
+				if err := acc.BackpropDjdb(transposed(djda), nil, djdb); err != nil {
+					t.Fatalf("BackpropDjdb(nil dadzT): %v", err)
+				}
+				want = make([]float64, outputSize)
+				absSum = make([]float64, outputSize)
+				for i := range outputSize {
+					for k := range batchSize {
+						p := float64(djda.At2(k, i))
+						want[i] += p
+						absSum[i] += math.Abs(p)
+					}
+				}
+				checkClose(t, "BackpropDjdb(nil dadzT)", djdb, want, absSum)
+
+				if err := acc.BackpropDjdx(djda, nil, transposed(w), djdx); err != nil {
+					t.Fatalf("BackpropDjdx(nil dadz): %v", err)
+				}
+				want = make([]float64, batchSize*inputSize)
+				absSum = make([]float64, batchSize*inputSize)
+				for k := range batchSize {
+					for j := range inputSize {
+						for i := range outputSize {
+							p := float64(djda.At2(k, i)) * float64(w.At2(i, j))
+							want[k*inputSize+j] += p
+							absSum[k*inputSize+j] += math.Abs(p)
+						}
+					}
+				}
+				checkClose(t, "BackpropDjdx(nil dadz)", djdx, want, absSum)
 			})
 		}
 	}

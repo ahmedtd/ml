@@ -44,7 +44,8 @@ type Accelerator interface {
 	// Shapes:
 	//   - xT: (InputSize, BatchSize), the transposed layer input
 	//   - djdaT: (OutputSize, BatchSize), the transposed gradient of the loss wrt a
-	//   - dadzT: (OutputSize, BatchSize), the transposed activation gradient
+	//   - dadzT: (OutputSize, BatchSize), the transposed activation gradient,
+	//     or nil to treat it as all ones
 	//   - djdw: (OutputSize, InputSize), output
 	BackpropDjdw(xT, djdaT, dadzT, djdw *array.AF32) error
 
@@ -55,7 +56,8 @@ type Accelerator interface {
 	//
 	// Shapes:
 	//   - djdaT: (OutputSize, BatchSize), the transposed gradient of the loss wrt a
-	//   - dadzT: (OutputSize, BatchSize), the transposed activation gradient
+	//   - dadzT: (OutputSize, BatchSize), the transposed activation gradient,
+	//     or nil to treat it as all ones
 	//   - djdb: (OutputSize) or (OutputSize, 1), output
 	BackpropDjdb(djdaT, dadzT, djdb *array.AF32) error
 
@@ -66,7 +68,8 @@ type Accelerator interface {
 	//
 	// Shapes:
 	//   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
-	//   - dadz: (BatchSize, OutputSize), the activation gradient
+	//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to
+	//     treat it as all ones
 	//   - wT: (InputSize, OutputSize), the transposed layer weights
 	//   - djdx: (BatchSize, InputSize), output
 	BackpropDjdx(djda, dadz, wT, djdx *array.AF32) error
