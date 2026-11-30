@@ -12,11 +12,11 @@ import (
 	"log"
 	"math/rand"
 	"os"
-	"runtime/pprof"
 	"time"
 
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/autograd"
 	"github.com/ahmedtd/ml/toolbox/simdops"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 	"github.com/chewxy/math32"
@@ -30,7 +30,6 @@ func main() {
 	subcommands.Register(subcommands.CommandsCommand(), "")
 
 	subcommands.Register(&TrainCommand{}, "")
-	subcommands.Register(&InferCommand{}, "")
 
 	flag.Parse()
 	ctx := context.Background()
@@ -64,7 +63,7 @@ func (*TrainCommand) Usage() string {
 
 func (c *TrainCommand) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.dataFile, "data-file", "mnist.npz", "Path to the mnist.npz input file")
-	f.StringVar(&c.fromCheckpointFile, "from-checkpoint", "", "Path to initial weights to load for training")
+	//f.StringVar(&c.fromCheckpointFile, "from-checkpoint", "", "Path to initial weights to load for training")
 	f.StringVar(&c.outputWeightFile, "output-weight-file", "mnist-out.safetensors", "Path to save trained weights (safetensors format)")
 
 	f.StringVar(&c.accelerator, "accelerator", "simd", "Where to run the heavy math: \"simd\" (CPU) or \"wgpu\" (GPU)")
@@ -81,18 +80,6 @@ func (c *TrainCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...interf
 }
 
 func (c *TrainCommand) executeErr(ctx context.Context) error {
-	if c.cpuProfileFile != "" {
-		f, err := os.Create(c.cpuProfileFile)
-		if err != nil {
-			return fmt.Errorf("while creating CPU profile file: %w", err)
-		}
-		defer f.Close()
-		if err := pprof.StartCPUProfile(f); err != nil {
-			return fmt.Errorf("while starting CPU profile: %w", err)
-		}
-		defer pprof.StopCPUProfile()
-	}
-
 	var acc toolbox.Accelerator
 	switch c.accelerator {
 	case "simd":
@@ -140,30 +127,45 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 
 	r := rand.New(rand.NewSource(12345))
 
-	net := &toolbox.Network{
-		LossFunction: toolbox.SparseCategoricalCrossEntropyFromLogits,
-		Layers: []*toolbox.Layer{
-			toolbox.MakeDense(toolbox.ReLU, 28*28, 256, r),
-			toolbox.MakeDense(toolbox.ReLU, 256, 256, r),
-			toolbox.MakeDense(toolbox.Linear, 256, 10, r),
-		},
-	}
+	x0 := autograd.Concrete(array.MakeAF32(batchSize, xTrain.Shape[1]))
+	y1, _, _ := autograd.DenseLayer(28*28, 256, x0, r)
+	a1 := autograd.ReLUValue(y1)
+	y2, _, _ := autograd.DenseLayer(256, 256, a1, r)
+	a2 := autograd.ReLUValue(y2)
+	y3, _, _ := autograd.DenseLayer(256, 10, a2, r)
 
-	// TODO: Use 4 threads instead of 1 thread
-	aep := net.MakeAdamParameters(acc, 0.01, batchSize)
+	// Assign unique numeric IDs
+	//
+	// TODO: Replace with human-readable strings, for safetensor loading.
+	autograd.Number([]*autograd.Value{y3})
 
-	if c.fromCheckpointFile != "" {
-		if err := c.loadCheckpoint(net, aep); err != nil {
-			return fmt.Errorf("while loading initial checkpoint: %w", err)
-		}
-	}
+	adam := autograd.NewAdam(0.01)
 
 	for epoch := 0; epoch < 5; epoch++ {
+		trainStart := time.Now()
 		for batch := 0; batch < len(xs); batch++ {
-			if err := net.AdamStep(xs[batch], ys[batch], aep); err != nil {
-				return fmt.Errorf("while running Adam step: %w", err)
+			x := xs[batch]
+			y := ys[batch]
+
+			// Set the graph inputs and run forward eval.
+			x0.Y = x
+			if err := autograd.ForwardEvaluate(acc, []*autograd.Value{y3}); err != nil {
+				return fmt.Errorf("while evaluating network: %w", err)
 			}
+
+			// Evaluate gradient of loss, and write it into DJDY of the top layer.
+			toolbox.SparseCategoricalCrossEntropyLossGradient(y, y3.Y, y3.DJDY)
+
+			// Push the gradient down through the evaluation graph.
+			if err := autograd.Backpropagate(acc, []*autograd.Value{y3}); err != nil {
+				return fmt.Errorf("while backpropagating: %w", err)
+			}
+
+			// Update the weights and biases.
+			adam.Step([]*autograd.Value{y3})
 		}
+
+		trainTime := time.Since(trainStart)
 
 		// Shuffle batches so we present them in a different order in the next epoch.
 		r.Shuffle(len(xs), func(i, j int) {
@@ -171,142 +173,93 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 			ys[i], ys[j] = ys[j], ys[i]
 		})
 
-		if err := c.writeCheckpoint(net, aep); err != nil {
-			return fmt.Errorf("while writing checkpoint: %w", err)
-		}
-
 		checkStart := time.Now()
 
-		// Check performance on the train data set
-		trainPred, err := applyInBatches(acc, net, xTrain, batchSize)
+		//Check performance on the train and test data sets.
+		trainLoss, trainPercent, err := evaluate(acc, x0, y3, xTrain, yTrain)
 		if err != nil {
-			return fmt.Errorf("while evaluating training set: %w", err)
+			return fmt.Errorf("while evaluating on training set: %w", err)
 		}
-		numCorrectTrain := 0
-		for k := 0; k < trainPred.Shape[0]; k++ {
-			digit := 0
-			score := math32.Inf(-1)
-			for i := 0; i < 10; i++ {
-				if trainPred.At2(k, i) > score {
-					digit = i
-					score = trainPred.At2(k, i)
-				}
-			}
-
-			if float32(digit) == yTrain.At1(k) {
-				numCorrectTrain++
-			}
-		}
-		trainPercent := float32(numCorrectTrain) / float32(yTrain.Shape[0]) * float32(100)
-
-		// Check performance on the test data set.
-		testPred, err := applyInBatches(acc, net, xTest, batchSize)
+		testLoss, testPercent, err := evaluate(acc, x0, y3, xTest, yTest)
 		if err != nil {
-			return fmt.Errorf("while evaluating test set: %w", err)
+			return fmt.Errorf("while evaluating on test set: %w", err)
 		}
-		numCorrectTest := 0
-		for k := 0; k < testPred.Shape[0]; k++ {
-			digit := 0
-			score := math32.Inf(-1)
-			for i := 0; i < 10; i++ {
-				if testPred.At2(k, i) > score {
-					digit = i
-					score = testPred.At2(k, i)
-				}
-			}
 
-			if float32(digit) == yTest.At1(k) {
-				numCorrectTest++
-			}
-		}
-		testPercent := float32(numCorrectTest) / float32(yTest.Shape[0]) * float32(100)
-
-		checkElapsed := time.Since(checkStart)
+		checkTime := time.Since(checkStart)
 
 		log.Printf("epoch %d training-loss=%f training-pct=%.1f testing-loss=%f testing-pct=%.1f",
 			epoch,
-			net.Loss(yTrain, trainPred, xTrain.Shape[0]),
+			trainLoss,
 			trainPercent,
-			net.Loss(yTest, testPred, xTest.Shape[0]),
+			testLoss,
 			testPercent,
 		)
-		log.Printf("epoch %d timings overall=%.1f forward=%.1f loss=%.1f backprop=%.1f momentvectors=%.1f weightupdate=%.1f check=%.1f",
+		log.Printf("epoch %d timings total=%.3f train=%.3f check=%.3f",
 			epoch,
-			aep.Timings.Overall.Seconds()+checkElapsed.Seconds(),
-			aep.Timings.Forward.Seconds(),
-			aep.Timings.Loss.Seconds(),
-			aep.Timings.Backpropagation.Seconds(),
-			aep.Timings.MomentVectors.Seconds(),
-			aep.Timings.WeightUpdate.Seconds(),
-			checkElapsed.Seconds(),
+			trainTime.Seconds()+checkTime.Seconds(),
+			trainTime.Seconds(),
+			checkTime.Seconds(),
 		)
-		aep.Timings.Reset()
 	}
 
 	return nil
 }
 
-// applyInBatches runs net on x, batchSize rows at a time, and returns the
-// concatenated predictions.  Splitting the input keeps each accelerator call
-// within device limits (wgpu storage buffer bindings default to 128 MiB, which
-// the full MNIST training set exceeds).
-func applyInBatches(acc toolbox.Accelerator, net *toolbox.Network, x *array.AF32, batchSize int) (*array.AF32, error) {
-	numRows, inputSize := x.Shape[0], x.Shape[1]
-	var out *array.AF32
-	for start := 0; start < numRows; start += batchSize {
-		n := min(batchSize, numRows-start)
-		chunk := &array.AF32{V: x.V[start*inputSize : (start+n)*inputSize], Shape: []int{n, inputSize}}
-		pred, err := net.Apply(acc, chunk)
-		if err != nil {
-			return nil, err
+// evaluate runs the full data set (x, y) through the graph rooted at out, whose
+// input is x0, and returns the average loss and the percentage of samples
+// classified correctly.
+//
+// The graph has a fixed batch size (the first dimension of x0.Y), so the data
+// set is pushed through in batch-sized chunks.  The final chunk is padded with
+// zeros, and the padding rows are ignored when scoring.
+func evaluate(acc toolbox.Accelerator, x0, out *autograd.Value, x, y *array.AF32) (loss float32, percent float32, err error) {
+	batchSize := x0.Y.Shape[0]
+	inputSize := x0.Y.Shape[1]
+	outputSize := out.Y.Shape[1]
+	numSamples := x.Shape[0]
+
+	// Don't clobber whatever batch the caller had installed as the input.
+	savedInput := x0.Y
+	defer func() { x0.Y = savedInput }()
+
+	chunk := array.MakeAF32(batchSize, inputSize)
+	x0.Y = chunk
+
+	numCorrect := 0
+	for start := 0; start < numSamples; start += batchSize {
+		n := min(batchSize, numSamples-start)
+
+		copy(chunk.V, x.V[start*inputSize:(start+n)*inputSize])
+		clear(chunk.V[n*inputSize:])
+
+		if err := autograd.ForwardEvaluate(acc, []*autograd.Value{out}); err != nil {
+			return 0, 0, err
 		}
-		if out == nil {
-			out = array.MakeAF32(numRows, pred.Shape[1])
+
+		// Only score the rows that correspond to real samples.
+		pred := array.AF32Reshape(&array.AF32{V: out.Y.V[:n*outputSize]}, n, outputSize)
+		labels := array.AF32Reshape(&array.AF32{V: y.V[start : start+n]}, n)
+
+		loss += toolbox.SparseCategoricalCrossEntropyLoss(labels, pred, numSamples)
+
+		for k := 0; k < n; k++ {
+			digit := 0
+			score := math32.Inf(-1)
+			for i := 0; i < outputSize; i++ {
+				if pred.At2(k, i) > score {
+					digit = i
+					score = pred.At2(k, i)
+				}
+			}
+
+			if float32(digit) == labels.At1(k) {
+				numCorrect++
+			}
 		}
-		copy(out.V[start*pred.Shape[1]:], pred.V)
-	}
-	return out, nil
-}
-
-func (c *TrainCommand) loadCheckpoint(net *toolbox.Network, aep *toolbox.AdamEvaluationParameters) error {
-	f, err := os.Open(c.fromCheckpointFile)
-	if err != nil {
-		return fmt.Errorf("while opening checkpoint file: %w", err)
-	}
-	defer f.Close()
-
-	tensors, err := array.ReadSafeTensors(f)
-	if err != nil {
-		return fmt.Errorf("while reading checkpoint tensors: %w", err)
 	}
 
-	if err := net.LoadTensors(tensors); err != nil {
-		return fmt.Errorf("while restoring network: %w", err)
-	}
-	if err := aep.LoadTensors(tensors); err != nil {
-		return fmt.Errorf("while restoring Adam: %w", err)
-	}
-
-	return nil
-}
-
-func (c *TrainCommand) writeCheckpoint(net *toolbox.Network, aep *toolbox.AdamEvaluationParameters) error {
-	f, err := os.Create(c.outputWeightFile)
-	if err != nil {
-		return fmt.Errorf("while creating checkpoint file: %w", err)
-	}
-	defer f.Close()
-
-	tensors := map[string]*array.AF32{}
-
-	net.DumpTensors(tensors)
-	aep.DumpTensors(tensors)
-
-	if err := array.WriteSafeTensors(f, tensors); err != nil {
-		return fmt.Errorf("while writing checkpoint tensors: %w", err)
-	}
-
-	return nil
+	percent = float32(numCorrect) / float32(numSamples) * float32(100)
+	return loss, percent, nil
 }
 
 func loadMNIST(path string) (xTrain, yTrain, xTest, yTest *array.AF32, err error) {

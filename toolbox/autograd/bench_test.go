@@ -27,25 +27,6 @@ func BenchmarkMNISTStep(b *testing.B) {
 	}
 
 	for accName, acc := range testAccelerators(b) {
-
-		b.Run(accName+"/toolbox", func(b *testing.B) {
-			r := rand.New(rand.NewSource(1))
-			net := &toolbox.Network{
-				LossFunction: toolbox.SparseCategoricalCrossEntropyFromLogits,
-				Layers: []*toolbox.Layer{
-					toolbox.MakeDense(toolbox.ReLU, sizes[0], sizes[1], r),
-					toolbox.MakeDense(toolbox.ReLU, sizes[1], sizes[2], r),
-					toolbox.MakeDense(toolbox.Linear, sizes[2], sizes[3], r),
-				},
-			}
-			aep := net.MakeAdamParameters(acc, 0.01, batchSize)
-			for b.Loop() {
-				if err := net.AdamStep(x, y, aep); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-
 		b.Run(accName+"/autograd", func(b *testing.B) {
 			r := rand.New(rand.NewSource(1))
 			x0 := Concrete(x)

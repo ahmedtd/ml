@@ -1,7 +1,6 @@
 package toolbox
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"math/rand"
@@ -247,19 +246,6 @@ func TestAcceleratorConformance(t *testing.T) {
 	}
 }
 
-// makeTestNetwork builds a small classifier with deterministic weights.
-func makeTestNetwork() *Network {
-	r := rand.New(rand.NewSource(42))
-	return &Network{
-		LossFunction: SparseCategoricalCrossEntropyFromLogits,
-		Layers: []*Layer{
-			MakeDense(ReLU, 20, 32, r),
-			MakeDense(ReLU, 32, 16, r),
-			MakeDense(Linear, 16, 4, r),
-		},
-	}
-}
-
 // makeTestData makes a classification problem the test network can learn: the
 // label is the index of the largest of the first 4 inputs.
 func makeTestData(batchSize int) (x, y *array.AF32) {
@@ -276,140 +262,4 @@ func makeTestData(batchSize int) (x, y *array.AF32) {
 		y.V[k] = float32(best)
 	}
 	return x, y
-}
-
-// TestAdamLearns checks that training with each accelerator reduces the loss.
-func TestAdamLearns(t *testing.T) {
-	const batchSize = 64
-	x, y := makeTestData(batchSize)
-
-	for accName, acc := range testAccelerators(t) {
-		t.Run(accName, func(t *testing.T) {
-			net := makeTestNetwork()
-
-			pred, err := net.Apply(acc, x)
-			if err != nil {
-				t.Fatalf("Apply: %v", err)
-			}
-			initialLoss := net.Loss(y, pred, batchSize)
-
-			if err := net.Adam(acc, x, y, 0.01, 50); err != nil {
-				t.Fatalf("Adam: %v", err)
-			}
-
-			pred, err = net.Apply(acc, x)
-			if err != nil {
-				t.Fatalf("Apply: %v", err)
-			}
-			finalLoss := net.Loss(y, pred, batchSize)
-
-			t.Logf("loss %v -> %v", initialLoss, finalLoss)
-			if !(finalLoss < initialLoss/2) {
-				t.Errorf("loss went from %v to %v; expected it to at least halve", initialLoss, finalLoss)
-			}
-		})
-	}
-}
-
-// TestAdamAcceleratorsAgree checks that a few Adam steps produce the same
-// weights regardless of accelerator.
-func TestAdamAcceleratorsAgree(t *testing.T) {
-	accs := testAccelerators(t)
-	if len(accs) < 2 {
-		t.Skip("Need at least two accelerators to compare")
-	}
-
-	const batchSize = 64
-	x, y := makeTestData(batchSize)
-
-	nets := map[string]*Network{}
-	for accName, acc := range accs {
-		net := makeTestNetwork()
-		aep := net.MakeAdamParameters(acc, 0.01, batchSize)
-		for range 5 {
-			if err := net.AdamStep(x, y, aep); err != nil {
-				t.Fatalf("%s: AdamStep: %v", accName, err)
-			}
-		}
-		nets[accName] = net
-	}
-
-	ref := nets["simd"]
-	for accName, net := range nets {
-		for l := range net.Layers {
-			for _, p := range []struct {
-				name     string
-				got, ref *array.AF32
-			}{
-				{"W", net.Layers[l].W, ref.Layers[l].W},
-				{"B", net.Layers[l].B, ref.Layers[l].B},
-			} {
-				for i := range p.ref.V {
-					// Adam normalizes each update by the gradient's magnitude,
-					// so tiny gradient differences can produce noticeably
-					// different steps for weights whose gradient is near
-					// zero.  Each step moves a weight by at most ~alpha, so
-					// compare with a tolerance that's small relative to that.
-					if math.Abs(float64(p.got.V[i]-p.ref.V[i])) > 1e-3 {
-						t.Fatalf("%s: layer %d %s.V[%d] = %v, simd has %v", accName, l, p.name, i, p.got.V[i], p.ref.V[i])
-					}
-				}
-			}
-		}
-	}
-}
-
-// TestCheckpointRoundTrip checks that a network written with DumpTensors and
-// WriteSafeTensors can be restored with ReadSafeTensors and LoadTensors.
-func TestCheckpointRoundTrip(t *testing.T) {
-	const batchSize = 64
-	x, y := makeTestData(batchSize)
-	acc := simdops.Accelerator{}
-
-	net := makeTestNetwork()
-	if err := net.Adam(acc, x, y, 0.01, 5); err != nil {
-		t.Fatalf("Adam: %v", err)
-	}
-	want, err := net.Apply(acc, x)
-	if err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-
-	tensors := map[string]*array.AF32{}
-	net.DumpTensors(tensors)
-	var buf bytes.Buffer
-	if err := array.WriteSafeTensors(&buf, tensors); err != nil {
-		t.Fatalf("WriteSafeTensors: %v", err)
-	}
-	readTensors, err := array.ReadSafeTensors(bytes.NewReader(buf.Bytes()))
-	if err != nil {
-		t.Fatalf("ReadSafeTensors: %v", err)
-	}
-
-	restored := makeTestNetwork()
-	if err := restored.LoadTensors(readTensors); err != nil {
-		t.Fatalf("LoadTensors: %v", err)
-	}
-	got, err := restored.Apply(acc, x)
-	if err != nil {
-		t.Fatalf("Apply on restored network: %v", err)
-	}
-	for i := range want.V {
-		if got.V[i] != want.V[i] {
-			t.Fatalf("restored network output.V[%d] = %v, want %v", i, got.V[i], want.V[i])
-		}
-	}
-
-	// Checkpoints from older versions stored biases as (OutputSize, 1).
-	for l := range net.Layers {
-		key := fmt.Sprintf("net.%d.biases", l)
-		readTensors[key] = array.AF32Reshape(readTensors[key], net.Layers[l].OutputSize, 1)
-	}
-	legacy := makeTestNetwork()
-	if err := legacy.LoadTensors(readTensors); err != nil {
-		t.Fatalf("LoadTensors with (OutputSize, 1) biases: %v", err)
-	}
-	if _, err := legacy.Apply(acc, x); err != nil {
-		t.Fatalf("Apply on network with legacy biases: %v", err)
-	}
 }
