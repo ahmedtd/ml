@@ -227,11 +227,13 @@ func (net *Network) LoadTensors(tensors map[string]*array.AF32) error {
 		if !ok {
 			return fmt.Errorf("no entry for %s", biasKey)
 		}
-		wantBiasShape := []int{net.Layers[l].OutputSize, 1}
-		if !slices.Equal(biasTensor.Shape, wantBiasShape) {
-			return fmt.Errorf("wrong shape; got %v want %v", biasTensor.Shape, wantBiasShape)
+		// Biases are stored with shape (OutputSize).  Older checkpoints used
+		// (OutputSize, 1), so accept that too and reshape it.
+		outputSize := net.Layers[l].OutputSize
+		if !slices.Equal(biasTensor.Shape, []int{outputSize}) && !slices.Equal(biasTensor.Shape, []int{outputSize, 1}) {
+			return fmt.Errorf("%s has wrong shape; got %v want [%d] or [%d 1]", biasKey, biasTensor.Shape, outputSize, outputSize)
 		}
-		net.Layers[l].B = biasTensor
+		net.Layers[l].B = array.AF32Reshape(biasTensor, outputSize)
 	}
 
 	return nil

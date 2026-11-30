@@ -1,6 +1,7 @@
 package toolbox
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"math/rand"
@@ -283,5 +284,60 @@ func TestAdamAcceleratorsAgree(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestCheckpointRoundTrip checks that a network written with DumpTensors and
+// WriteSafeTensors can be restored with ReadSafeTensors and LoadTensors.
+func TestCheckpointRoundTrip(t *testing.T) {
+	const batchSize = 64
+	x, y := makeTestData(batchSize)
+	acc := simdops.Accelerator{}
+
+	net := makeTestNetwork()
+	if err := net.Adam(acc, x, y, 0.01, 5); err != nil {
+		t.Fatalf("Adam: %v", err)
+	}
+	want, err := net.Apply(acc, x)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	tensors := map[string]*array.AF32{}
+	net.DumpTensors(tensors)
+	var buf bytes.Buffer
+	if err := array.WriteSafeTensors(&buf, tensors); err != nil {
+		t.Fatalf("WriteSafeTensors: %v", err)
+	}
+	readTensors, err := array.ReadSafeTensors(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("ReadSafeTensors: %v", err)
+	}
+
+	restored := makeTestNetwork()
+	if err := restored.LoadTensors(readTensors); err != nil {
+		t.Fatalf("LoadTensors: %v", err)
+	}
+	got, err := restored.Apply(acc, x)
+	if err != nil {
+		t.Fatalf("Apply on restored network: %v", err)
+	}
+	for i := range want.V {
+		if got.V[i] != want.V[i] {
+			t.Fatalf("restored network output.V[%d] = %v, want %v", i, got.V[i], want.V[i])
+		}
+	}
+
+	// Checkpoints from older versions stored biases as (OutputSize, 1).
+	for l := range net.Layers {
+		key := fmt.Sprintf("net.%d.biases", l)
+		readTensors[key] = array.AF32Reshape(readTensors[key], net.Layers[l].OutputSize, 1)
+	}
+	legacy := makeTestNetwork()
+	if err := legacy.LoadTensors(readTensors); err != nil {
+		t.Fatalf("LoadTensors with (OutputSize, 1) biases: %v", err)
+	}
+	if _, err := legacy.Apply(acc, x); err != nil {
+		t.Fatalf("Apply on network with legacy biases: %v", err)
 	}
 }
