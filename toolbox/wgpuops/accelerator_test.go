@@ -6,7 +6,8 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"github.com/ahmedtd/ml/toolbox"
+	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/simdops"
 	"github.com/gogpu/wgpu"
 )
 
@@ -21,8 +22,8 @@ func newTestAccelerator(t *testing.T) *Accelerator {
 	return acc
 }
 
-func randAF32(r *rand.Rand, shape ...int) *toolbox.AF32 {
-	t := toolbox.MakeAF32(shape...)
+func randAF32(r *rand.Rand, shape ...int) *array.AF32 {
+	t := array.MakeAF32(shape...)
 	for i := range t.V {
 		t.V[i] = r.Float32()*2 - 1
 	}
@@ -32,7 +33,7 @@ func randAF32(r *rand.Rand, shape ...int) *toolbox.AF32 {
 // checkDense compares a against a float64 reference of x * transpose(w) + b.
 // The GPU accumulates in float32 in a different order than the reference, so
 // allow error proportional to the sum of absolute values of the terms.
-func checkDense(t *testing.T, w, x, b, a *toolbox.AF32) {
+func checkDense(t *testing.T, w, x, b, a *array.AF32) {
 	t.Helper()
 	outputSize, inputSize := w.Shape[0], w.Shape[1]
 	batchSize := x.Shape[0]
@@ -76,7 +77,7 @@ func TestDense(t *testing.T) {
 			w := randAF32(r, outputSize, inputSize)
 			x := randAF32(r, batchSize, inputSize)
 			b := randAF32(r, outputSize)
-			a := toolbox.MakeAF32(batchSize, outputSize)
+			a := array.MakeAF32(batchSize, outputSize)
 
 			if err := acc.Dense(w, x, b, a); err != nil {
 				t.Fatalf("Dense: %v", err)
@@ -89,39 +90,39 @@ func TestDense(t *testing.T) {
 func TestDenseShapeErrors(t *testing.T) {
 	acc := newTestAccelerator(t)
 
-	w := toolbox.MakeAF32(3, 4)
-	x := toolbox.MakeAF32(2, 4)
-	b := toolbox.MakeAF32(3)
-	a := toolbox.MakeAF32(2, 3)
+	w := array.MakeAF32(3, 4)
+	x := array.MakeAF32(2, 4)
+	b := array.MakeAF32(3)
+	a := array.MakeAF32(2, 3)
 
 	if err := acc.Dense(w, x, b, a); err != nil {
 		t.Fatalf("Dense with valid shapes: %v", err)
 	}
-	if err := acc.Dense(w, toolbox.MakeAF32(2, 5), b, a); err == nil {
+	if err := acc.Dense(w, array.MakeAF32(2, 5), b, a); err == nil {
 		t.Errorf("Dense with bad x shape: got nil error")
 	}
-	if err := acc.Dense(w, x, toolbox.MakeAF32(4), a); err == nil {
+	if err := acc.Dense(w, x, array.MakeAF32(4), a); err == nil {
 		t.Errorf("Dense with bad b shape: got nil error")
 	}
-	if err := acc.Dense(w, x, b, toolbox.MakeAF32(3, 2)); err == nil {
+	if err := acc.Dense(w, x, b, array.MakeAF32(3, 2)); err == nil {
 		t.Errorf("Dense with bad a shape: got nil error")
 	}
-	if err := acc.Dense(toolbox.MakeAF32(12), x, b, a); err == nil {
+	if err := acc.Dense(array.MakeAF32(12), x, b, a); err == nil {
 		t.Errorf("Dense with rank-1 w: got nil error")
 	}
 }
 
 // transposeAF32 returns a transposed copy of the rank-2 tensor t.
-func transposeAF32(t *toolbox.AF32) *toolbox.AF32 {
-	out := toolbox.MakeAF32(t.Shape[1], t.Shape[0])
-	toolbox.AF32Transpose(t, out)
+func transposeAF32(t *array.AF32) *array.AF32 {
+	out := array.MakeAF32(t.Shape[1], t.Shape[0])
+	array.AF32Transpose(t, out)
 	return out
 }
 
 // checkClose compares got against want64, a float64 reference, with tolerance
 // proportional to absSum64, the sum of absolute values of the terms that went
 // into each element.
-func checkClose(t *testing.T, name string, got *toolbox.AF32, want64, absSum64 []float64) {
+func checkClose(t *testing.T, name string, got *array.AF32, want64, absSum64 []float64) {
 	t.Helper()
 	for i := range want64 {
 		if math.Abs(float64(got.V[i])-want64[i]) > 1e-5*absSum64[i]+1e-6 {
@@ -156,7 +157,7 @@ func TestBackprop(t *testing.T) {
 			djdaT, dadzT := transposeAF32(djda), transposeAF32(dadz)
 
 			// djdw
-			djdw := toolbox.MakeAF32(outputSize, inputSize)
+			djdw := array.MakeAF32(outputSize, inputSize)
 			if err := acc.BackpropDjdw(xT, djdaT, dadzT, djdw); err != nil {
 				t.Fatalf("BackpropDjdw: %v", err)
 			}
@@ -174,7 +175,7 @@ func TestBackprop(t *testing.T) {
 			checkClose(t, "djdw", djdw, want, absSum)
 
 			// djdb, in both accepted shapes.
-			for _, djdb := range []*toolbox.AF32{toolbox.MakeAF32(outputSize), toolbox.MakeAF32(outputSize, 1)} {
+			for _, djdb := range []*array.AF32{array.MakeAF32(outputSize), array.MakeAF32(outputSize, 1)} {
 				if err := acc.BackpropDjdb(djdaT, dadzT, djdb); err != nil {
 					t.Fatalf("BackpropDjdb: %v", err)
 				}
@@ -191,7 +192,7 @@ func TestBackprop(t *testing.T) {
 			}
 
 			// djdx
-			djdx := toolbox.MakeAF32(batchSize, inputSize)
+			djdx := array.MakeAF32(batchSize, inputSize)
 			if err := acc.BackpropDjdx(djda, dadz, wT, djdx); err != nil {
 				t.Fatalf("BackpropDjdx: %v", err)
 			}
@@ -211,14 +212,14 @@ func TestBackprop(t *testing.T) {
 	}
 }
 
-// TestBackpropMatchesLayer checks that the GPU ops agree with the CPU
-// implementations in toolbox.Layer when called with identical arguments.
-func TestBackpropMatchesLayer(t *testing.T) {
+// TestBackpropMatchesSIMD checks that the GPU ops agree with the CPU
+// implementations in simdops when called with identical arguments.
+func TestBackpropMatchesSIMD(t *testing.T) {
 	acc := newTestAccelerator(t)
 	r := rand.New(rand.NewPCG(11, 12))
 
 	batchSize, inputSize, outputSize := 32, 50, 20
-	lay := &toolbox.Layer{InputSize: inputSize, OutputSize: outputSize}
+	var cpu simdops.Accelerator
 
 	x := randAF32(r, batchSize, inputSize)
 	w := randAF32(r, outputSize, inputSize)
@@ -227,7 +228,7 @@ func TestBackpropMatchesLayer(t *testing.T) {
 	xT, wT := transposeAF32(x), transposeAF32(w)
 	djdaT, dadzT := transposeAF32(djda), transposeAF32(dadz)
 
-	compare := func(name string, gpu, cpu *toolbox.AF32) {
+	compare := func(name string, gpu, cpu *array.AF32) {
 		t.Helper()
 		for i := range cpu.V {
 			if math.Abs(float64(gpu.V[i]-cpu.V[i])) > 1e-4 {
@@ -236,25 +237,31 @@ func TestBackpropMatchesLayer(t *testing.T) {
 		}
 	}
 
-	gpuDjdw, cpuDjdw := toolbox.MakeAF32(outputSize, inputSize), toolbox.MakeAF32(outputSize, inputSize)
+	gpuDjdw, cpuDjdw := array.MakeAF32(outputSize, inputSize), array.MakeAF32(outputSize, inputSize)
 	if err := acc.BackpropDjdw(xT, djdaT, dadzT, gpuDjdw); err != nil {
 		t.Fatalf("BackpropDjdw: %v", err)
 	}
-	lay.BackpropDjdw(xT, djdaT, dadzT, cpuDjdw)
+	if err := cpu.BackpropDjdw(xT, djdaT, dadzT, cpuDjdw); err != nil {
+		t.Fatalf("simdops.BackpropDjdw: %v", err)
+	}
 	compare("djdw", gpuDjdw, cpuDjdw)
 
-	gpuDjdb, cpuDjdb := toolbox.MakeAF32(outputSize, 1), toolbox.MakeAF32(outputSize, 1)
+	gpuDjdb, cpuDjdb := array.MakeAF32(outputSize, 1), array.MakeAF32(outputSize, 1)
 	if err := acc.BackpropDjdb(djdaT, dadzT, gpuDjdb); err != nil {
 		t.Fatalf("BackpropDjdb: %v", err)
 	}
-	lay.BackpropDjdb(djdaT, dadzT, cpuDjdb)
+	if err := cpu.BackpropDjdb(djdaT, dadzT, cpuDjdb); err != nil {
+		t.Fatalf("simdops.BackpropDjdb: %v", err)
+	}
 	compare("djdb", gpuDjdb, cpuDjdb)
 
-	gpuDjdx, cpuDjdx := toolbox.MakeAF32(batchSize, inputSize), toolbox.MakeAF32(batchSize, inputSize)
+	gpuDjdx, cpuDjdx := array.MakeAF32(batchSize, inputSize), array.MakeAF32(batchSize, inputSize)
 	if err := acc.BackpropDjdx(djda, dadz, wT, gpuDjdx); err != nil {
 		t.Fatalf("BackpropDjdx: %v", err)
 	}
-	lay.BackpropDjdx(djda, dadz, wT, cpuDjdx)
+	if err := cpu.BackpropDjdx(djda, dadz, wT, cpuDjdx); err != nil {
+		t.Fatalf("simdops.BackpropDjdx: %v", err)
+	}
 	compare("djdx", gpuDjdx, cpuDjdx)
 }
 
@@ -262,29 +269,29 @@ func TestBackpropShapeErrors(t *testing.T) {
 	acc := newTestAccelerator(t)
 
 	// batchSize=2, inputSize=4, outputSize=3
-	xT := toolbox.MakeAF32(4, 2)
-	djdaT := toolbox.MakeAF32(3, 2)
-	dadzT := toolbox.MakeAF32(3, 2)
-	djda := toolbox.MakeAF32(2, 3)
-	dadz := toolbox.MakeAF32(2, 3)
-	wT := toolbox.MakeAF32(4, 3)
+	xT := array.MakeAF32(4, 2)
+	djdaT := array.MakeAF32(3, 2)
+	dadzT := array.MakeAF32(3, 2)
+	djda := array.MakeAF32(2, 3)
+	dadz := array.MakeAF32(2, 3)
+	wT := array.MakeAF32(4, 3)
 
-	if err := acc.BackpropDjdw(xT, djdaT, dadzT, toolbox.MakeAF32(4, 3)); err == nil {
+	if err := acc.BackpropDjdw(xT, djdaT, dadzT, array.MakeAF32(4, 3)); err == nil {
 		t.Errorf("BackpropDjdw with bad djdw shape: got nil error")
 	}
-	if err := acc.BackpropDjdw(xT, djdaT, toolbox.MakeAF32(2, 3), toolbox.MakeAF32(3, 4)); err == nil {
+	if err := acc.BackpropDjdw(xT, djdaT, array.MakeAF32(2, 3), array.MakeAF32(3, 4)); err == nil {
 		t.Errorf("BackpropDjdw with bad dadzT shape: got nil error")
 	}
-	if err := acc.BackpropDjdb(djdaT, dadzT, toolbox.MakeAF32(2)); err == nil {
+	if err := acc.BackpropDjdb(djdaT, dadzT, array.MakeAF32(2)); err == nil {
 		t.Errorf("BackpropDjdb with bad djdb shape: got nil error")
 	}
-	if err := acc.BackpropDjdb(djdaT, dadzT, toolbox.MakeAF32(1, 3)); err == nil {
+	if err := acc.BackpropDjdb(djdaT, dadzT, array.MakeAF32(1, 3)); err == nil {
 		t.Errorf("BackpropDjdb with djdb shape [1 3]: got nil error")
 	}
-	if err := acc.BackpropDjdx(djda, dadz, toolbox.MakeAF32(3, 4), toolbox.MakeAF32(2, 4)); err == nil {
+	if err := acc.BackpropDjdx(djda, dadz, array.MakeAF32(3, 4), array.MakeAF32(2, 4)); err == nil {
 		t.Errorf("BackpropDjdx with bad wT shape: got nil error")
 	}
-	if err := acc.BackpropDjdx(djda, dadz, wT, toolbox.MakeAF32(2, 3)); err == nil {
+	if err := acc.BackpropDjdx(djda, dadz, wT, array.MakeAF32(2, 3)); err == nil {
 		t.Errorf("BackpropDjdx with bad djdx shape: got nil error")
 	}
 }
@@ -339,37 +346,39 @@ func TestSoftwareFallback(t *testing.T) {
 	w := randAF32(r, 20, 30)
 	x := randAF32(r, 18, 30)
 	b := randAF32(r, 20)
-	a := toolbox.MakeAF32(18, 20)
+	a := array.MakeAF32(18, 20)
 	if err := acc.Dense(w, x, b, a); err != nil {
 		t.Fatalf("Dense: %v", err)
 	}
 	checkDense(t, w, x, b, a)
 
 	// Backprop ops: compare against the CPU implementations.
-	lay := &toolbox.Layer{InputSize: 30, OutputSize: 20}
+	var cpu simdops.Accelerator
 	djda, dadz := randAF32(r, 18, 20), randAF32(r, 18, 20)
 	xT, wT := transposeAF32(x), transposeAF32(w)
 	djdaT, dadzT := transposeAF32(djda), transposeAF32(dadz)
 	for _, c := range []struct {
 		name     string
-		out, ref *toolbox.AF32
-		gpu      func(out *toolbox.AF32) error
-		cpu      func(out *toolbox.AF32)
+		out, ref *array.AF32
+		gpu      func(out *array.AF32) error
+		cpu      func(out *array.AF32) error
 	}{
-		{"djdw", toolbox.MakeAF32(20, 30), toolbox.MakeAF32(20, 30),
-			func(o *toolbox.AF32) error { return acc.BackpropDjdw(xT, djdaT, dadzT, o) },
-			func(o *toolbox.AF32) { lay.BackpropDjdw(xT, djdaT, dadzT, o) }},
-		{"djdb", toolbox.MakeAF32(20, 1), toolbox.MakeAF32(20, 1),
-			func(o *toolbox.AF32) error { return acc.BackpropDjdb(djdaT, dadzT, o) },
-			func(o *toolbox.AF32) { lay.BackpropDjdb(djdaT, dadzT, o) }},
-		{"djdx", toolbox.MakeAF32(18, 30), toolbox.MakeAF32(18, 30),
-			func(o *toolbox.AF32) error { return acc.BackpropDjdx(djda, dadz, wT, o) },
-			func(o *toolbox.AF32) { lay.BackpropDjdx(djda, dadz, wT, o) }},
+		{"djdw", array.MakeAF32(20, 30), array.MakeAF32(20, 30),
+			func(o *array.AF32) error { return acc.BackpropDjdw(xT, djdaT, dadzT, o) },
+			func(o *array.AF32) error { return cpu.BackpropDjdw(xT, djdaT, dadzT, o) }},
+		{"djdb", array.MakeAF32(20, 1), array.MakeAF32(20, 1),
+			func(o *array.AF32) error { return acc.BackpropDjdb(djdaT, dadzT, o) },
+			func(o *array.AF32) error { return cpu.BackpropDjdb(djdaT, dadzT, o) }},
+		{"djdx", array.MakeAF32(18, 30), array.MakeAF32(18, 30),
+			func(o *array.AF32) error { return acc.BackpropDjdx(djda, dadz, wT, o) },
+			func(o *array.AF32) error { return cpu.BackpropDjdx(djda, dadz, wT, o) }},
 	} {
 		if err := c.gpu(c.out); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		c.cpu(c.ref)
+		if err := c.cpu(c.ref); err != nil {
+			t.Fatalf("simdops %s: %v", c.name, err)
+		}
 		for i := range c.ref.V {
 			if math.Abs(float64(c.out.V[i]-c.ref.V[i])) > 1e-4 {
 				t.Fatalf("%s.V[%d]: gpu %v, cpu %v", c.name, i, c.out.V[i], c.ref.V[i])
@@ -377,7 +386,7 @@ func TestSoftwareFallback(t *testing.T) {
 		}
 	}
 
-	z := &toolbox.AF32{V: []float32{1, -2, 3, -4}, Shape: []int{2, 2}}
+	z := &array.AF32{V: []float32{1, -2, 3, -4}, Shape: []int{2, 2}}
 	if err := acc.ReLUActivation(z); err != nil {
 		t.Fatalf("ReLUActivation: %v", err)
 	}

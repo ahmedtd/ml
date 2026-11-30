@@ -3,6 +3,9 @@ package toolbox
 import (
 	"math/rand"
 	"slices"
+
+	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/simdops"
 )
 
 type OpType int
@@ -23,32 +26,32 @@ type Value struct {
 	X []*Value
 
 	// The output of this node, filled out during forward evaluation
-	Y  *AF32
-	YT *AF32 // Transpose, calculated during forward evaluation
+	Y  *array.AF32
+	YT *array.AF32 // Transpose, calculated during forward evaluation
 
 	// Scratch value filled out during forward computation, to save the gradient
 	// of the output with respect to each input.  Not used by all operation
 	// types.
-	DYDX []*AF32
+	DYDX []*array.AF32
 
 	// Gradient of loss with respect to output, filled out during
 	// backpropagation.
-	DJDY  *AF32
-	DJDYT *AF32 // Transpose, calculated during for efficiency
+	DJDY  *array.AF32
+	DJDYT *array.AF32 // Transpose, calculated during for efficiency
 }
 
-func Concrete(y *AF32) *Value {
+func Concrete(y *array.AF32) *Value {
 	v := &Value{
 		Op:   OpConcrete,
 		Y:    y,
-		DJDY: AF32CopyShape(y),
+		DJDY: array.AF32CopyShape(y),
 	}
 
 	// Transposes only make sense for matrices.
 	if len(y.Shape) == 2 {
-		v.YT = AF32CopyShape(y)
-		AF32Transpose(y, v.YT)
-		v.DJDYT = AF32CopyShape(y)
+		v.YT = array.AF32CopyShape(y)
+		array.AF32Transpose(y, v.YT)
+		v.DJDYT = array.AF32CopyShape(y)
 	}
 
 	return v
@@ -59,16 +62,16 @@ func Add(a, b *Value) *Value {
 		panic("a.Output.Shape != b.Output.Shape")
 	}
 
-	y := AF32CopyShape(a.Y)
-	yT := AF32CopyShape(a.Y)
-	AF32Transpose(a.Y, yT)
+	y := array.AF32CopyShape(a.Y)
+	yT := array.AF32CopyShape(a.Y)
+	array.AF32Transpose(a.Y, yT)
 
 	return &Value{
 		Op:   OpAdd,
 		X:    []*Value{a, b},
 		Y:    y,
 		YT:   yT,
-		DJDY: MakeAF32(a.Y.Shape...),
+		DJDY: array.MakeAF32(a.Y.Shape...),
 	}
 }
 
@@ -80,7 +83,7 @@ func Add(a, b *Value) *Value {
 //
 // Result has shape (batchSize, outputSize)
 func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/, *Value /*w*/, *Value /*b*/) {
-	w := Concrete(MakeAF32(outputSize, inputSize))
+	w := Concrete(array.MakeAF32(outputSize, inputSize))
 	for i := 0; i < outputSize; i++ {
 		for j := 0; j < inputSize; j++ {
 			// Magical weight initialization copied from keras.
@@ -88,7 +91,7 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 		}
 	}
 
-	b := Concrete(MakeAF32(outputSize))
+	b := Concrete(array.MakeAF32(outputSize))
 	for i := 0; i < outputSize; i++ {
 		b.Y.Set1(i, 0.1)
 	}
@@ -96,10 +99,10 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 	v := &Value{
 		Op:    OpDenseLayer,
 		X:     []*Value{w, x, b},
-		Y:     MakeAF32(x.Y.Shape[0], w.Y.Shape[0]),
-		YT:    MakeAF32(w.Y.Shape[0], x.Y.Shape[0]),
-		DJDY:  MakeAF32(x.Y.Shape[0], w.Y.Shape[0]),
-		DJDYT: MakeAF32(w.Y.Shape[0], x.Y.Shape[0]),
+		Y:     array.MakeAF32(x.Y.Shape[0], w.Y.Shape[0]),
+		YT:    array.MakeAF32(w.Y.Shape[0], x.Y.Shape[0]),
+		DJDY:  array.MakeAF32(x.Y.Shape[0], w.Y.Shape[0]),
+		DJDYT: array.MakeAF32(w.Y.Shape[0], x.Y.Shape[0]),
 	}
 
 	return v, w, b
@@ -109,12 +112,12 @@ func ReLUValue(x *Value) *Value {
 	v := &Value{
 		Op:   OpReLU,
 		X:    []*Value{x},
-		DYDX: []*AF32{MakeAF32(x.Y.Shape...)},
-		Y:    MakeAF32(x.Y.Shape...),
-		DJDY: MakeAF32(x.Y.Shape...),
+		DYDX: []*array.AF32{array.MakeAF32(x.Y.Shape...)},
+		Y:    array.MakeAF32(x.Y.Shape...),
+		DJDY: array.MakeAF32(x.Y.Shape...),
 	}
 	if len(x.Y.Shape) == 2 {
-		v.YT = MakeAF32(x.Y.Shape[1], x.Y.Shape[0])
+		v.YT = array.MakeAF32(x.Y.Shape[1], x.Y.Shape[0])
 	}
 	return v
 }
@@ -203,7 +206,7 @@ func ForwardEvaluate(roots []*Value) {
 			outputSize := cur.Y.Shape[1]
 			for k := 0; k < batchSize; k++ {
 				for i := 0; i < outputSize; i++ {
-					z := denseDot2SIMD(
+					z := simdops.DenseDot2(
 						w.Y.V[i*inputSize:i*inputSize+inputSize],
 						x.Y.V[k*inputSize:k*inputSize+inputSize],
 					)
@@ -217,7 +220,7 @@ func ForwardEvaluate(roots []*Value) {
 
 		// Compute the transpose of the output, if a consumer needs it.
 		if cur.YT != nil {
-			AF32Transpose(cur.Y, cur.YT)
+			array.AF32Transpose(cur.Y, cur.YT)
 		}
 	}
 }
@@ -238,7 +241,7 @@ func Backpropagate(roots []*Value) {
 		// gradient of the loss with respect to the output of this node.
 
 		if cur.DJDYT != nil {
-			AF32Transpose(cur.DJDY, cur.DJDYT)
+			array.AF32Transpose(cur.DJDY, cur.DJDYT)
 		}
 
 		switch cur.Op {
@@ -275,7 +278,7 @@ func Backpropagate(roots []*Value) {
 			// y = wx + b, dy/dw is x
 			for i := 0; i < outputSize; i++ {
 				for j := 0; j < inputSize; j++ {
-					grad := denseDot2SIMD(
+					grad := simdops.DenseDot2(
 						cur.DJDYT.V[i*batchSize:i*batchSize+batchSize],
 						x.YT.V[j*batchSize:j*batchSize+batchSize],
 					)
@@ -292,7 +295,7 @@ func Backpropagate(roots []*Value) {
 			// y = wx + b, dy/dx is w
 			for k := 0; k < batchSize; k++ {
 				for j := 0; j < inputSize; j++ {
-					grad := denseDot2SIMD(
+					grad := simdops.DenseDot2(
 						cur.DJDY.V[k*outputSize:k*outputSize+outputSize],
 						w.YT.V[j*outputSize:j*outputSize+outputSize],
 					)

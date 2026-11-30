@@ -1,6 +1,6 @@
 //go:build !goexperiment.simd || !amd64
 
-package toolbox
+package simdops
 
 func denseDot2SIMD(x []float32, y []float32) float32 {
 	if len(x) != len(y) {

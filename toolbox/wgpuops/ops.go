@@ -3,9 +3,8 @@ package wgpuops
 import (
 	"fmt"
 	"math"
-	"slices"
 
-	"github.com/ahmedtd/ml/toolbox"
+	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/gogpu/wgpu"
 )
 
@@ -18,29 +17,29 @@ import (
 //   - x: (BatchSize, InputSize)
 //   - b: (OutputSize)
 //   - a: (BatchSize, OutputSize)
-func (acc *Accelerator) Dense(w, x, b, a *toolbox.AF32) error {
-	if err := checkRank("w", w, 2); err != nil {
+func (acc *Accelerator) Dense(w, x, b, a *array.AF32) error {
+	if err := array.CheckRank("w", w, 2); err != nil {
 		return err
 	}
-	if err := checkRank("x", x, 2); err != nil {
+	if err := array.CheckRank("x", x, 2); err != nil {
 		return err
 	}
 	outputSize, inputSize := w.Shape[0], w.Shape[1]
 	batchSize := x.Shape[0]
-	if err := checkShape("x", x, batchSize, inputSize); err != nil {
+	if err := array.CheckShape("x", x, batchSize, inputSize); err != nil {
 		return err
 	}
-	if err := checkShape("b", b, outputSize); err != nil {
+	if err := array.CheckShape("b", b, outputSize); err != nil {
 		return err
 	}
-	if err := checkShape("a", a, batchSize, outputSize); err != nil {
+	if err := array.CheckShape("a", a, batchSize, outputSize); err != nil {
 		return err
 	}
 
 	return acc.runMatmul("dense", batchSize, outputSize, inputSize, x.V, nil, w.V, b.V, a.V)
 }
 
-// BackpropDjdw is the equivalent of toolbox.Layer.BackpropDjdw:
+// BackpropDjdw is the equivalent of simdops.Accelerator.BackpropDjdw:
 //
 //	djdw[i, j] = sum_k djdaT[i, k] * dadzT[i, k] * xT[j, k]
 //
@@ -49,29 +48,29 @@ func (acc *Accelerator) Dense(w, x, b, a *toolbox.AF32) error {
 //   - djdaT: (OutputSize, BatchSize), the transposed gradient of the loss wrt a
 //   - dadzT: (OutputSize, BatchSize), the transposed activation gradient
 //   - djdw: (OutputSize, InputSize), output
-func (acc *Accelerator) BackpropDjdw(xT, djdaT, dadzT, djdw *toolbox.AF32) error {
-	if err := checkRank("xT", xT, 2); err != nil {
+func (acc *Accelerator) BackpropDjdw(xT, djdaT, dadzT, djdw *array.AF32) error {
+	if err := array.CheckRank("xT", xT, 2); err != nil {
 		return err
 	}
-	if err := checkRank("djdaT", djdaT, 2); err != nil {
+	if err := array.CheckRank("djdaT", djdaT, 2); err != nil {
 		return err
 	}
 	inputSize, batchSize := xT.Shape[0], xT.Shape[1]
 	outputSize := djdaT.Shape[0]
-	if err := checkShape("djdaT", djdaT, outputSize, batchSize); err != nil {
+	if err := array.CheckShape("djdaT", djdaT, outputSize, batchSize); err != nil {
 		return err
 	}
-	if err := checkShape("dadzT", dadzT, outputSize, batchSize); err != nil {
+	if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
 		return err
 	}
-	if err := checkShape("djdw", djdw, outputSize, inputSize); err != nil {
+	if err := array.CheckShape("djdw", djdw, outputSize, inputSize); err != nil {
 		return err
 	}
 
 	return acc.runMatmul("djdw", outputSize, inputSize, batchSize, djdaT.V, dadzT.V, xT.V, nil, djdw.V)
 }
 
-// BackpropDjdb is the equivalent of toolbox.Layer.BackpropDjdb:
+// BackpropDjdb is the equivalent of simdops.Accelerator.BackpropDjdb:
 //
 //	djdb[i] = sum_k djdaT[i, k] * dadzT[i, k]
 //
@@ -79,22 +78,22 @@ func (acc *Accelerator) BackpropDjdw(xT, djdaT, dadzT, djdw *toolbox.AF32) error
 //   - djdaT: (OutputSize, BatchSize), the transposed gradient of the loss wrt a
 //   - dadzT: (OutputSize, BatchSize), the transposed activation gradient
 //   - djdb: (OutputSize) or (OutputSize, 1), output
-func (acc *Accelerator) BackpropDjdb(djdaT, dadzT, djdb *toolbox.AF32) error {
-	if err := checkRank("djdaT", djdaT, 2); err != nil {
+func (acc *Accelerator) BackpropDjdb(djdaT, dadzT, djdb *array.AF32) error {
+	if err := array.CheckRank("djdaT", djdaT, 2); err != nil {
 		return err
 	}
 	outputSize, batchSize := djdaT.Shape[0], djdaT.Shape[1]
-	if err := checkShape("dadzT", dadzT, outputSize, batchSize); err != nil {
+	if err := array.CheckShape("dadzT", dadzT, outputSize, batchSize); err != nil {
 		return err
 	}
-	if checkShape("djdb", djdb, outputSize) != nil && checkShape("djdb", djdb, outputSize, 1) != nil {
+	if array.CheckShape("djdb", djdb, outputSize) != nil && array.CheckShape("djdb", djdb, outputSize, 1) != nil {
 		return fmt.Errorf("djdb has shape %v, want [%d] or [%d 1]", djdb.Shape, outputSize, outputSize)
 	}
 
 	return acc.runRowDot2("djdb", outputSize, batchSize, djdaT.V, dadzT.V, djdb.V)
 }
 
-// BackpropDjdx is the equivalent of toolbox.Layer.BackpropDjdx:
+// BackpropDjdx is the equivalent of simdops.Accelerator.BackpropDjdx:
 //
 //	djdx[k, j] = sum_i djda[k, i] * dadz[k, i] * wT[j, i]
 //
@@ -103,22 +102,22 @@ func (acc *Accelerator) BackpropDjdb(djdaT, dadzT, djdb *toolbox.AF32) error {
 //   - dadz: (BatchSize, OutputSize), the activation gradient
 //   - wT: (InputSize, OutputSize), the transposed layer weights
 //   - djdx: (BatchSize, InputSize), output
-func (acc *Accelerator) BackpropDjdx(djda, dadz, wT, djdx *toolbox.AF32) error {
-	if err := checkRank("djda", djda, 2); err != nil {
+func (acc *Accelerator) BackpropDjdx(djda, dadz, wT, djdx *array.AF32) error {
+	if err := array.CheckRank("djda", djda, 2); err != nil {
 		return err
 	}
-	if err := checkRank("wT", wT, 2); err != nil {
+	if err := array.CheckRank("wT", wT, 2); err != nil {
 		return err
 	}
 	batchSize, outputSize := djda.Shape[0], djda.Shape[1]
 	inputSize := wT.Shape[0]
-	if err := checkShape("dadz", dadz, batchSize, outputSize); err != nil {
+	if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
 		return err
 	}
-	if err := checkShape("wT", wT, inputSize, outputSize); err != nil {
+	if err := array.CheckShape("wT", wT, inputSize, outputSize); err != nil {
 		return err
 	}
-	if err := checkShape("djdx", djdx, batchSize, inputSize); err != nil {
+	if err := array.CheckShape("djdx", djdx, batchSize, inputSize); err != nil {
 		return err
 	}
 
@@ -127,8 +126,8 @@ func (acc *Accelerator) BackpropDjdx(djda, dadz, wT, djdx *toolbox.AF32) error {
 
 // ReLUActivation computes z = max(z, 0) elementwise, in place.  z may have any
 // shape.
-func (acc *Accelerator) ReLUActivation(z *toolbox.AF32) error {
-	if err := checkStorage("z", z); err != nil {
+func (acc *Accelerator) ReLUActivation(z *array.AF32) error {
+	if err := array.CheckStorage("z", z); err != nil {
 		return err
 	}
 	if len(z.V) == 0 {
@@ -329,39 +328,6 @@ func (acc *Accelerator) runRowDot2(label string, m, k int, x, y, out []float32) 
 	}
 
 	return readback(staging, out)
-}
-
-// checkRank verifies that t has the given rank and that its storage matches
-// its shape.
-func checkRank(name string, t *toolbox.AF32, rank int) error {
-	if len(t.Shape) != rank {
-		return fmt.Errorf("%s must be rank %d, got shape %v", name, rank, t.Shape)
-	}
-	return checkStorage(name, t)
-}
-
-// checkShape verifies that t has exactly the given shape and that its storage
-// matches its shape.
-func checkShape(name string, t *toolbox.AF32, shape ...int) error {
-	if !slices.Equal(t.Shape, shape) {
-		return fmt.Errorf("%s has shape %v, want %v", name, t.Shape, shape)
-	}
-	return checkStorage(name, t)
-}
-
-// checkStorage verifies that t's storage length matches its shape.
-func checkStorage(name string, t *toolbox.AF32) error {
-	n := 1
-	for _, s := range t.Shape {
-		if s < 0 {
-			return fmt.Errorf("%s has invalid shape %v", name, t.Shape)
-		}
-		n *= s
-	}
-	if n != len(t.V) {
-		return fmt.Errorf("%s has shape %v (%d elements) but storage of length %d", name, t.Shape, n, len(t.V))
-	}
-	return nil
 }
 
 // checkBindingSize verifies that a tensor of n float32s fits in a single

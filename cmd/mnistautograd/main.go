@@ -14,6 +14,7 @@ import (
 	"os"
 
 	"github.com/ahmedtd/ml/toolbox"
+	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/chewxy/math32"
 	"github.com/google/subcommands"
 	"github.com/sbinet/npyio/npz"
@@ -80,13 +81,13 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 	// Group training data into batches, discarding the last
 	// partially-full batch.
 	batchSize := 2048
-	xs := []*toolbox.AF32{}
-	ys := []*toolbox.AF32{}
+	xs := []*array.AF32{}
+	ys := []*array.AF32{}
 
 	sliceStart := 0
 	for sliceStart < xTrain.Shape[0] {
-		x := toolbox.MakeAF32(batchSize, xTrain.Shape[1])
-		y := toolbox.MakeAF32(batchSize)
+		x := array.MakeAF32(batchSize, xTrain.Shape[1])
+		y := array.MakeAF32(batchSize)
 		for k := 0; k < batchSize; k++ {
 			for j := 0; j < xTrain.Shape[1]; j++ {
 				x.Set2(k, j, xTrain.At2((sliceStart+k)%xTrain.Shape[0], j))
@@ -103,7 +104,7 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 
 	r := rand.New(rand.NewSource(12345))
 
-	x0 := toolbox.Concrete(toolbox.MakeAF32(batchSize, xTrain.Shape[1]))
+	x0 := toolbox.Concrete(array.MakeAF32(batchSize, xTrain.Shape[1]))
 	y1, w1, b1 := toolbox.DenseLayer(28*28, 256, x0, r)
 	a1 := toolbox.ReLUValue(y1)
 	y2, w2, b2 := toolbox.DenseLayer(256, 256, a1, r)
@@ -182,7 +183,7 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 // The graph has a fixed batch size (the first dimension of x0.Y), so the data
 // set is pushed through in batch-sized chunks.  The final chunk is padded with
 // zeros, and the padding rows are ignored when scoring.
-func evaluate(x0, out *toolbox.Value, x, y *toolbox.AF32) (loss float32, percent float32) {
+func evaluate(x0, out *toolbox.Value, x, y *array.AF32) (loss float32, percent float32) {
 	batchSize := x0.Y.Shape[0]
 	inputSize := x0.Y.Shape[1]
 	outputSize := out.Y.Shape[1]
@@ -192,7 +193,7 @@ func evaluate(x0, out *toolbox.Value, x, y *toolbox.AF32) (loss float32, percent
 	savedInput := x0.Y
 	defer func() { x0.Y = savedInput }()
 
-	chunk := toolbox.MakeAF32(batchSize, inputSize)
+	chunk := array.MakeAF32(batchSize, inputSize)
 	x0.Y = chunk
 
 	numCorrect := 0
@@ -205,8 +206,8 @@ func evaluate(x0, out *toolbox.Value, x, y *toolbox.AF32) (loss float32, percent
 		toolbox.ForwardEvaluate([]*toolbox.Value{out})
 
 		// Only score the rows that correspond to real samples.
-		pred := toolbox.AF32Reshape(&toolbox.AF32{V: out.Y.V[:n*outputSize]}, n, outputSize)
-		labels := toolbox.AF32Reshape(&toolbox.AF32{V: y.V[start : start+n]}, n)
+		pred := array.AF32Reshape(&array.AF32{V: out.Y.V[:n*outputSize]}, n, outputSize)
+		labels := array.AF32Reshape(&array.AF32{V: y.V[start : start+n]}, n)
 
 		loss += toolbox.SparseCategoricalCrossEntropyLoss(labels, pred, numSamples)
 
@@ -237,7 +238,7 @@ func (c *TrainCommand) loadCheckpoint(net *toolbox.Network, aep *toolbox.AdamEva
 	}
 	defer f.Close()
 
-	tensors, err := toolbox.ReadSafeTensors(f)
+	tensors, err := array.ReadSafeTensors(f)
 	if err != nil {
 		return fmt.Errorf("while reading checkpoint tensors: %w", err)
 	}
@@ -259,19 +260,19 @@ func (c *TrainCommand) writeCheckpoint(net *toolbox.Network, aep *toolbox.AdamEv
 	}
 	defer f.Close()
 
-	tensors := map[string]*toolbox.AF32{}
+	tensors := map[string]*array.AF32{}
 
 	net.DumpTensors(tensors)
 	aep.DumpTensors(tensors)
 
-	if err := toolbox.WriteSafeTensors(f, tensors); err != nil {
+	if err := array.WriteSafeTensors(f, tensors); err != nil {
 		return fmt.Errorf("while writing checkpoint tensors: %w", err)
 	}
 
 	return nil
 }
 
-func loadMNIST(path string) (xTrain, yTrain, xTest, yTest *toolbox.AF32, err error) {
+func loadMNIST(path string) (xTrain, yTrain, xTest, yTest *array.AF32, err error) {
 	r, err := npz.Open(path)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("while opening mnist data file: %w", err)
@@ -308,7 +309,7 @@ func loadMNIST(path string) (xTrain, yTrain, xTest, yTest *toolbox.AF32, err err
 	return xTrain, yTrain, xTest, yTest, nil
 }
 
-func loadImages(r *npz.Reader, name string) (*toolbox.AF32, error) {
+func loadImages(r *npz.Reader, name string) (*array.AF32, error) {
 	header := r.Header(name)
 
 	var raw []uint8
@@ -316,7 +317,7 @@ func loadImages(r *npz.Reader, name string) (*toolbox.AF32, error) {
 		return nil, fmt.Errorf("while reading uint8 array")
 	}
 
-	result := toolbox.MakeAF32(header.Descr.Shape[0], header.Descr.Shape[1]*header.Descr.Shape[2])
+	result := array.MakeAF32(header.Descr.Shape[0], header.Descr.Shape[1]*header.Descr.Shape[2])
 	for i := 0; i < len(raw); i++ {
 		result.V[i] = float32(raw[i]) / float32(255)
 	}
@@ -324,7 +325,7 @@ func loadImages(r *npz.Reader, name string) (*toolbox.AF32, error) {
 	return result, nil
 }
 
-func loadLabels(r *npz.Reader, name string) (*toolbox.AF32, error) {
+func loadLabels(r *npz.Reader, name string) (*array.AF32, error) {
 	header := r.Header(name)
 
 	var raw []uint8
@@ -332,7 +333,7 @@ func loadLabels(r *npz.Reader, name string) (*toolbox.AF32, error) {
 		return nil, fmt.Errorf("while reading uint8 array")
 	}
 
-	result := toolbox.MakeAF32(header.Descr.Shape[0])
+	result := array.MakeAF32(header.Descr.Shape[0])
 	for i := 0; i < len(raw); i++ {
 		result.V[i] = float32(raw[i])
 	}

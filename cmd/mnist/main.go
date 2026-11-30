@@ -15,6 +15,9 @@ import (
 	"runtime/pprof"
 
 	"github.com/ahmedtd/ml/toolbox"
+	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/simdops"
+	"github.com/ahmedtd/ml/toolbox/wgpuops"
 	"github.com/chewxy/math32"
 	"github.com/google/subcommands"
 	"github.com/sbinet/npyio/npz"
@@ -39,6 +42,8 @@ type TrainCommand struct {
 	fromCheckpointFile string
 	outputWeightFile   string
 
+	accelerator string
+
 	cpuProfileFile string
 }
 
@@ -60,6 +65,8 @@ func (c *TrainCommand) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.dataFile, "data-file", "mnist.npz", "Path to the mnist.npz input file")
 	f.StringVar(&c.fromCheckpointFile, "from-checkpoint", "", "Path to initial weights to load for training")
 	f.StringVar(&c.outputWeightFile, "output-weight-file", "mnist-out.safetensors", "Path to save trained weights (safetensors format)")
+
+	f.StringVar(&c.accelerator, "accelerator", "simd", "Where to run the heavy math: \"simd\" (CPU) or \"wgpu\" (GPU)")
 
 	f.StringVar(&c.cpuProfileFile, "cpu-profile", "", "Write a CPU profile")
 }
@@ -85,6 +92,22 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 		defer pprof.StopCPUProfile()
 	}
 
+	var acc toolbox.Accelerator
+	switch c.accelerator {
+	case "simd":
+		acc = simdops.Accelerator{}
+	case "wgpu":
+		wacc, err := wgpuops.NewAccelerator(nil)
+		if err != nil {
+			return fmt.Errorf("while initializing wgpu accelerator: %w", err)
+		}
+		defer wacc.Close()
+		log.Printf("Using GPU adapter %q", wacc.AdapterInfo().Name)
+		acc = wacc
+	default:
+		return fmt.Errorf("unknown accelerator %q; want \"simd\" or \"wgpu\"", c.accelerator)
+	}
+
 	xTrain, yTrain, xTest, yTest, err := loadMNIST(c.dataFile)
 	if err != nil {
 		return fmt.Errorf("while loading MNIST data set: %w", err)
@@ -93,13 +116,13 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 	// Group training data into batches, discarding the last
 	// partially-full batch.
 	batchSize := 2048
-	xs := []*toolbox.AF32{}
-	ys := []*toolbox.AF32{}
+	xs := []*array.AF32{}
+	ys := []*array.AF32{}
 
 	sliceStart := 0
 	for sliceStart < xTrain.Shape[0] {
-		x := toolbox.MakeAF32(batchSize, xTrain.Shape[1])
-		y := toolbox.MakeAF32(batchSize)
+		x := array.MakeAF32(batchSize, xTrain.Shape[1])
+		y := array.MakeAF32(batchSize)
 		for k := 0; k < batchSize; k++ {
 			for j := 0; j < xTrain.Shape[1]; j++ {
 				x.Set2(k, j, xTrain.At2((sliceStart+k)%xTrain.Shape[0], j))
@@ -126,7 +149,7 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 	}
 
 	// TODO: Use 4 threads instead of 1 thread
-	aep := net.MakeAdamParameters(0.01, batchSize)
+	aep := net.MakeAdamParameters(acc, 0.01, batchSize)
 
 	if c.fromCheckpointFile != "" {
 		if err := c.loadCheckpoint(net, aep); err != nil {
@@ -136,7 +159,9 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 
 	for epoch := 0; epoch < 5; epoch++ {
 		for batch := 0; batch < len(xs); batch++ {
-			net.AdamStep(xs[batch], ys[batch], aep)
+			if err := net.AdamStep(xs[batch], ys[batch], aep); err != nil {
+				return fmt.Errorf("while running Adam step: %w", err)
+			}
 		}
 
 		// Shuffle batches so we present them in a different order in the next epoch.
@@ -150,7 +175,10 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 		}
 
 		// Check performance on the train data set
-		trainPred := net.Apply(xTrain)
+		trainPred, err := applyInBatches(acc, net, xTrain, batchSize)
+		if err != nil {
+			return fmt.Errorf("while evaluating training set: %w", err)
+		}
 		numCorrectTrain := 0
 		for k := 0; k < trainPred.Shape[0]; k++ {
 			digit := 0
@@ -169,7 +197,10 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 		trainPercent := float32(numCorrectTrain) / float32(yTrain.Shape[0]) * float32(100)
 
 		// Check performance on the test data set.
-		testPred := net.Apply(xTest)
+		testPred, err := applyInBatches(acc, net, xTest, batchSize)
+		if err != nil {
+			return fmt.Errorf("while evaluating test set: %w", err)
+		}
 		numCorrectTest := 0
 		for k := 0; k < testPred.Shape[0]; k++ {
 			digit := 0
@@ -209,6 +240,28 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 	return nil
 }
 
+// applyInBatches runs net on x, batchSize rows at a time, and returns the
+// concatenated predictions.  Splitting the input keeps each accelerator call
+// within device limits (wgpu storage buffer bindings default to 128 MiB, which
+// the full MNIST training set exceeds).
+func applyInBatches(acc toolbox.Accelerator, net *toolbox.Network, x *array.AF32, batchSize int) (*array.AF32, error) {
+	numRows, inputSize := x.Shape[0], x.Shape[1]
+	var out *array.AF32
+	for start := 0; start < numRows; start += batchSize {
+		n := min(batchSize, numRows-start)
+		chunk := &array.AF32{V: x.V[start*inputSize : (start+n)*inputSize], Shape: []int{n, inputSize}}
+		pred, err := net.Apply(acc, chunk)
+		if err != nil {
+			return nil, err
+		}
+		if out == nil {
+			out = array.MakeAF32(numRows, pred.Shape[1])
+		}
+		copy(out.V[start*pred.Shape[1]:], pred.V)
+	}
+	return out, nil
+}
+
 func (c *TrainCommand) loadCheckpoint(net *toolbox.Network, aep *toolbox.AdamEvaluationParameters) error {
 	f, err := os.Open(c.fromCheckpointFile)
 	if err != nil {
@@ -216,7 +269,7 @@ func (c *TrainCommand) loadCheckpoint(net *toolbox.Network, aep *toolbox.AdamEva
 	}
 	defer f.Close()
 
-	tensors, err := toolbox.ReadSafeTensors(f)
+	tensors, err := array.ReadSafeTensors(f)
 	if err != nil {
 		return fmt.Errorf("while reading checkpoint tensors: %w", err)
 	}
@@ -238,19 +291,19 @@ func (c *TrainCommand) writeCheckpoint(net *toolbox.Network, aep *toolbox.AdamEv
 	}
 	defer f.Close()
 
-	tensors := map[string]*toolbox.AF32{}
+	tensors := map[string]*array.AF32{}
 
 	net.DumpTensors(tensors)
 	aep.DumpTensors(tensors)
 
-	if err := toolbox.WriteSafeTensors(f, tensors); err != nil {
+	if err := array.WriteSafeTensors(f, tensors); err != nil {
 		return fmt.Errorf("while writing checkpoint tensors: %w", err)
 	}
 
 	return nil
 }
 
-func loadMNIST(path string) (xTrain, yTrain, xTest, yTest *toolbox.AF32, err error) {
+func loadMNIST(path string) (xTrain, yTrain, xTest, yTest *array.AF32, err error) {
 	r, err := npz.Open(path)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("while opening mnist data file: %w", err)
@@ -287,7 +340,7 @@ func loadMNIST(path string) (xTrain, yTrain, xTest, yTest *toolbox.AF32, err err
 	return xTrain, yTrain, xTest, yTest, nil
 }
 
-func loadImages(r *npz.Reader, name string) (*toolbox.AF32, error) {
+func loadImages(r *npz.Reader, name string) (*array.AF32, error) {
 	header := r.Header(name)
 
 	var raw []uint8
@@ -295,7 +348,7 @@ func loadImages(r *npz.Reader, name string) (*toolbox.AF32, error) {
 		return nil, fmt.Errorf("while reading uint8 array")
 	}
 
-	result := toolbox.MakeAF32(header.Descr.Shape[0], header.Descr.Shape[1]*header.Descr.Shape[2])
+	result := array.MakeAF32(header.Descr.Shape[0], header.Descr.Shape[1]*header.Descr.Shape[2])
 	for i := 0; i < len(raw); i++ {
 		result.V[i] = float32(raw[i]) / float32(255)
 	}
@@ -303,7 +356,7 @@ func loadImages(r *npz.Reader, name string) (*toolbox.AF32, error) {
 	return result, nil
 }
 
-func loadLabels(r *npz.Reader, name string) (*toolbox.AF32, error) {
+func loadLabels(r *npz.Reader, name string) (*array.AF32, error) {
 	header := r.Header(name)
 
 	var raw []uint8
@@ -311,7 +364,7 @@ func loadLabels(r *npz.Reader, name string) (*toolbox.AF32, error) {
 		return nil, fmt.Errorf("while reading uint8 array")
 	}
 
-	result := toolbox.MakeAF32(header.Descr.Shape[0])
+	result := array.MakeAF32(header.Descr.Shape[0])
 	for i := 0; i < len(raw); i++ {
 		result.V[i] = float32(raw[i])
 	}

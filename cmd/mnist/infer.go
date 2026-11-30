@@ -11,6 +11,8 @@ import (
 	"os"
 
 	"github.com/ahmedtd/ml/toolbox"
+	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/simdops"
 	"github.com/chewxy/math32"
 	"github.com/google/subcommands"
 
@@ -71,7 +73,10 @@ func (c *InferCommand) executeErr(ctx context.Context) error {
 		return fmt.Errorf("while loading image: %w", err)
 	}
 
-	pred := net.Apply(x)
+	pred, err := net.Apply(simdops.Accelerator{}, x)
+	if err != nil {
+		return fmt.Errorf("while applying network: %w", err)
+	}
 
 	digit := 0
 	score := math32.Inf(-1)
@@ -86,7 +91,7 @@ func (c *InferCommand) executeErr(ctx context.Context) error {
 	return nil
 }
 
-func (c *InferCommand) loadImage() (*toolbox.AF32, error) {
+func (c *InferCommand) loadImage() (*array.AF32, error) {
 	f, err := os.Open(c.imageFile)
 	if err != nil {
 		return nil, fmt.Errorf("while opening image file: %w", err)
@@ -100,7 +105,7 @@ func (c *InferCommand) loadImage() (*toolbox.AF32, error) {
 
 	rawBounds := rawImg.Bounds()
 
-	out := toolbox.MakeAF32(1, 28*28)
+	out := array.MakeAF32(1, 28*28)
 
 	for y := rawBounds.Min.Y; y < rawBounds.Max.Y; y++ {
 		for x := rawBounds.Min.X; x < rawBounds.Max.X; x++ {
@@ -119,7 +124,7 @@ func (c *InferCommand) loadWeights(net *toolbox.Network) error {
 	}
 	defer f.Close()
 
-	tensors, err := toolbox.ReadSafeTensors(f)
+	tensors, err := array.ReadSafeTensors(f)
 	if err != nil {
 		return fmt.Errorf("while reading weight tensors: %w", err)
 	}

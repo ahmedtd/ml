@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/chewxy/math32"
 )
 
@@ -31,7 +32,7 @@ const (
 // y is the ground truth output.  Shape (batchSize, lay.OutputSize)
 // a is the layer's forward output.  Shape (batchSize, lay.OutputSize)
 // denom is the total number of samples we will calculate the loss over.  Useful for computing the loss over a set of batches.
-func MeanSquaredErrorLoss(y, a *AF32, denom int) float32 {
+func MeanSquaredErrorLoss(y, a *array.AF32, denom int) float32 {
 	if len(y.Shape) != 2 {
 		panic("len(y.Shape) != 2")
 	}
@@ -60,7 +61,7 @@ func MeanSquaredErrorLoss(y, a *AF32, denom int) float32 {
 // y is the ground truth output.  Shape (batchSize, lay.OutputSize)
 // a is the layer's forward output.  Shape (batchSize, lay.OutputSize)
 // dJda (output) is storage for the gradient of the loss wrt a.  Shape (batchSize, lay.OutputSize)
-func MeanSquaredErrorLossGradient(y, a, dJda *AF32) {
+func MeanSquaredErrorLossGradient(y, a, dJda *array.AF32) {
 	if len(y.Shape) != 2 {
 		panic("len(y.Shape) != 2")
 	}
@@ -89,7 +90,7 @@ func MeanSquaredErrorLossGradient(y, a, dJda *AF32) {
 
 // y is the ground truth output.  Shape (batchSize)
 // a is the layer's forward output.  Shape (batchSize, lay.OutputSize)
-func SparseCategoricalCrossEntropyLoss(y, a *AF32, denom int) float32 {
+func SparseCategoricalCrossEntropyLoss(y, a *array.AF32, denom int) float32 {
 	if len(a.Shape) != 2 {
 		panic("len(a.Shape) != 2")
 	}
@@ -109,7 +110,7 @@ func SparseCategoricalCrossEntropyLoss(y, a *AF32, denom int) float32 {
 				maxa = a.At2(k, l)
 			}
 		}
-		suma := maxa
+		var suma float32
 		for l := 0; l < outputSize; l++ {
 			suma += math32.Exp(a.At2(k, l) - maxa)
 		}
@@ -139,7 +140,7 @@ func SparseCategoricalCrossEntropyLoss(y, a *AF32, denom int) float32 {
 // y is the ground truth output.  Shape (batchSize)
 // a is the layer's forward output.  Shape (batchSize, lay.OutputSize)
 // dJda (scratch) is storage for the gradient of the loss wrt a.  Shape (batchSize, lay.OutputSize)
-func SparseCategoricalCrossEntropyLossGradient(y, a, dJda *AF32) {
+func SparseCategoricalCrossEntropyLossGradient(y, a, dJda *array.AF32) {
 	if len(a.Shape) != 2 {
 		panic("len(a.Shape) != 2")
 	}
@@ -208,13 +209,7 @@ type Network struct {
 	Layers       []*Layer
 }
 
-type SafeTensorInfo struct {
-	DType       string `json:"dtype"`
-	Shape       []int  `json:"shape"`
-	DataOffsets []int  `json:"data_offsets"`
-}
-
-func (net *Network) LoadTensors(tensors map[string]*AF32) error {
+func (net *Network) LoadTensors(tensors map[string]*array.AF32) error {
 	for l := 0; l < len(net.Layers); l++ {
 		weightKey := fmt.Sprintf("net.%d.weights", l)
 		weightTensor, ok := tensors[weightKey]
@@ -242,15 +237,17 @@ func (net *Network) LoadTensors(tensors map[string]*AF32) error {
 	return nil
 }
 
-func (net *Network) DumpTensors(tensors map[string]*AF32) {
+func (net *Network) DumpTensors(tensors map[string]*array.AF32) {
 	for l := 0; l < len(net.Layers); l++ {
 		tensors[fmt.Sprintf("net.%d.weights", l)] = net.Layers[l].W
 		tensors[fmt.Sprintf("net.%d.biases", l)] = net.Layers[l].B
 	}
 }
 
+// Apply runs the network forward on x, using acc for the heavy math.
+//
 // x is the input.  Shape (batchSize, layers[0].InputSize)
-func (net *Network) Apply(x *AF32) *AF32 {
+func (net *Network) Apply(acc Accelerator, x *array.AF32) (*array.AF32, error) {
 	batchSize := x.Shape[0]
 
 	// Collect max-sized layer output needed.
@@ -263,15 +260,15 @@ func (net *Network) Apply(x *AF32) *AF32 {
 
 	// Make this in a weird way because we're going to keep resizing them as we
 	// move forward through the layers.
-	a0 := &AF32{
+	a0 := &array.AF32{
 		V:     make([]float32, 0, batchSize*maxOutputSize),
 		Shape: []int{0, 0},
 	}
-	z := &AF32{
+	z := &array.AF32{
 		V:     make([]float32, 0, batchSize*maxOutputSize),
 		Shape: []int{0, 0},
 	}
-	a1 := &AF32{
+	a1 := &array.AF32{
 		V:     make([]float32, 0, batchSize*maxOutputSize),
 		Shape: []int{0, 0},
 	}
@@ -291,18 +288,21 @@ func (net *Network) Apply(x *AF32) *AF32 {
 		a1.Shape[0] = batchSize
 		a1.Shape[1] = net.Layers[l].OutputSize
 
-		net.Layers[l].Apply(a0, a1, nil) // no need to save activation gradients
+		// No need to save activation gradients.
+		if err := net.Layers[l].Apply(acc, a0, a1, nil); err != nil {
+			return nil, fmt.Errorf("while applying layer %d: %w", l, err)
+		}
 
 		// This layer's output becomes the input for the next layer.
 		a0, a1 = a1, a0
 	}
 
-	return a0
+	return a0, nil
 }
 
 // xs is the input batches. Shape (batchSize, layers[0].InputSize)
 // ys is the ground truth output batches.  Shape (batchSize, ?(dependent on loss function))
-func (net *Network) Loss(ys, predictions *AF32, totalSamples int) float32 {
+func (net *Network) Loss(ys, predictions *array.AF32, totalSamples int) float32 {
 	switch net.LossFunction {
 	case MeanSquaredError:
 		return MeanSquaredErrorLoss(ys, predictions, totalSamples)
@@ -314,6 +314,9 @@ func (net *Network) Loss(ys, predictions *AF32, totalSamples int) float32 {
 }
 
 type AdamEvaluationParameters struct {
+	// acc performs the heavy math for each step.
+	acc Accelerator
+
 	step int
 
 	// Adam parameters
@@ -324,25 +327,25 @@ type AdamEvaluationParameters struct {
 
 	batchSize int
 
-	wTranspose []*AF32
+	wTranspose []*array.AF32
 
-	dadz, a, djda                            []*AF32
-	dadzTranspose, aTranspose, djdaTranspose []*AF32
+	dadz, a, djda                            []*array.AF32
+	dadzTranspose, aTranspose, djdaTranspose []*array.AF32
 
 	// The current weight gradients per-layer
-	djdw, djdb []*AF32
+	djdw, djdb []*array.AF32
 
 	// The first moment vectors for each layer
-	oldMW []*AF32
-	oldMB []*AF32
-	newMW []*AF32
-	newMB []*AF32
+	oldMW []*array.AF32
+	oldMB []*array.AF32
+	newMW []*array.AF32
+	newMB []*array.AF32
 
 	// The second moment vectors for each layer
-	oldVW []*AF32
-	oldVB []*AF32
-	newVW []*AF32
-	newVB []*AF32
+	oldVW []*array.AF32
+	oldVB []*array.AF32
+	newVW []*array.AF32
+	newVB []*array.AF32
 
 	Timings AdamEvaluationTimings
 }
@@ -365,16 +368,16 @@ func (t *AdamEvaluationTimings) Reset() {
 	t.WeightUpdate = 0 * time.Second
 }
 
-func (aep *AdamEvaluationParameters) DumpTensors(tensors map[string]*AF32) {
+func (aep *AdamEvaluationParameters) DumpTensors(tensors map[string]*array.AF32) {
 	// This is garbage -- save scalars as {1} tensors
-	tensors["adam.step"] = MakeScalarAF32(float32(aep.step))
-	tensors["adam.alpha"] = MakeScalarAF32(aep.alpha)
-	tensors["adam.beta1"] = MakeScalarAF32(aep.beta1)
-	tensors["adam.beta2"] = MakeScalarAF32(aep.beta2)
-	tensors["adam.epsilon"] = MakeScalarAF32(aep.epsilon)
-	tensors["adam.beta1T"] = MakeScalarAF32(aep.beta1T)
-	tensors["adam.beta2T"] = MakeScalarAF32(aep.beta2T)
-	tensors["adam.batchSize"] = MakeScalarAF32(float32(aep.batchSize))
+	tensors["adam.step"] = array.MakeScalarAF32(float32(aep.step))
+	tensors["adam.alpha"] = array.MakeScalarAF32(aep.alpha)
+	tensors["adam.beta1"] = array.MakeScalarAF32(aep.beta1)
+	tensors["adam.beta2"] = array.MakeScalarAF32(aep.beta2)
+	tensors["adam.epsilon"] = array.MakeScalarAF32(aep.epsilon)
+	tensors["adam.beta1T"] = array.MakeScalarAF32(aep.beta1T)
+	tensors["adam.beta2T"] = array.MakeScalarAF32(aep.beta2T)
+	tensors["adam.batchSize"] = array.MakeScalarAF32(float32(aep.batchSize))
 
 	// We don't save dadz, a, djda, djdw, djdb because they are scratch
 	// variables overwritten at each step.
@@ -390,7 +393,7 @@ func (aep *AdamEvaluationParameters) DumpTensors(tensors map[string]*AF32) {
 	}
 }
 
-func loadIntFromTensor(tensors map[string]*AF32, key string) (int, error) {
+func loadIntFromTensor(tensors map[string]*array.AF32, key string) (int, error) {
 	tensor, ok := tensors[key]
 	if !ok {
 		return 0, fmt.Errorf("missing tensor %s", key)
@@ -398,7 +401,7 @@ func loadIntFromTensor(tensors map[string]*AF32, key string) (int, error) {
 	return int(tensor.At1(0)), nil
 }
 
-func loadFloat32FromTensor(tensors map[string]*AF32, key string) (float32, error) {
+func loadFloat32FromTensor(tensors map[string]*array.AF32, key string) (float32, error) {
 	tensor, ok := tensors[key]
 	if !ok {
 		return 0, fmt.Errorf("missing tensor %s", key)
@@ -407,7 +410,7 @@ func loadFloat32FromTensor(tensors map[string]*AF32, key string) (float32, error
 	return tensor.At1(0), nil
 }
 
-func (aep *AdamEvaluationParameters) LoadTensors(tensors map[string]*AF32) error {
+func (aep *AdamEvaluationParameters) LoadTensors(tensors map[string]*array.AF32) error {
 	var err error
 	aep.step, err = loadIntFromTensor(tensors, "adam.step")
 	if err != nil {
@@ -465,8 +468,12 @@ func (aep *AdamEvaluationParameters) LoadTensors(tensors map[string]*AF32) error
 	return nil
 }
 
-func (net *Network) MakeAdamParameters(alpha float32, batchSize int) *AdamEvaluationParameters {
+// MakeAdamParameters prepares to train net with the Adam optimizer, using acc
+// for the heavy math in each step.
+func (net *Network) MakeAdamParameters(acc Accelerator, alpha float32, batchSize int) *AdamEvaluationParameters {
 	aep := &AdamEvaluationParameters{
+		acc: acc,
+
 		alpha:   alpha,
 		beta1:   0.9,
 		beta2:   0.999,
@@ -478,41 +485,41 @@ func (net *Network) MakeAdamParameters(alpha float32, batchSize int) *AdamEvalua
 		batchSize: batchSize,
 	}
 
-	aep.wTranspose = make([]*AF32, len(net.Layers))
-	aep.dadz = make([]*AF32, len(net.Layers))
-	aep.dadzTranspose = make([]*AF32, len(net.Layers))
-	aep.a = make([]*AF32, len(net.Layers))
-	aep.aTranspose = make([]*AF32, len(net.Layers))
-	aep.djda = make([]*AF32, len(net.Layers))
-	aep.djdaTranspose = make([]*AF32, len(net.Layers))
-	aep.djdw = make([]*AF32, len(net.Layers))
-	aep.djdb = make([]*AF32, len(net.Layers))
-	aep.oldMW = make([]*AF32, len(net.Layers))
-	aep.oldVW = make([]*AF32, len(net.Layers))
-	aep.oldMB = make([]*AF32, len(net.Layers))
-	aep.oldVB = make([]*AF32, len(net.Layers))
-	aep.newMW = make([]*AF32, len(net.Layers))
-	aep.newVW = make([]*AF32, len(net.Layers))
-	aep.newMB = make([]*AF32, len(net.Layers))
-	aep.newVB = make([]*AF32, len(net.Layers))
+	aep.wTranspose = make([]*array.AF32, len(net.Layers))
+	aep.dadz = make([]*array.AF32, len(net.Layers))
+	aep.dadzTranspose = make([]*array.AF32, len(net.Layers))
+	aep.a = make([]*array.AF32, len(net.Layers))
+	aep.aTranspose = make([]*array.AF32, len(net.Layers))
+	aep.djda = make([]*array.AF32, len(net.Layers))
+	aep.djdaTranspose = make([]*array.AF32, len(net.Layers))
+	aep.djdw = make([]*array.AF32, len(net.Layers))
+	aep.djdb = make([]*array.AF32, len(net.Layers))
+	aep.oldMW = make([]*array.AF32, len(net.Layers))
+	aep.oldVW = make([]*array.AF32, len(net.Layers))
+	aep.oldMB = make([]*array.AF32, len(net.Layers))
+	aep.oldVB = make([]*array.AF32, len(net.Layers))
+	aep.newMW = make([]*array.AF32, len(net.Layers))
+	aep.newVW = make([]*array.AF32, len(net.Layers))
+	aep.newMB = make([]*array.AF32, len(net.Layers))
+	aep.newVB = make([]*array.AF32, len(net.Layers))
 	for l := 0; l < len(net.Layers); l++ {
-		aep.wTranspose[l] = AF32CopyShape(net.Layers[l].W)
-		aep.dadz[l] = MakeAF32(batchSize, net.Layers[l].OutputSize)
-		aep.dadzTranspose[l] = AF32CopyShape(aep.dadz[l])
-		aep.a[l] = MakeAF32(batchSize, net.Layers[l].OutputSize)
-		aep.aTranspose[l] = AF32CopyShape(aep.a[l])
-		aep.djda[l] = MakeAF32(batchSize, net.Layers[l].OutputSize)
-		aep.djdaTranspose[l] = AF32CopyShape(aep.djda[l])
-		aep.djdw[l] = MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
-		aep.djdb[l] = MakeAF32(net.Layers[l].OutputSize, 1)
-		aep.oldMW[l] = MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
-		aep.oldVW[l] = MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
-		aep.oldMB[l] = MakeAF32(net.Layers[l].OutputSize, 1)
-		aep.oldVB[l] = MakeAF32(net.Layers[l].OutputSize, 1)
-		aep.newMW[l] = MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
-		aep.newVW[l] = MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
-		aep.newMB[l] = MakeAF32(net.Layers[l].OutputSize, 1)
-		aep.newVB[l] = MakeAF32(net.Layers[l].OutputSize, 1)
+		aep.wTranspose[l] = array.MakeAF32(net.Layers[l].InputSize, net.Layers[l].OutputSize)
+		aep.dadz[l] = array.MakeAF32(batchSize, net.Layers[l].OutputSize)
+		aep.dadzTranspose[l] = array.AF32CopyShape(aep.dadz[l])
+		aep.a[l] = array.MakeAF32(batchSize, net.Layers[l].OutputSize)
+		aep.aTranspose[l] = array.AF32CopyShape(aep.a[l])
+		aep.djda[l] = array.MakeAF32(batchSize, net.Layers[l].OutputSize)
+		aep.djdaTranspose[l] = array.AF32CopyShape(aep.djda[l])
+		aep.djdw[l] = array.MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
+		aep.djdb[l] = array.MakeAF32(net.Layers[l].OutputSize, 1)
+		aep.oldMW[l] = array.MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
+		aep.oldVW[l] = array.MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
+		aep.oldMB[l] = array.MakeAF32(net.Layers[l].OutputSize, 1)
+		aep.oldVB[l] = array.MakeAF32(net.Layers[l].OutputSize, 1)
+		aep.newMW[l] = array.MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
+		aep.newVW[l] = array.MakeAF32(net.Layers[l].OutputSize, net.Layers[l].InputSize)
+		aep.newMB[l] = array.MakeAF32(net.Layers[l].OutputSize, 1)
+		aep.newVB[l] = array.MakeAF32(net.Layers[l].OutputSize, 1)
 	}
 
 	return aep
@@ -520,35 +527,49 @@ func (net *Network) MakeAdamParameters(alpha float32, batchSize int) *AdamEvalua
 
 // x is the input.  Shape (batchSize, layers[0].InputSize)
 // y is the ground truth output.  Shape (batchSize, ?(dependent on loss function))
-func (net *Network) Adam(x, y *AF32, alpha float32, steps int) {
+func (net *Network) Adam(acc Accelerator, x, y *array.AF32, alpha float32, steps int) error {
 	batchSize := x.Shape[0]
 
-	aep := net.MakeAdamParameters(alpha, batchSize)
+	aep := net.MakeAdamParameters(acc, alpha, batchSize)
 
 	for s := 0; s < steps; s++ {
-		net.AdamStep(x, y, aep)
+		if err := net.AdamStep(x, y, aep); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func (net *Network) AdamStep(x, y *AF32, aep *AdamEvaluationParameters) {
+func (net *Network) AdamStep(x, y *array.AF32, aep *AdamEvaluationParameters) error {
 	start := time.Now()
 
 	// Create transposed copies of djda, dadz, and a/x.  Backprop calculations of djdw
 	// and djdb are better with k being the inner dimension.  Backprop
 	// calculation of djdx is better with i as the inner dimension.
-	xTranspose := AF32CopyShape(x)
-	AF32Transpose(x, xTranspose)
+	xTranspose := array.AF32CopyShape(x)
+	array.AF32Transpose(x, xTranspose)
+
+	// Backprop of djdx wants the weights transposed.  Do this at the start of
+	// each step (rather than after the weight update) so that it's correct on
+	// the first step and after the weights are replaced, e.g. by loading a
+	// checkpoint.
+	for l := range net.Layers {
+		array.AF32Transpose(net.Layers[l].W, aep.wTranspose[l])
+	}
 
 	forwardStart := time.Now()
 
 	// Forward application, saving the activation gradients at each layer.
-	net.Layers[0].Apply(x, aep.a[0], aep.dadz[0])
-	AF32Transpose(aep.a[0], aep.aTranspose[0])
-	AF32Transpose(aep.dadz[0], aep.dadzTranspose[0])
-	for l := 1; l < len(net.Layers); l++ {
-		net.Layers[l].Apply(aep.a[l-1], aep.a[l], aep.dadz[l])
-		AF32Transpose(aep.a[l], aep.aTranspose[l])
-		AF32Transpose(aep.dadz[l], aep.dadzTranspose[l])
+	for l := 0; l < len(net.Layers); l++ {
+		in := x
+		if l > 0 {
+			in = aep.a[l-1]
+		}
+		if err := net.Layers[l].Apply(aep.acc, in, aep.a[l], aep.dadz[l]); err != nil {
+			return fmt.Errorf("while applying layer %d: %w", l, err)
+		}
+		array.AF32Transpose(aep.a[l], aep.aTranspose[l])
+		array.AF32Transpose(aep.dadz[l], aep.dadzTranspose[l])
 	}
 
 	aep.Timings.Forward += time.Since(forwardStart)
@@ -568,17 +589,26 @@ func (net *Network) AdamStep(x, y *AF32, aep *AdamEvaluationParameters) {
 
 	backpropStart := time.Now()
 
-	// Backprop.  djdx of layer l+i is the djda of layer l.
-	for l := len(net.Layers) - 1; l >= 1; l-- {
-		AF32Transpose(aep.djda[l], aep.djdaTranspose[l])
+	// Backprop.  djdx of layer l is the djda of layer l-1.
+	for l := len(net.Layers) - 1; l >= 0; l-- {
+		array.AF32Transpose(aep.djda[l], aep.djdaTranspose[l])
 
-		net.Layers[l].BackpropDjdw(aep.aTranspose[l-1], aep.djdaTranspose[l], aep.dadzTranspose[l], aep.djdw[l])
-		net.Layers[l].BackpropDjdb(aep.djdaTranspose[l], aep.dadzTranspose[l], aep.djdb[l])
-		net.Layers[l].BackpropDjdx(aep.djda[l], aep.dadz[l], aep.wTranspose[l], aep.djda[l-1])
+		inT := xTranspose
+		if l > 0 {
+			inT = aep.aTranspose[l-1]
+		}
+		if err := aep.acc.BackpropDjdw(inT, aep.djdaTranspose[l], aep.dadzTranspose[l], aep.djdw[l]); err != nil {
+			return fmt.Errorf("while computing djdw for layer %d: %w", l, err)
+		}
+		if err := aep.acc.BackpropDjdb(aep.djdaTranspose[l], aep.dadzTranspose[l], aep.djdb[l]); err != nil {
+			return fmt.Errorf("while computing djdb for layer %d: %w", l, err)
+		}
+		if l > 0 {
+			if err := aep.acc.BackpropDjdx(aep.djda[l], aep.dadz[l], aep.wTranspose[l], aep.djda[l-1]); err != nil {
+				return fmt.Errorf("while computing djdx for layer %d: %w", l, err)
+			}
+		}
 	}
-	AF32Transpose(aep.djda[0], aep.djdaTranspose[0])
-	net.Layers[0].BackpropDjdw(xTranspose, aep.djdaTranspose[0], aep.dadzTranspose[0], aep.djdw[0])
-	net.Layers[0].BackpropDjdb(aep.djdaTranspose[0], aep.dadzTranspose[0], aep.djdb[0])
 
 	aep.Timings.Backpropagation += time.Since(backpropStart)
 
@@ -628,8 +658,6 @@ func (net *Network) AdamStep(x, y *AF32, aep *AdamEvaluationParameters) {
 			newB := net.Layers[l].B.At1(i) - alphaT*aep.newMB[l].At1(i)/(math32.Sqrt(aep.newVB[l].At1(i))+aep.epsilon)
 			net.Layers[l].B.Set1(i, newB)
 		}
-
-		AF32Transpose(net.Layers[l].W, aep.wTranspose[l])
 	}
 
 	aep.beta1T *= aep.beta1
@@ -645,13 +673,14 @@ func (net *Network) AdamStep(x, y *AF32, aep *AdamEvaluationParameters) {
 	aep.Timings.Overall += time.Since(start)
 
 	aep.step++
+	return nil
 }
 
 type Layer struct {
 	Activation ActivationType
 
-	W *AF32 // Shape (OutputSize, InputSize)
-	B *AF32 // Shape (OutputSize)
+	W *array.AF32 // Shape (OutputSize, InputSize)
+	B *array.AF32 // Shape (OutputSize)
 
 	InputSize  int
 	OutputSize int
@@ -662,8 +691,8 @@ func MakeDense(activation ActivationType, inputSize, outputSize int, r *rand.Ran
 		Activation: activation,
 		InputSize:  inputSize,
 		OutputSize: outputSize,
-		W:          MakeAF32(outputSize, inputSize),
-		B:          MakeAF32(outputSize),
+		W:          array.MakeAF32(outputSize, inputSize),
+		B:          array.MakeAF32(outputSize),
 	}
 
 	for i := 0; i < outputSize; i++ {
@@ -676,75 +705,27 @@ func MakeDense(activation ActivationType, inputSize, outputSize int, r *rand.Ran
 	return l
 }
 
-// Apply the layer in the forward direction.
+// Apply the layer in the forward direction, using acc for the heavy math.
 //
 // x (input) is the layer input.  Shape (batchSize, lay.InputSize)
 // a (output) is the layer's forward output.  Shape (batchSize, lay.OutputSize)
 // dadz (output, optional) is the derivative of the activated output wrt the linear output.  Shape (batchSize, lay.OutputSize)
-// [sliceMin, sliceMax) is the range of samples we should compute over (used for parallelization)
-func (lay *Layer) Apply(x, a, dadz *AF32) {
-	batchSize := x.Shape[0]
-	inputSize := lay.InputSize
-	outputSize := lay.OutputSize
-
-	if x.Shape[0] != batchSize {
-		panic("dimension mismatch")
+func (lay *Layer) Apply(acc Accelerator, x, a, dadz *array.AF32) error {
+	if err := array.CheckShape("w", lay.W, lay.OutputSize, lay.InputSize); err != nil {
+		return err
 	}
-	if x.Shape[1] != inputSize {
-		panic("dimension mismatch")
+	if err := array.CheckRank("a", a, 2); err != nil {
+		return err
 	}
-	_ = x.At2(0, inputSize-1)
-	_ = x.At2(batchSize-1, inputSize-1)
-
-	if a.Shape[0] != batchSize {
-		panic("dimension mismatch")
-	}
-	if a.Shape[1] != outputSize {
-		panic("dimension mismatch")
-	}
-	_ = a.At2(batchSize-1, outputSize-1)
-
 	if dadz != nil {
-		if dadz.Shape[0] != batchSize {
-			panic("dimension mismatch")
+		if err := array.CheckShape("dadz", dadz, a.Shape...); err != nil {
+			return err
 		}
-		if dadz.Shape[1] != outputSize {
-			panic("dimension mismatch")
-		}
-		_ = dadz.At2(batchSize-1, outputSize-1)
 	}
 
-	if lay.W.Shape[0] != outputSize {
-		panic("dimension mismatch")
-	}
-	if lay.W.Shape[1] != inputSize {
-		panic("dimension mismatch")
-	}
-	_ = lay.W.At2(outputSize-1, inputSize-1)
-
-	if !slices.Equal(lay.B.Shape, []int{outputSize}) {
-		panic("lay.B.Shape != {outputSize}")
-	}
-	_ = lay.B.At1(outputSize - 1)
-
-	// Write the linear activations into a.  Equivalent to
-	//
-	// for k := 0; k < batchSize; k++ {
-	// 	for i := 0; i < outputSize; i++ {
-	// 		var z float32
-	// 		for j := 0; j < inputSize; j++ {
-	// 			z += lay.W.At(i, j) * x.At(k, j)
-	// 		}
-	// 		z += lay.B.At(i, 0)
-	// 		a.Set(k, i, z)
-	// 	}
-	// }
-	for k := 0; k < batchSize; k++ {
-		for i := 0; i < outputSize; i++ {
-			z := denseDot2SIMD(lay.W.V[i*inputSize:i*inputSize+inputSize], x.V[k*inputSize:k*inputSize+inputSize])
-			z += lay.B.At1(i)
-			a.Set2(k, i, z)
-		}
+	// Write the linear activations into a.
+	if err := acc.Dense(lay.W, x, lay.B, a); err != nil {
+		return err
 	}
 
 	// Apply activation function to a elementwise.  Store activation gradients
@@ -754,7 +735,9 @@ func (lay *Layer) Apply(x, a, dadz *AF32) {
 		if dadz != nil {
 			reluActivationGradient(a.V, dadz.V)
 		}
-		reluActivation(a.V)
+		if err := acc.ReLUActivation(a); err != nil {
+			return err
+		}
 	case Linear:
 		if dadz != nil {
 			linearActivationGradient(dadz.V)
@@ -766,91 +749,10 @@ func (lay *Layer) Apply(x, a, dadz *AF32) {
 		}
 		sigmoidActivation(a.V)
 	default:
-		panic("unhandled activation function")
+		return fmt.Errorf("unhandled activation function %v", lay.Activation)
 	}
-}
 
-// xT (input) is the layer input.  Shape (lay.InputSize, batchSize)
-// djdaT (input) is the gradient of the loss wrt a.  Shape (lay.OutputSize, batchSize)
-// dadzT (input) is the gradient of a_ik wrt z_ik.  Shape (lay.OutputSize, batchSize)
-// dJdw (output) is the gradient of the loss wrt lay.W.  Shape (lay.OutputSize, lay.InputSize)
-func (lay *Layer) BackpropDjdw(xT, djdaT, dadzT, djdw *AF32) {
-	batchSize := xT.Shape[1]
-	inputSize := lay.InputSize
-	outputSize := lay.OutputSize
-
-	// This function is equivalent to:
-	//
-	// for i := 0; i < outputSize; i++ {
-	// 	for j := 0; j < inputSize; j++ {
-	// 		var grad float32
-	// 		for k := 0; k < batchSize; k++ {
-	// 			grad += djdaT.At(i, k) * dadzT.At(i, k) * xT.At(j, k)
-	// 		}
-	// 		djdw.Set(i, j, grad)
-	// 	}
-	// }
-
-	for i := 0; i < outputSize; i++ {
-		for j := 0; j < inputSize; j++ {
-			grad := denseDot3SIMD(
-				djdaT.V[i*batchSize:i*batchSize+batchSize],
-				dadzT.V[i*batchSize:i*batchSize+batchSize],
-				xT.V[j*batchSize:j*batchSize+batchSize],
-			)
-			djdw.Set2(i, j, grad)
-		}
-	}
-}
-
-// djdaT (input) is the gradient of the loss wrt a.  Shape (lay.OutputSize, batchSize)
-// dadzT (input) is the gradient of a_ik wrt z_ik.  Shape (lay.OutputSize, batchSize)
-// dJdb (output) is the gradient of the loss wrt lay.B.  Shape (lay.OutputSize, 1)
-func (lay *Layer) BackpropDjdb(djdaT, dadzT, dJdb *AF32) {
-	batchSize := djdaT.Shape[1]
-	outputSize := lay.OutputSize
-
-	// Compute gradient of loss with respect to biases.
-	iBase := 0
-	for i := 0; i < outputSize; i++ {
-		grad := denseDot2SIMD(djdaT.V[iBase:iBase+batchSize], dadzT.V[iBase:iBase+batchSize])
-		dJdb.Set1(i, grad)
-
-		iBase += batchSize
-	}
-}
-
-// dJda (input) is the gradient of the loss wrt a.  Shape (batchSize, lay.OutputSize)
-// dadz (input) is the gradient of a_ik wrt z_ik.  Shape (batchSize, lay.OutputSize)
-// wT (input) is the layer weights, tranposed.  Shape (inputSize, outputSize)
-// dJdx (output) is the gradient of the loss wrt x.  Shape (batchSize, lay.InputSize)
-func (lay *Layer) BackpropDjdx(djda, dadz, wT, djdx *AF32) {
-	batchSize := djda.Shape[0]
-	inputSize := lay.InputSize
-	outputSize := lay.OutputSize
-
-	// This function is equivalent to:
-	//
-	// for k := 0; k < batchSize; k++ {
-	// 	for j := 0; j < inputSize; j++ {
-	// 		var grad float32
-	// 		for i := 0; i < outputSize; i++ {
-	// 			grad += djda.At(k, i) * dadz.At(k, i) * wT.At(j, i)
-	// 		}
-	// 		djdx.Set(k, j, grad)
-	// 	}
-	// }
-
-	for k := 0; k < batchSize; k++ {
-		for j := 0; j < inputSize; j++ {
-			grad := denseDot3SIMD(
-				djda.V[k*outputSize:k*outputSize+outputSize],
-				dadz.V[k*outputSize:k*outputSize+outputSize],
-				wT.V[j*outputSize:j*outputSize+outputSize],
-			)
-			djdx.Set2(k, j, grad)
-		}
-	}
+	return nil
 }
 
 // reluActivationGradient computes the derivative of the ReLU function.
@@ -896,7 +798,7 @@ func sigmoidActivationGradient(z, dadz []float32) {
 // is a sequential access pattern with no cache misses.
 //
 // For example, turns a {25,25} tensor into
-func im2col(kernelSize, stride int, in, out *AF32) {
+func im2col(kernelSize, stride int, in, out *array.AF32) {
 	if len(in.Shape) != 2 {
 		panic("len(in.Shape) != 2")
 	}

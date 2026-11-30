@@ -1,4 +1,5 @@
-package toolbox
+// Package array implements dense float32 tensors.
+package array
 
 import (
 	"encoding/binary"
@@ -129,6 +130,12 @@ func (a *AF32) Set3(idx0, idx1, idx2 int, v float32) {
 		panic("Set3 only valid for rank-3 AF32")
 	}
 	a.V[idx0*a.Shape[1]*a.Shape[2]+idx1*a.Shape[2]+idx2] = v
+}
+
+type SafeTensorInfo struct {
+	DType       string `json:"dtype"`
+	Shape       []int  `json:"shape"`
+	DataOffsets []int  `json:"data_offsets"`
 }
 
 func WriteSafeTensors(w io.Writer, tensors map[string]*AF32) error {

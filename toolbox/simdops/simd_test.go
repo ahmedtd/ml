@@ -1,6 +1,6 @@
 //go:build goexperiment.simd && amd64
 
-package toolbox
+package simdops
 
 import (
 	"math/rand"
