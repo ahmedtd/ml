@@ -123,49 +123,51 @@ func ReLUValue(x *Value) *Value {
 }
 
 // TopologicalSort sorts the value DAG rooted at roots so that each node comes
-// before any of its inputs.  This is the correct order for backprop, but the
-// output should be reversed for forward evaluation.
+// before all of its inputs, and each reachable node appears exactly once.  This
+// is the correct order for backprop; reverse it for forward evaluation.
+//
+// It panics if the graph contains a cycle.
 func TopologicalSort(roots []*Value) []*Value {
-	visited := map[int]bool{}
+	const (
+		unvisited = iota
+		inProgress
+		done
+	)
+	state := map[*Value]int{}
 
-	var sorted []*Value
-
-	workStack := slices.Clone(roots)
-	for len(workStack) != 0 {
-		cur := workStack[len(workStack)-1]
-		workStack = workStack[:len(workStack)-1]
-
-		sorted = append(sorted, cur)
-		visited[cur.ID] = true
-
-		for _, inp := range cur.X {
-			if !visited[inp.ID] {
-				workStack = append(workStack, inp)
-			}
+	// Depth-first postorder: a node is emitted only after all of its inputs
+	// have been, giving an inputs-first order.
+	var order []*Value
+	var visit func(v *Value)
+	visit = func(v *Value) {
+		switch state[v] {
+		case done:
+			return
+		case inProgress:
+			panic("autograd: cycle in value graph")
 		}
+		state[v] = inProgress
+		for _, inp := range v.X {
+			visit(inp)
+		}
+		state[v] = done
+		order = append(order, v)
+	}
+	for _, r := range roots {
+		visit(r)
 	}
 
-	return sorted
+	slices.Reverse(order)
+	return order
 }
 
-// Number walks the expression DAG from the given outputs, assigning each node a
-// unique ID.
+// Number assigns each node reachable from roots a unique ID, starting at 1, in
+// forward evaluation order.
 func Number(roots []*Value) {
-	nextID := 1
-
-	workStack := slices.Clone(roots)
-	for len(workStack) != 0 {
-		cur := workStack[len(workStack)-1]
-		workStack = workStack[:len(workStack)-1]
-
-		cur.ID = nextID
-		nextID++
-
-		for _, inp := range cur.X {
-			if inp.ID == 0 {
-				workStack = append(workStack, inp)
-			}
-		}
+	order := TopologicalSort(roots)
+	slices.Reverse(order)
+	for i, v := range order {
+		v.ID = i + 1
 	}
 }
 
