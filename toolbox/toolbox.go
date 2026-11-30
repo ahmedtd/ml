@@ -735,7 +735,9 @@ func (lay *Layer) Apply(acc Accelerator, x, a, dadz *array.AF32) error {
 	switch lay.Activation {
 	case ReLU:
 		if dadz != nil {
-			reluActivationGradient(a.V, dadz.V)
+			if err := acc.ReLUActivationGradient(a, dadz); err != nil {
+				return err
+			}
 		}
 		if err := acc.ReLUActivation(a); err != nil {
 			return err
@@ -755,25 +757,6 @@ func (lay *Layer) Apply(acc Accelerator, x, a, dadz *array.AF32) error {
 	}
 
 	return nil
-}
-
-// reluActivationGradient computes the derivative of the ReLU function.
-//
-// z (input) is the pre-activation linear output of a layer.
-//
-// dadz (output) is the derivative of ReLU(z)
-func reluActivationGradient(z, dadz []float32) {
-	if len(z) != len(dadz) {
-		panic("len(z) != len(dadz)")
-	}
-
-	for i := 0; i < len(z); i++ {
-		if z[i] <= 0 {
-			dadz[i] = 0
-		} else {
-			dadz[i] = 1
-		}
-	}
 }
 
 func linearActivationGradient(dadz []float32) {

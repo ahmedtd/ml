@@ -15,6 +15,7 @@ import (
 
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/autograd"
 	"github.com/chewxy/math32"
 	"github.com/google/subcommands"
 	"github.com/sbinet/npyio/npz"
@@ -104,17 +105,17 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 
 	r := rand.New(rand.NewSource(12345))
 
-	x0 := toolbox.Concrete(array.MakeAF32(batchSize, xTrain.Shape[1]))
-	y1, w1, b1 := toolbox.DenseLayer(28*28, 256, x0, r)
-	a1 := toolbox.ReLUValue(y1)
-	y2, w2, b2 := toolbox.DenseLayer(256, 256, a1, r)
-	a2 := toolbox.ReLUValue(y2)
-	y3, w3, b3 := toolbox.DenseLayer(256, 10, a2, r)
+	x0 := autograd.Concrete(array.MakeAF32(batchSize, xTrain.Shape[1]))
+	y1, w1, b1 := autograd.DenseLayer(28*28, 256, x0, r)
+	a1 := autograd.ReLUValue(y1)
+	y2, w2, b2 := autograd.DenseLayer(256, 256, a1, r)
+	a2 := autograd.ReLUValue(y2)
+	y3, w3, b3 := autograd.DenseLayer(256, 10, a2, r)
 
 	// Assign unique numeric IDs
 	//
 	// TODO: Replace with human-readable strings, for safetensor loading.
-	toolbox.Number([]*toolbox.Value{y3})
+	autograd.Number([]*autograd.Value{y3})
 
 	alpha := float32(0.001)
 
@@ -125,13 +126,13 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 
 			// Set the graph inputs and run forward eval.
 			x0.Y = x
-			toolbox.ForwardEvaluate([]*toolbox.Value{y3})
+			autograd.ForwardEvaluate([]*autograd.Value{y3})
 
 			// Evaluate gradient of loss, and write it into DJDY of the top layer.
 			toolbox.SparseCategoricalCrossEntropyLossGradient(y, y3.Y, y3.DJDY)
 
 			// Push the gradient down through the evaluation graph.
-			toolbox.Backpropagate([]*toolbox.Value{y3})
+			autograd.Backpropagate([]*autograd.Value{y3})
 
 			// Update weight and biases at all layers
 			for i := 0; i < len(w3.Y.V); i++ {
@@ -183,7 +184,7 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 // The graph has a fixed batch size (the first dimension of x0.Y), so the data
 // set is pushed through in batch-sized chunks.  The final chunk is padded with
 // zeros, and the padding rows are ignored when scoring.
-func evaluate(x0, out *toolbox.Value, x, y *array.AF32) (loss float32, percent float32) {
+func evaluate(x0, out *autograd.Value, x, y *array.AF32) (loss float32, percent float32) {
 	batchSize := x0.Y.Shape[0]
 	inputSize := x0.Y.Shape[1]
 	outputSize := out.Y.Shape[1]
@@ -203,7 +204,7 @@ func evaluate(x0, out *toolbox.Value, x, y *array.AF32) (loss float32, percent f
 		copy(chunk.V, x.V[start*inputSize:(start+n)*inputSize])
 		clear(chunk.V[n*inputSize:])
 
-		toolbox.ForwardEvaluate([]*toolbox.Value{out})
+		autograd.ForwardEvaluate([]*autograd.Value{out})
 
 		// Only score the rows that correspond to real samples.
 		pred := array.AF32Reshape(&array.AF32{V: out.Y.V[:n*outputSize]}, n, outputSize)

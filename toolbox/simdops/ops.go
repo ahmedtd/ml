@@ -77,6 +77,29 @@ func (Accelerator) ReLUActivation(z *array.AF32) error {
 	return nil
 }
 
+// ReLUActivationGradient computes the derivative of ReLU at z, elementwise:
+//
+//	dadz[i] = 1 if z[i] > 0, else 0
+//
+// z may have any shape; dadz (output) must have the same shape.
+func (Accelerator) ReLUActivationGradient(z, dadz *array.AF32) error {
+	if err := array.CheckStorage("z", z); err != nil {
+		return err
+	}
+	if err := array.CheckShape("dadz", dadz, z.Shape...); err != nil {
+		return err
+	}
+	dadzV := dadz.V[:len(z.V)]
+	for i, v := range z.V {
+		if v > 0 {
+			dadzV[i] = 1
+		} else {
+			dadzV[i] = 0
+		}
+	}
+	return nil
+}
+
 // BackpropDjdw computes the gradient of the loss with respect to a dense
 // layer's weights:
 //

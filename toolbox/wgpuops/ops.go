@@ -176,6 +176,68 @@ func (acc *Accelerator) ReLUActivation(z *array.AF32) error {
 	return readback(staging, z.V)
 }
 
+// ReLUActivationGradient computes the derivative of ReLU at z, elementwise:
+//
+//	dadz[i] = 1 if z[i] > 0, else 0
+//
+// z may have any shape; dadz (output) must have the same shape.
+func (acc *Accelerator) ReLUActivationGradient(z, dadz *array.AF32) error {
+	if err := array.CheckStorage("z", z); err != nil {
+		return err
+	}
+	if err := array.CheckShape("dadz", dadz, z.Shape...); err != nil {
+		return err
+	}
+	if len(z.V) == 0 {
+		return nil
+	}
+	if err := acc.checkBindingSize("z", len(z.V)); err != nil {
+		return err
+	}
+	n := len(z.V)
+	size := uint64(n) * 4
+
+	var bufs bufferList
+	defer bufs.release()
+
+	zBuf, err := bufs.upload(acc, "relu-grad-z", z.V, 0)
+	if err != nil {
+		return err
+	}
+	dadzBuf, err := bufs.create(acc, "relu-grad-dadz", size, wgpu.BufferUsageStorage|wgpu.BufferUsageCopySrc)
+	if err != nil {
+		return err
+	}
+	params, err := bufs.params(acc, uint32(n))
+	if err != nil {
+		return err
+	}
+	staging, err := bufs.create(acc, "relu-grad-staging", size, wgpu.BufferUsageMapRead|wgpu.BufferUsageCopyDst)
+	if err != nil {
+		return err
+	}
+
+	bg, err := acc.reluGrad.bindGroup(acc.device, zBuf, dadzBuf, params)
+	if err != nil {
+		return err
+	}
+	defer bg.Release()
+
+	numWG := min(ceilDiv(n, reluWorkgroupSize), reluMaxWorkgroups)
+	err = acc.submit(func(enc *wgpu.CommandEncoder) error {
+		if err := dispatch(enc, acc.reluGrad, bg, uint32(numWG), 1); err != nil {
+			return err
+		}
+		enc.CopyBufferToBuffer(dadzBuf, 0, staging, 0, size)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	return readback(staging, dadz.V[:n])
+}
+
 // runMatmul computes out = (l ⊙ g) * transpose(r) + bias on the GPU; see
 // matmulWGSL.  l and g are (m, k), r is (n, k), bias is (n), out is (m, n).
 // g and bias may be nil.  All dimensions must already have been validated

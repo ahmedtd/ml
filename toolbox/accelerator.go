@@ -28,6 +28,14 @@ type Accelerator interface {
 	// any shape.
 	ReLUActivation(z *array.AF32) error
 
+	// ReLUActivationGradient computes the derivative of ReLU at z,
+	// elementwise:
+	//
+	//	dadz[i] = 1 if z[i] > 0, else 0
+	//
+	// z may have any shape; dadz (output) must have the same shape.
+	ReLUActivationGradient(z, dadz *array.AF32) error
+
 	// BackpropDjdw computes the gradient of the loss with respect to a dense
 	// layer's weights:
 	//

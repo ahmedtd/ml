@@ -31,9 +31,10 @@ type Accelerator struct {
 	queue    *wgpu.Queue
 	limits   gputypes.Limits
 
-	matmul  *kernel
-	rowDot2 *kernel
-	relu    *kernel
+	matmul   *kernel
+	rowDot2  *kernel
+	relu     *kernel
+	reluGrad *kernel
 
 	// placeholder is a small buffer bound to kernel inputs that are unused
 	// for a particular call (e.g. matmul's gate and bias), since every
@@ -95,6 +96,10 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	if err != nil {
 		return nil, err
 	}
+	acc.reluGrad, err = newKernel(acc.device, "relu-grad", reluGradWGSL, ro, rw, uni)
+	if err != nil {
+		return nil, err
+	}
 
 	acc.placeholder, err = acc.device.CreateBuffer(&wgpu.BufferDescriptor{
 		Label: "placeholder",
@@ -119,12 +124,12 @@ func (acc *Accelerator) Close() {
 		acc.placeholder.Release()
 		acc.placeholder = nil
 	}
-	for _, k := range []*kernel{acc.relu, acc.rowDot2, acc.matmul} {
+	for _, k := range []*kernel{acc.relu, acc.reluGrad, acc.rowDot2, acc.matmul} {
 		if k != nil {
 			k.release()
 		}
 	}
-	acc.relu, acc.rowDot2, acc.matmul = nil, nil, nil
+	acc.relu, acc.reluGrad, acc.rowDot2, acc.matmul = nil, nil, nil, nil
 	if acc.device != nil {
 		acc.device.Release()
 		acc.device = nil

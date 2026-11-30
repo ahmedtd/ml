@@ -1,4 +1,4 @@
-package toolbox
+package autograd
 
 import (
 	"math/rand"
@@ -194,7 +194,9 @@ func ForwardEvaluate(roots []*Value) {
 					cur.Y.V[i] = 0
 				}
 			}
-			reluActivationGradient(a.Y.V, cur.DYDX[0].V)
+			if err := (simdops.Accelerator{}).ReLUActivationGradient(a.Y, cur.DYDX[0]); err != nil {
+				panic(err)
+			}
 
 		case OpDenseLayer:
 			w := cur.X[0]

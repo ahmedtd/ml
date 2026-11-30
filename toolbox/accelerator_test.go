@@ -105,6 +105,29 @@ func TestAcceleratorConformance(t *testing.T) {
 				}
 				checkClose(t, "Dense", a, want, absSum)
 
+				// ReLUActivationGradient, at the pre-activation values.
+				// Include exact zeros, whose gradient is 0.
+				a.V[0] = 0
+				dadzOut := array.AF32CopyShape(a)
+				for i := range dadzOut.V {
+					dadzOut.V[i] = 42 // Must be overwritten.
+				}
+				if err := acc.ReLUActivationGradient(a, dadzOut); err != nil {
+					t.Fatalf("ReLUActivationGradient: %v", err)
+				}
+				for i, v := range a.V {
+					want := float32(0)
+					if v > 0 {
+						want = 1
+					}
+					if dadzOut.V[i] != want {
+						t.Fatalf("ReLUActivationGradient: dadz.V[%d] = %v for z = %v, want %v", i, dadzOut.V[i], v, want)
+					}
+				}
+				if err := acc.ReLUActivationGradient(a, array.MakeAF32(len(a.V)+1)); err == nil {
+					t.Fatalf("ReLUActivationGradient accepted a mismatched dadz shape")
+				}
+
 				// ReLUActivation
 				wantRelu := make([]float32, len(a.V))
 				for i, v := range a.V {
