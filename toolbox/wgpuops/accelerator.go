@@ -31,14 +31,16 @@ type Accelerator struct {
 	queue    *wgpu.Queue
 	limits   gputypes.Limits
 
-	matmul   *kernel
+	dense    *kernel
+	djdw     *kernel
+	djdx     *kernel
 	colDot2  *kernel
 	relu     *kernel
 	reluGrad *kernel
 
 	// placeholder is a small buffer bound to kernel inputs that are unused
-	// for a particular call (e.g. matmul's gate and bias), since every
-	// binding in a bind group must be filled.
+	// for a particular call (e.g. a nil dadz), since every binding in a bind
+	// group must be filled.
 	placeholder *wgpu.Buffer
 }
 
@@ -84,7 +86,15 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	rw := gputypes.BufferBindingTypeStorage
 	uni := gputypes.BufferBindingTypeUniform
 
-	acc.matmul, err = newKernel(acc.device, "matmul", matmulWGSL, ro, ro, ro, ro, rw, uni)
+	acc.dense, err = newKernel(acc.device, "dense", denseWGSL, ro, ro, ro, rw, uni)
+	if err != nil {
+		return nil, err
+	}
+	acc.djdw, err = newKernel(acc.device, "djdw", djdwWGSL, ro, ro, ro, rw, uni)
+	if err != nil {
+		return nil, err
+	}
+	acc.djdx, err = newKernel(acc.device, "djdx", djdxWGSL, ro, ro, ro, rw, uni)
 	if err != nil {
 		return nil, err
 	}
@@ -124,12 +134,13 @@ func (acc *Accelerator) Close() {
 		acc.placeholder.Release()
 		acc.placeholder = nil
 	}
-	for _, k := range []*kernel{acc.relu, acc.reluGrad, acc.colDot2, acc.matmul} {
+	for _, k := range []*kernel{acc.relu, acc.reluGrad, acc.colDot2, acc.dense, acc.djdw, acc.djdx} {
 		if k != nil {
 			k.release()
 		}
 	}
-	acc.relu, acc.reluGrad, acc.colDot2, acc.matmul = nil, nil, nil, nil
+	acc.relu, acc.reluGrad, acc.colDot2 = nil, nil, nil
+	acc.dense, acc.djdw, acc.djdx = nil, nil, nil
 	if acc.device != nil {
 		acc.device.Release()
 		acc.device = nil

@@ -8,153 +8,241 @@ const reluWorkgroupSize = 256
 // inputs are covered by its grid-stride loop.
 const reluMaxWorkgroups = 1024
 
-// matmulTile is the edge length of the square tiles used by the matmul
-// kernel.  Each workgroup is matmulTile x matmulTile invocations and computes
-// one matmulTile x matmulTile block of the output.  Keep in sync with
-// matmulWGSL.
-const matmulTile = 16
+// tileSize is the edge length of the square output tiles computed by each
+// workgroup of the dense, djdw, and djdx kernels.  Keep in sync with the
+// @workgroup_size and the loop strides in those shaders.
+const tileSize = 16
 
-// Flags for the matmul kernel's params.flags field.
-const (
-	matmulFlagGate = 1 << 0
-	matmulFlagBias = 1 << 1
-	// L (and G) are stored as (K, M) rather than (M, K).
-	matmulFlagLKMajor = 1 << 2
-	// R is stored as (K, N) rather than (N, K).
-	matmulFlagRKMajor = 1 << 3
-)
+// The dense, djdw, and djdx kernels are all tiled matrix products: workgroup
+// (wx, wy) computes a 16x16 tile of the output, walking the summed-over index
+// in steps of 16.  At each step, every invocation loads one element of each
+// input tile into workgroup memory, then all invocations accumulate from the
+// shared tiles.
+//
+// The loads are arranged so that adjacent invocations (adjacent lid.x) read
+// adjacent addresses, i.e. lid.x always walks the input's contiguous index.
+// When that isn't the index the tile is read along, the element is stored
+// into the tile column-wise; the tiles' rows are padded to 17 elements so
+// those stores don't all land in the same memory bank.
 
-// matmulWGSL computes
+// denseWGSL computes the linear part of a dense layer:
 //
-//	out[r, c] = sum_t (L[r, t] * G[r, t]) * R[c, t] + bias[c]
+//	a[b, o] = sum_i x[b, i] * w[o, i] + bias[o]
 //
-// i.e. out = (L ⊙ G) * transpose(R) + bias.  Logically L and G are (M, K), R
-// is (N, K), bias is (N), and out is (M, N), all row-major.  The flags allow L
-// and G to instead be stored as (K, M) (matmulFlagLKMajor) and R as (K, N)
-// (matmulFlagRKMajor), so callers never need to transpose their inputs.
-//
-// G is only read if flags has matmulFlagGate, and bias is only read if flags
-// has matmulFlagBias; otherwise they may be bound to placeholder buffers.
-//
-// Workgroup (wx, wy) computes output columns [16*wx, 16*wx+16) for rows
-// [16*wy, 16*wy+16).  The inner dimension is walked in tiles of 16: each
-// invocation loads one element of the L tile and one element of the R tile
-// into workgroup memory, then all invocations accumulate from the shared
-// tiles.  Whatever the storage layout, adjacent invocations (adjacent lid.x)
-// load adjacent addresses, so global memory reads stay coalesced; only the
-// position the element is stored at in the tile changes.  The tiles' rows are
-// padded to 17 elements so that the column-wise tile stores of the K-major
-// layouts don't all hit the same memory bank.
-const matmulWGSL = `
+// Shapes: x (B, I), w (O, I), bias (O), a (B, O).  Workgroup (wx, wy) computes
+// a[16*wy .. 16*wy+16, 16*wx .. 16*wx+16].
+const denseWGSL = `
 struct Params {
-    M: u32,
-    N: u32,
-    K: u32,
-    flags: u32,
+    B: u32,
+    I: u32,
+    O: u32,
+    _pad0: u32,
 }
 
-const FLAG_GATE: u32 = 1u;
-const FLAG_BIAS: u32 = 2u;
-const FLAG_L_K_MAJOR: u32 = 4u;
-const FLAG_R_K_MAJOR: u32 = 8u;
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read> bias: array<f32>;
+@group(0) @binding(3) var<storage, read_write> a: array<f32>;
+@group(0) @binding(4) var<uniform> params: Params;
 
-@group(0) @binding(0) var<storage, read> L: array<f32>;
-@group(0) @binding(1) var<storage, read> G: array<f32>;
-@group(0) @binding(2) var<storage, read> R: array<f32>;
-@group(0) @binding(3) var<storage, read> bias: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<f32>;
-@group(0) @binding(5) var<uniform> params: Params;
-
-// lTile[r][t] = (L ⊙ G)[16*wid.y + r, t0 + t]
-var<workgroup> lTile: array<array<f32, 17>, 16>;
-// rTile[c][t] = R[16*wid.x + c, t0 + t]
-var<workgroup> rTile: array<array<f32, 17>, 16>;
+// xTile[bb][ii] = x[16*wid.y + bb, i0 + ii]
+var<workgroup> xTile: array<array<f32, 17>, 16>;
+// wTile[oo][ii] = w[16*wid.x + oo, i0 + ii]
+var<workgroup> wTile: array<array<f32, 17>, 16>;
 
 @compute @workgroup_size(16, 16)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {
-    let M = params.M;
-    let N = params.N;
-    let K = params.K;
-    let gate = (params.flags & FLAG_GATE) != 0u;
-    let lKMajor = (params.flags & FLAG_L_K_MAJOR) != 0u;
-    let rKMajor = (params.flags & FLAG_R_K_MAJOR) != 0u;
-
-    // Output element computed by this invocation.
-    let r = wid.y * 16u + lid.y;
-    let c = wid.x * 16u + lid.x;
+    let B = params.B;
+    let I = params.I;
+    let O = params.O;
 
     var acc = 0.0;
-    let numTiles = (K + 15u) / 16u;
-    for (var tile = 0u; tile < numTiles; tile = tile + 1u) {
-        let t0 = tile * 16u;
+    for (var i0 = 0u; i0 < I; i0 = i0 + 16u) {
+        // x and w both have i contiguous, so lid.x walks i for both.
+        let i = i0 + lid.x;
 
-        // Load one element of the L tile.  In the (M, K) layout, lid.x walks
-        // the contiguous K index; in the (K, M) layout, it walks M.
-        var lr: u32;  // Tile row (offset in M)
-        var lt: u32;  // Tile column (offset in K)
-        if (lKMajor) {
-            lr = lid.x;
-            lt = lid.y;
-        } else {
-            lr = lid.y;
-            lt = lid.x;
+        let xb = wid.y * 16u + lid.y;
+        var xv = 0.0;
+        if (xb < B && i < I) {
+            xv = x[xb * I + i];
         }
-        let lRow = wid.y * 16u + lr;
-        let lCol = t0 + lt;
-        var lv = 0.0;
-        if (lRow < M && lCol < K) {
-            var idx: u32;
-            if (lKMajor) {
-                idx = lCol * M + lRow;
-            } else {
-                idx = lRow * K + lCol;
-            }
-            lv = L[idx];
-            if (gate) {
-                lv = lv * G[idx];
-            }
-        }
-        lTile[lr][lt] = lv;
+        xTile[lid.y][lid.x] = xv;
 
-        // Likewise for the R tile.
-        var rr: u32;  // Tile row (offset in N)
-        var rt: u32;  // Tile column (offset in K)
-        if (rKMajor) {
-            rr = lid.x;
-            rt = lid.y;
-        } else {
-            rr = lid.y;
-            rt = lid.x;
+        let wo = wid.x * 16u + lid.y;
+        var wv = 0.0;
+        if (wo < O && i < I) {
+            wv = w[wo * I + i];
         }
-        let rRow = wid.x * 16u + rr;
-        let rCol = t0 + rt;
-        var rv = 0.0;
-        if (rRow < N && rCol < K) {
-            if (rKMajor) {
-                rv = R[rCol * N + rRow];
-            } else {
-                rv = R[rRow * K + rCol];
-            }
-        }
-        rTile[rr][rt] = rv;
+        wTile[lid.y][lid.x] = wv;
 
         workgroupBarrier();
-
-        for (var tt = 0u; tt < 16u; tt = tt + 1u) {
-            acc = acc + lTile[lid.y][tt] * rTile[lid.x][tt];
+        for (var ii = 0u; ii < 16u; ii = ii + 1u) {
+            acc = acc + xTile[lid.y][ii] * wTile[lid.x][ii];
         }
-
         workgroupBarrier();
     }
 
-    if (r < M && c < N) {
-        if ((params.flags & FLAG_BIAS) != 0u) {
-            acc = acc + bias[c];
+    let b = wid.y * 16u + lid.y;
+    let o = wid.x * 16u + lid.x;
+    if (b < B && o < O) {
+        a[b * O + o] = acc + bias[o];
+    }
+}
+`
+
+// djdwWGSL computes the gradient of the loss with respect to a dense layer's
+// weights:
+//
+//	djdw[o, i] = sum_b djda[b, o] * dadz[b, o] * x[b, i]
+//
+// Shapes: x (B, I), djda and dadz (B, O), djdw (O, I).  If params.hasDadz is
+// 0, dadz is not read and is treated as all ones.  Workgroup (wx, wy) computes
+// djdw[16*wy .. 16*wy+16, 16*wx .. 16*wx+16].
+const djdwWGSL = `
+struct Params {
+    B: u32,
+    I: u32,
+    O: u32,
+    hasDadz: u32,
+}
+
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> djda: array<f32>;
+@group(0) @binding(2) var<storage, read> dadz: array<f32>;
+@group(0) @binding(3) var<storage, read_write> djdw: array<f32>;
+@group(0) @binding(4) var<uniform> params: Params;
+
+// gTile[oo][bb] = (djda ⊙ dadz)[b0 + bb, 16*wid.y + oo]
+var<workgroup> gTile: array<array<f32, 17>, 16>;
+// xTile[ii][bb] = x[b0 + bb, 16*wid.x + ii]
+var<workgroup> xTile: array<array<f32, 17>, 16>;
+
+@compute @workgroup_size(16, 16)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let B = params.B;
+    let I = params.I;
+    let O = params.O;
+    let hasDadz = params.hasDadz != 0u;
+
+    var acc = 0.0;
+    for (var b0 = 0u; b0 < B; b0 = b0 + 16u) {
+        // The sum is over b, but x and djda both have b as their outer
+        // index.  lid.x walks their contiguous indices (i and o), and lid.y
+        // walks b; the elements are stored transposed in the tiles.
+        let b = b0 + lid.y;
+
+        let go = wid.y * 16u + lid.x;
+        var gv = 0.0;
+        if (b < B && go < O) {
+            let idx = b * O + go;
+            gv = djda[idx];
+            if (hasDadz) {
+                gv = gv * dadz[idx];
+            }
         }
-        out[r * N + c] = acc;
+        gTile[lid.x][lid.y] = gv;
+
+        let xi = wid.x * 16u + lid.x;
+        var xv = 0.0;
+        if (b < B && xi < I) {
+            xv = x[b * I + xi];
+        }
+        xTile[lid.x][lid.y] = xv;
+
+        workgroupBarrier();
+        for (var bb = 0u; bb < 16u; bb = bb + 1u) {
+            acc = acc + gTile[lid.y][bb] * xTile[lid.x][bb];
+        }
+        workgroupBarrier();
+    }
+
+    let o = wid.y * 16u + lid.y;
+    let i = wid.x * 16u + lid.x;
+    if (o < O && i < I) {
+        djdw[o * I + i] = acc;
+    }
+}
+`
+
+// djdxWGSL computes the gradient of the loss with respect to a dense layer's
+// input:
+//
+//	djdx[b, i] = sum_o djda[b, o] * dadz[b, o] * w[o, i]
+//
+// Shapes: djda and dadz (B, O), w (O, I), djdx (B, I).  If params.hasDadz is
+// 0, dadz is not read and is treated as all ones.  Workgroup (wx, wy) computes
+// djdx[16*wy .. 16*wy+16, 16*wx .. 16*wx+16].
+const djdxWGSL = `
+struct Params {
+    B: u32,
+    I: u32,
+    O: u32,
+    hasDadz: u32,
+}
+
+@group(0) @binding(0) var<storage, read> djda: array<f32>;
+@group(0) @binding(1) var<storage, read> dadz: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> djdx: array<f32>;
+@group(0) @binding(4) var<uniform> params: Params;
+
+// gTile[bb][oo] = (djda ⊙ dadz)[16*wid.y + bb, o0 + oo]
+var<workgroup> gTile: array<array<f32, 17>, 16>;
+// wTile[ii][oo] = w[o0 + oo, 16*wid.x + ii]
+var<workgroup> wTile: array<array<f32, 17>, 16>;
+
+@compute @workgroup_size(16, 16)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let B = params.B;
+    let I = params.I;
+    let O = params.O;
+    let hasDadz = params.hasDadz != 0u;
+
+    var acc = 0.0;
+    for (var o0 = 0u; o0 < O; o0 = o0 + 16u) {
+        // djda has o contiguous, so lid.x walks o.
+        let gb = wid.y * 16u + lid.y;
+        let go = o0 + lid.x;
+        var gv = 0.0;
+        if (gb < B && go < O) {
+            let idx = gb * O + go;
+            gv = djda[idx];
+            if (hasDadz) {
+                gv = gv * dadz[idx];
+            }
+        }
+        gTile[lid.y][lid.x] = gv;
+
+        // w has i contiguous, so lid.x walks i and lid.y walks o; the
+        // elements are stored transposed in the tile.
+        let wo = o0 + lid.y;
+        let wi = wid.x * 16u + lid.x;
+        var wv = 0.0;
+        if (wo < O && wi < I) {
+            wv = w[wo * I + wi];
+        }
+        wTile[lid.x][lid.y] = wv;
+
+        workgroupBarrier();
+        for (var oo = 0u; oo < 16u; oo = oo + 1u) {
+            acc = acc + gTile[lid.y][oo] * wTile[lid.x][oo];
+        }
+        workgroupBarrier();
+    }
+
+    let b = wid.y * 16u + lid.y;
+    let i = wid.x * 16u + lid.x;
+    if (b < B && i < I) {
+        djdx[b * I + i] = acc;
     }
 }
 `

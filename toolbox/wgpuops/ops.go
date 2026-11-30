@@ -36,7 +36,10 @@ func (acc *Accelerator) Dense(w, x, b, a *array.AF32) error {
 		return err
 	}
 
-	return acc.runMatmul("dense", batchSize, outputSize, inputSize, 0, x.V, nil, w.V, b.V, a.V)
+	return acc.runKernel("dense", acc.dense,
+		ceilDiv(outputSize, tileSize), ceilDiv(batchSize, tileSize),
+		[][]float32{x.V, w.V, b.V}, a.V,
+		uint32(batchSize), uint32(inputSize), uint32(outputSize))
 }
 
 // BackpropDjdw computes the gradient of the loss with respect to a dense
@@ -73,9 +76,10 @@ func (acc *Accelerator) BackpropDjdw(x, djda, dadz, djdw *array.AF32) error {
 		return err
 	}
 
-	// djdw = transpose(djda ⊙ dadz) * x, contracting over the batch.  In the
-	// matmul's terms, L = djda and R = x are both stored batch-major.
-	return acc.runMatmul("djdw", outputSize, inputSize, batchSize, matmulFlagLKMajor|matmulFlagRKMajor, djda.V, dadzV, x.V, nil, djdw.V)
+	return acc.runKernel("djdw", acc.djdw,
+		ceilDiv(inputSize, tileSize), ceilDiv(outputSize, tileSize),
+		[][]float32{x.V, djda.V, dadzV}, djdw.V,
+		uint32(batchSize), uint32(inputSize), uint32(outputSize), boolU32(dadz != nil))
 }
 
 // BackpropDjdb computes the gradient of the loss with respect to a dense
@@ -104,7 +108,10 @@ func (acc *Accelerator) BackpropDjdb(djda, dadz, djdb *array.AF32) error {
 		return fmt.Errorf("djdb has shape %v, want [%d] or [%d 1]", djdb.Shape, outputSize, outputSize)
 	}
 
-	return acc.runColDot2("djdb", batchSize, outputSize, djda.V, dadzV, djdb.V)
+	return acc.runKernel("djdb", acc.colDot2,
+		min(ceilDiv(outputSize, colDot2WorkgroupSize), colDot2MaxWorkgroups), 1,
+		[][]float32{djda.V, dadzV}, djdb.V[:outputSize],
+		uint32(batchSize), uint32(outputSize), boolU32(dadz != nil))
 }
 
 // BackpropDjdx computes the gradient of the loss with respect to a dense
@@ -141,9 +148,10 @@ func (acc *Accelerator) BackpropDjdx(djda, dadz, w, djdx *array.AF32) error {
 		return err
 	}
 
-	// djdx = (djda ⊙ dadz) * w, contracting over the outputs.  In the
-	// matmul's terms, R = w is stored output-major.
-	return acc.runMatmul("djdx", batchSize, inputSize, outputSize, matmulFlagRKMajor, djda.V, dadzV, w.V, nil, djdx.V)
+	return acc.runKernel("djdx", acc.djdx,
+		ceilDiv(inputSize, tileSize), ceilDiv(batchSize, tileSize),
+		[][]float32{djda.V, dadzV, w.V}, djdx.V,
+		uint32(batchSize), uint32(inputSize), uint32(outputSize), boolU32(dadz != nil))
 }
 
 // ReLUActivation computes z = max(z, 0) elementwise, in place.  z may have any
@@ -260,85 +268,69 @@ func (acc *Accelerator) ReLUActivationGradient(z, dadz *array.AF32) error {
 	return readback(staging, dadz.V[:n])
 }
 
-// runMatmul computes out = (l ⊙ g) * transpose(r) + bias on the GPU; see
-// matmulWGSL.  Logically, l and g are (m, k), r is (n, k), bias is (n), and out
-// is (m, n).  layout may include matmulFlagLKMajor, meaning l and g are stored
-// as (k, m), and matmulFlagRKMajor, meaning r is stored as (k, n).  g and bias
-// may be nil.  All dimensions must already have been validated against the
-// slice lengths.
-func (acc *Accelerator) runMatmul(label string, m, n, k int, layout uint32, l, g, r, bias, out []float32) error {
+// runKernel runs k over a (wgX, wgY) grid of workgroups and reads its output
+// back into out.  k's bindings must be, in order: one read-only storage
+// buffer per entry of inputs, the read-write output buffer, and the uniform
+// params buffer, which is filled from params.
+//
+// A nil input is bound to the placeholder buffer; the kernel must not read it
+// (see e.g. the hasDadz params).
+func (acc *Accelerator) runKernel(label string, k *kernel, wgX, wgY int, inputs [][]float32, out []float32, params ...uint32) error {
 	if len(out) == 0 {
 		return nil
 	}
-	for _, s := range []struct {
-		name string
-		v    []float32
-	}{{"lhs", l}, {"gate", g}, {"rhs", r}, {"bias", bias}, {"out", out}} {
-		if err := acc.checkBindingSize(label+" "+s.name, len(s.v)); err != nil {
-			return err
-		}
-	}
-
-	wgX := ceilDiv(n, matmulTile)
-	wgY := ceilDiv(m, matmulTile)
 	if maxWG := int(acc.limits.MaxComputeWorkgroupsPerDimension); wgX > maxWG || wgY > maxWG {
 		return fmt.Errorf("%s dispatch of %dx%d workgroups exceeds device limit of %d per dimension", label, wgX, wgY, maxWG)
+	}
+	if err := acc.checkBindingSize(label+" output", len(out)); err != nil {
+		return err
 	}
 
 	var bufs bufferList
 	defer bufs.release()
 
-	// If k == 0, l and r are empty, but zero-sized buffers can't be bound.
-	// The shader never reads them in that case.
-	lBuf, err := bufs.upload(acc, label+"-lhs", nonEmpty(l), 0)
-	if err != nil {
-		return err
-	}
-	rBuf, err := bufs.upload(acc, label+"-rhs", nonEmpty(r), 0)
-	if err != nil {
-		return err
-	}
-
-	flags := layout
-	gBuf := acc.placeholder
-	if g != nil {
-		flags |= matmulFlagGate
-		gBuf, err = bufs.upload(acc, label+"-gate", nonEmpty(g), 0)
+	var bindings []*wgpu.Buffer
+	for n, in := range inputs {
+		if in == nil {
+			bindings = append(bindings, acc.placeholder)
+			continue
+		}
+		name := fmt.Sprintf("%s input %d", label, n)
+		if err := acc.checkBindingSize(name, len(in)); err != nil {
+			return err
+		}
+		// Zero-sized buffers can't be bound.  An input is only empty if a
+		// dimension the kernel loops over is 0, so it is never read.
+		buf, err := bufs.upload(acc, name, nonEmpty(in), 0)
 		if err != nil {
 			return err
 		}
-	}
-	biasBuf := acc.placeholder
-	if bias != nil {
-		flags |= matmulFlagBias
-		biasBuf, err = bufs.upload(acc, label+"-bias", bias, 0)
-		if err != nil {
-			return err
-		}
+		bindings = append(bindings, buf)
 	}
 
 	outSize := uint64(len(out)) * 4
-	outBuf, err := bufs.create(acc, label+"-out", outSize, wgpu.BufferUsageStorage|wgpu.BufferUsageCopySrc)
+	outBuf, err := bufs.create(acc, label+" output", outSize, wgpu.BufferUsageStorage|wgpu.BufferUsageCopySrc)
 	if err != nil {
 		return err
 	}
-	staging, err := bufs.create(acc, label+"-staging", outSize, wgpu.BufferUsageMapRead|wgpu.BufferUsageCopyDst)
+	staging, err := bufs.create(acc, label+" staging", outSize, wgpu.BufferUsageMapRead|wgpu.BufferUsageCopyDst)
 	if err != nil {
 		return err
 	}
-	params, err := bufs.params(acc, uint32(m), uint32(n), uint32(k), flags)
+	paramsBuf, err := bufs.params(acc, params...)
 	if err != nil {
 		return err
 	}
+	bindings = append(bindings, outBuf, paramsBuf)
 
-	bg, err := acc.matmul.bindGroup(acc.device, lBuf, gBuf, rBuf, biasBuf, outBuf, params)
+	bg, err := k.bindGroup(acc.device, bindings...)
 	if err != nil {
 		return err
 	}
 	defer bg.Release()
 
 	err = acc.submit(func(enc *wgpu.CommandEncoder) error {
-		if err := dispatch(enc, acc.matmul, bg, uint32(wgX), uint32(wgY)); err != nil {
+		if err := dispatch(enc, k, bg, uint32(wgX), uint32(wgY)); err != nil {
 			return err
 		}
 		enc.CopyBufferToBuffer(outBuf, 0, staging, 0, outSize)
@@ -351,74 +343,11 @@ func (acc *Accelerator) runMatmul(label string, m, n, k int, layout uint32, l, g
 	return readback(staging, out)
 }
 
-// runColDot2 computes out[c] = sum_r x[r, c] * y[r, c] on the GPU, for (m, n)
-// x and y.  y may be nil, in which case it is treated as all ones.
-func (acc *Accelerator) runColDot2(label string, m, n int, x, y, out []float32) error {
-	if len(out) == 0 {
-		return nil
+func boolU32(b bool) uint32 {
+	if b {
+		return 1
 	}
-	if m == 0 {
-		clear(out)
-		return nil
-	}
-	for _, s := range []struct {
-		name string
-		v    []float32
-	}{{"x", x}, {"y", y}, {"out", out}} {
-		if err := acc.checkBindingSize(label+" "+s.name, len(s.v)); err != nil {
-			return err
-		}
-	}
-
-	var bufs bufferList
-	defer bufs.release()
-
-	xBuf, err := bufs.upload(acc, label+"-x", x, 0)
-	if err != nil {
-		return err
-	}
-	var hasY uint32
-	yBuf := acc.placeholder
-	if y != nil {
-		hasY = 1
-		yBuf, err = bufs.upload(acc, label+"-y", y, 0)
-		if err != nil {
-			return err
-		}
-	}
-	outSize := uint64(n) * 4
-	outBuf, err := bufs.create(acc, label+"-out", outSize, wgpu.BufferUsageStorage|wgpu.BufferUsageCopySrc)
-	if err != nil {
-		return err
-	}
-	staging, err := bufs.create(acc, label+"-staging", outSize, wgpu.BufferUsageMapRead|wgpu.BufferUsageCopyDst)
-	if err != nil {
-		return err
-	}
-	params, err := bufs.params(acc, uint32(m), uint32(n), hasY)
-	if err != nil {
-		return err
-	}
-
-	bg, err := acc.colDot2.bindGroup(acc.device, xBuf, yBuf, outBuf, params)
-	if err != nil {
-		return err
-	}
-	defer bg.Release()
-
-	numWG := min(ceilDiv(n, colDot2WorkgroupSize), colDot2MaxWorkgroups)
-	err = acc.submit(func(enc *wgpu.CommandEncoder) error {
-		if err := dispatch(enc, acc.colDot2, bg, uint32(numWG), 1); err != nil {
-			return err
-		}
-		enc.CopyBufferToBuffer(outBuf, 0, staging, 0, outSize)
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	return readback(staging, out[:n])
+	return 0
 }
 
 // checkBindingSize verifies that a tensor of n float32s fits in a single
