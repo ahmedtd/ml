@@ -51,6 +51,11 @@ type Value struct {
 	// update using DJDY.  See Parameter.
 	Trainable bool
 
+	// RequiresGrad asks Backpropagate to compute DJDY for this node even if it
+	// isn't Trainable and doesn't depend on anything Trainable (for example,
+	// to get the gradient of the loss with respect to the graph's input).
+	RequiresGrad bool
+
 	// Adam's first and second moment estimates for a trainable value, with
 	// the same shape as Y.  Allocated by the first Adam.Step.
 	AdamM, AdamV *array.AF32
@@ -125,13 +130,14 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 		x.YT = array.MakeAF32(x.Y.Shape[1], x.Y.Shape[0])
 	}
 
+	batchSize := x.Y.Shape[0]
 	v := &Value{
 		Op:    OpDenseLayer,
 		X:     []*Value{w, x, b},
-		Y:     array.MakeAF32(x.Y.Shape[0], w.Y.Shape[0]),
-		YT:    array.MakeAF32(w.Y.Shape[0], x.Y.Shape[0]),
-		DJDY:  array.MakeAF32(x.Y.Shape[0], w.Y.Shape[0]),
-		DJDYT: array.MakeAF32(w.Y.Shape[0], x.Y.Shape[0]),
+		Y:     array.MakeAF32(batchSize, outputSize),
+		YT:    array.MakeAF32(outputSize, batchSize),
+		DJDY:  array.MakeAF32(batchSize, outputSize),
+		DJDYT: array.MakeAF32(outputSize, batchSize),
 		DJDX: []*array.AF32{
 			array.AF32CopyShape(w.Y),
 			array.AF32CopyShape(x.Y),
@@ -254,22 +260,43 @@ func ForwardEvaluate(acc toolbox.Accelerator, roots []*Value) error {
 	return nil
 }
 
-// Backpropagate computes DJDY for every node reachable from roots, using acc
-// for the tensor operations.  The caller must have filled in each root's DJDY
-// with the gradient of the loss with respect to that root, and run
-// ForwardEvaluate.
+// Backpropagate computes DJDY for the nodes reachable from roots that need
+// it, using acc for the tensor operations.  The caller must have filled in
+// each root's DJDY with the gradient of the loss with respect to that root,
+// and run ForwardEvaluate.
+//
+// A node needs its gradient if it is Trainable, has RequiresGrad set, or has
+// an input that needs its gradient.  Other nodes' DJDY is left untouched.  In
+// particular, the gradient with respect to a Concrete input is skipped unless
+// requested, which saves a large matmul at the first layer of a network.
 func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 	order := TopologicalSort(roots)
+
+	// order has consumers before inputs, so walk it backward to see each
+	// node's inputs first.
+	needsGrad := make(map[*Value]bool, len(order))
+	for i := len(order) - 1; i >= 0; i-- {
+		cur := order[i]
+		needs := cur.Trainable || cur.RequiresGrad
+		for _, inp := range cur.X {
+			needs = needs || needsGrad[inp]
+		}
+		needsGrad[cur] = needs
+	}
 
 	// Gradients are accumulated into each node's DJDY, so clear out the values
 	// from the previous pass.  The roots' DJDY was filled in by the caller.
 	for _, cur := range order {
-		if !slices.Contains(roots, cur) {
+		if needsGrad[cur] && !slices.Contains(roots, cur) {
 			clear(cur.DJDY.V)
 		}
 	}
 
 	for _, cur := range order {
+		if !needsGrad[cur] {
+			continue
+		}
+
 		// The nodes processed before us have filled up cur.DJDY with the full
 		// gradient of the loss with respect to the output of this node.
 
@@ -284,19 +311,18 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 			// value.
 
 		case OpAdd:
-			a := cur.X[0]
-			for i := 0; i < len(a.DJDY.V); i++ {
-				a.DJDY.V[i] += cur.DJDY.V[i]
-			}
-			b := cur.X[1]
-			for i := 0; i < len(b.DJDY.V); i++ {
-				b.DJDY.V[i] += cur.DJDY.V[i]
+			for _, inp := range cur.X {
+				if needsGrad[inp] {
+					addInto(inp.DJDY, cur.DJDY)
+				}
 			}
 
 		case OpReLU:
 			// Only one input: dj/dx = dj/dy * dy/dx
-			for i := 0; i < len(cur.X[0].Y.V); i++ {
-				cur.X[0].DJDY.V[i] += cur.DJDY.V[i] * cur.DYDX[0].V[i]
+			if x := cur.X[0]; needsGrad[x] {
+				for i := 0; i < len(x.Y.V); i++ {
+					x.DJDY.V[i] += cur.DJDY.V[i] * cur.DYDX[0].V[i]
+				}
 			}
 
 		case OpDenseLayer:
@@ -307,20 +333,27 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 			djdw, djdx, djdb := cur.DJDX[0], cur.DJDX[1], cur.DJDX[2]
 
 			// There's no activation function folded into this node, so pass
-			// a nil activation gradient.
-			if err := acc.BackpropDjdw(x.YT, cur.DJDYT, nil, djdw); err != nil {
-				return fmt.Errorf("while computing dense layer weight gradient: %w", err)
-			}
-			if err := acc.BackpropDjdb(cur.DJDYT, nil, djdb); err != nil {
-				return fmt.Errorf("while computing dense layer bias gradient: %w", err)
-			}
-			if err := acc.BackpropDjdx(cur.DJDY, nil, w.YT, djdx); err != nil {
-				return fmt.Errorf("while computing dense layer input gradient: %w", err)
-			}
+			// a nil activation gradient, which the accelerator treats as all
+			// ones.
 
-			addInto(w.DJDY, djdw)
-			addInto(x.DJDY, djdx)
-			addInto(b.DJDY, djdb)
+			if needsGrad[w] {
+				if err := acc.BackpropDjdw(x.YT, cur.DJDYT, nil, djdw); err != nil {
+					return fmt.Errorf("while computing dense layer weight gradient: %w", err)
+				}
+				addInto(w.DJDY, djdw)
+			}
+			if needsGrad[b] {
+				if err := acc.BackpropDjdb(cur.DJDYT, nil, djdb); err != nil {
+					return fmt.Errorf("while computing dense layer bias gradient: %w", err)
+				}
+				addInto(b.DJDY, djdb)
+			}
+			if needsGrad[x] {
+				if err := acc.BackpropDjdx(cur.DJDY, nil, w.YT, djdx); err != nil {
+					return fmt.Errorf("while computing dense layer input gradient: %w", err)
+				}
+				addInto(x.DJDY, djdx)
+			}
 
 		default:
 			return fmt.Errorf("unknown op %v", cur.Op)

@@ -12,6 +12,7 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"time"
 
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
@@ -142,6 +143,7 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 	adam := autograd.NewAdam(0.01)
 
 	for epoch := 0; epoch < 5; epoch++ {
+		trainStart := time.Now()
 		for batch := 0; batch < len(xs); batch++ {
 			x := xs[batch]
 			y := ys[batch]
@@ -164,13 +166,17 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 			adam.Step([]*autograd.Value{y3})
 		}
 
+		trainTime := time.Since(trainStart)
+
 		// Shuffle batches so we present them in a different order in the next epoch.
 		r.Shuffle(len(xs), func(i, j int) {
 			xs[i], xs[j] = xs[j], xs[i]
 			ys[i], ys[j] = ys[j], ys[i]
 		})
 
-		// Check performance on the train and test data sets.
+		checkStart := time.Now()
+
+		//Check performance on the train and test data sets.
 		trainLoss, trainPercent, err := evaluate(acc, x0, y3, xTrain, yTrain)
 		if err != nil {
 			return fmt.Errorf("while evaluating on training set: %w", err)
@@ -180,12 +186,20 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 			return fmt.Errorf("while evaluating on test set: %w", err)
 		}
 
+		checkTime := time.Since(checkStart)
+
 		log.Printf("epoch %d training-loss=%f training-pct=%.1f testing-loss=%f testing-pct=%.1f",
 			epoch,
 			trainLoss,
 			trainPercent,
 			testLoss,
 			testPercent,
+		)
+		log.Printf("epoch %d timings total=%.3f train=%.3f check=%.3f",
+			epoch,
+			trainTime.Seconds()+checkTime.Seconds(),
+			trainTime.Seconds(),
+			checkTime.Seconds(),
 		)
 	}
 

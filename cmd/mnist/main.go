@@ -13,6 +13,7 @@ import (
 	"math/rand"
 	"os"
 	"runtime/pprof"
+	"time"
 
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
@@ -174,6 +175,8 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 			return fmt.Errorf("while writing checkpoint: %w", err)
 		}
 
+		checkStart := time.Now()
+
 		// Check performance on the train data set
 		trainPred, err := applyInBatches(acc, net, xTrain, batchSize)
 		if err != nil {
@@ -218,6 +221,8 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 		}
 		testPercent := float32(numCorrectTest) / float32(yTest.Shape[0]) * float32(100)
 
+		checkElapsed := time.Since(checkStart)
+
 		log.Printf("epoch %d training-loss=%f training-pct=%.1f testing-loss=%f testing-pct=%.1f",
 			epoch,
 			net.Loss(yTrain, trainPred, xTrain.Shape[0]),
@@ -225,14 +230,15 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 			net.Loss(yTest, testPred, xTest.Shape[0]),
 			testPercent,
 		)
-		log.Printf("epoch %d timings overall=%.1f forward=%.1f loss=%.1f backprop=%.1f momentvectors=%.1f weightupdate=%.1f",
+		log.Printf("epoch %d timings overall=%.1f forward=%.1f loss=%.1f backprop=%.1f momentvectors=%.1f weightupdate=%.1f check=%.1f",
 			epoch,
-			aep.Timings.Overall.Seconds(),
+			aep.Timings.Overall.Seconds()+checkElapsed.Seconds(),
 			aep.Timings.Forward.Seconds(),
 			aep.Timings.Loss.Seconds(),
 			aep.Timings.Backpropagation.Seconds(),
 			aep.Timings.MomentVectors.Seconds(),
 			aep.Timings.WeightUpdate.Seconds(),
+			checkElapsed.Seconds(),
 		)
 		aep.Timings.Reset()
 	}

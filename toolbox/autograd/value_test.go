@@ -13,7 +13,7 @@ import (
 
 // testAccelerators returns every toolbox.Accelerator implementation that can
 // run in this environment, keyed by name.
-func testAccelerators(t *testing.T) map[string]toolbox.Accelerator {
+func testAccelerators(t testing.TB) map[string]toolbox.Accelerator {
 	t.Helper()
 	accs := map[string]toolbox.Accelerator{
 		"simd": simdops.Accelerator{},
@@ -148,6 +148,7 @@ func TestSharedInputGradient(t *testing.T) {
 			xv := array.MakeAF32(2, 3)
 			copy(xv.V, []float32{-2, -0.5, 0.25, 1, 3, -1})
 			x := Concrete(xv)
+			x.RequiresGrad = true
 			out := Add(ReLUValue(x), x)
 			roots := []*Value{out}
 
@@ -202,6 +203,7 @@ func TestDenseGradients(t *testing.T) {
 				xv.V[i] = r.Float32()*2 - 1
 			}
 			x := Concrete(xv)
+			x.RequiresGrad = true
 			z1, w1, b1 := DenseLayer(inputSize, outputSize, x, r)
 			z2, w2, b2 := DenseLayer(inputSize, outputSize, x, r)
 			for _, b := range []*Value{b1, b2} {
@@ -296,5 +298,63 @@ func TestDenseGradients(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestBackpropagateSkipsUnneededGradients checks that Backpropagate only
+// computes gradients that lead to something trainable or requested.
+func TestBackpropagateSkipsUnneededGradients(t *testing.T) {
+	acc := simdops.Accelerator{}
+	r := rand.New(rand.NewSource(1))
+
+	xv := array.MakeAF32(3, 4)
+	for i := range xv.V {
+		xv.V[i] = r.Float32()*2 - 1
+	}
+	x := Concrete(xv)
+	z, w1, b1 := DenseLayer(4, 5, x, r)
+	h := ReLUValue(z)
+	// A side branch with no parameters: c is a constant added to h.
+	c := Concrete(array.MakeAF32(3, 5))
+	out, w2, _ := DenseLayer(5, 2, Add(h, c), r)
+	roots := []*Value{out}
+
+	// Mark the unneeded gradients with a sentinel, to detect writes.
+	const sentinel = 42
+	for _, v := range []*Value{x, c} {
+		for i := range v.DJDY.V {
+			v.DJDY.V[i] = sentinel
+		}
+	}
+
+	if err := ForwardEvaluate(acc, roots); err != nil {
+		t.Fatalf("ForwardEvaluate: %v", err)
+	}
+	for i := range out.DJDY.V {
+		out.DJDY.V[i] = 1
+	}
+	if err := Backpropagate(acc, roots); err != nil {
+		t.Fatalf("Backpropagate: %v", err)
+	}
+
+	for name, v := range map[string]*Value{"x": x, "c": c} {
+		for i, g := range v.DJDY.V {
+			if g != sentinel {
+				t.Fatalf("%s.DJDY.V[%d] = %v; expected it to be left alone", name, i, g)
+			}
+		}
+	}
+
+	// The parameters' gradients must still be computed.
+	for name, v := range map[string]*Value{"w1": w1, "b1": b1, "w2": w2} {
+		nonzero := false
+		for _, g := range v.DJDY.V {
+			if g != 0 {
+				nonzero = true
+			}
+		}
+		if !nonzero {
+			t.Errorf("%s.DJDY is all zero; expected a gradient", name)
+		}
 	}
 }

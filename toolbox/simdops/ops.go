@@ -131,18 +131,26 @@ func (Accelerator) BackpropDjdw(xT, djdaT, dadzT, djdw *array.AF32) error {
 		return err
 	}
 
+	// With an activation gradient, djdz = djda ⊙ dadz is the same for every
+	// column of djdw, so compute it once per row rather than in the inner
+	// loop.
+	var djdzRow []float32
+	if dadzT != nil {
+		djdzRow = make([]float32, batchSize)
+	}
+
 	for i := 0; i < outputSize; i++ {
-		djdaRow := djdaT.V[i*batchSize : i*batchSize+batchSize]
-		djdwRow := djdw.V[i*inputSize : i*inputSize+inputSize]
-		if dadzT == nil {
-			for j := range djdwRow {
-				djdwRow[j] = denseDot2SIMD(djdaRow, xT.V[j*batchSize:j*batchSize+batchSize])
+		gRow := djdaT.V[i*batchSize : i*batchSize+batchSize]
+		if dadzT != nil {
+			dadzRow := dadzT.V[i*batchSize : i*batchSize+batchSize]
+			for k := range djdzRow {
+				djdzRow[k] = gRow[k] * dadzRow[k]
 			}
-			continue
+			gRow = djdzRow
 		}
-		dadzRow := dadzT.V[i*batchSize : i*batchSize+batchSize]
+		djdwRow := djdw.V[i*inputSize : i*inputSize+inputSize]
 		for j := range djdwRow {
-			djdwRow[j] = denseDot3SIMD(djdaRow, dadzRow, xT.V[j*batchSize:j*batchSize+batchSize])
+			djdwRow[j] = denseDot2SIMD(gRow, xT.V[j*batchSize:j*batchSize+batchSize])
 		}
 	}
 	return nil
@@ -217,18 +225,24 @@ func (Accelerator) BackpropDjdx(djda, dadz, wT, djdx *array.AF32) error {
 		return err
 	}
 
+	// As in BackpropDjdw, compute djdz = djda ⊙ dadz once per row.
+	var djdzRow []float32
+	if dadz != nil {
+		djdzRow = make([]float32, outputSize)
+	}
+
 	for k := 0; k < batchSize; k++ {
-		djdaRow := djda.V[k*outputSize : k*outputSize+outputSize]
-		djdxRow := djdx.V[k*inputSize : k*inputSize+inputSize]
-		if dadz == nil {
-			for j := range djdxRow {
-				djdxRow[j] = denseDot2SIMD(djdaRow, wT.V[j*outputSize:j*outputSize+outputSize])
+		gRow := djda.V[k*outputSize : k*outputSize+outputSize]
+		if dadz != nil {
+			dadzRow := dadz.V[k*outputSize : k*outputSize+outputSize]
+			for i := range djdzRow {
+				djdzRow[i] = gRow[i] * dadzRow[i]
 			}
-			continue
+			gRow = djdzRow
 		}
-		dadzRow := dadz.V[k*outputSize : k*outputSize+outputSize]
+		djdxRow := djdx.V[k*inputSize : k*inputSize+inputSize]
 		for j := range djdxRow {
-			djdxRow[j] = denseDot3SIMD(djdaRow, dadzRow, wT.V[j*outputSize:j*outputSize+outputSize])
+			djdxRow[j] = denseDot2SIMD(gRow, wT.V[j*outputSize:j*outputSize+outputSize])
 		}
 	}
 	return nil
