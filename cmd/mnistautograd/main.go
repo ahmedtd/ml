@@ -106,18 +106,18 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 	r := rand.New(rand.NewSource(12345))
 
 	x0 := autograd.Concrete(array.MakeAF32(batchSize, xTrain.Shape[1]))
-	y1, w1, b1 := autograd.DenseLayer(28*28, 256, x0, r)
+	y1, _, _ := autograd.DenseLayer(28*28, 256, x0, r)
 	a1 := autograd.ReLUValue(y1)
-	y2, w2, b2 := autograd.DenseLayer(256, 256, a1, r)
+	y2, _, _ := autograd.DenseLayer(256, 256, a1, r)
 	a2 := autograd.ReLUValue(y2)
-	y3, w3, b3 := autograd.DenseLayer(256, 10, a2, r)
+	y3, _, _ := autograd.DenseLayer(256, 10, a2, r)
 
 	// Assign unique numeric IDs
 	//
 	// TODO: Replace with human-readable strings, for safetensor loading.
 	autograd.Number([]*autograd.Value{y3})
 
-	alpha := float32(0.001)
+	adam := autograd.NewAdam(0.01)
 
 	for epoch := 0; epoch < 5; epoch++ {
 		for batch := 0; batch < len(xs); batch++ {
@@ -134,25 +134,8 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 			// Push the gradient down through the evaluation graph.
 			autograd.Backpropagate([]*autograd.Value{y3})
 
-			// Update weight and biases at all layers
-			for i := 0; i < len(w3.Y.V); i++ {
-				w3.Y.V[i] -= alpha * w3.DJDY.V[i]
-			}
-			for i := 0; i < len(b3.Y.V); i++ {
-				b3.Y.V[i] -= alpha * b3.DJDY.V[i]
-			}
-			for i := 0; i < len(w2.Y.V); i++ {
-				w2.Y.V[i] -= alpha * w2.DJDY.V[i]
-			}
-			for i := 0; i < len(b2.Y.V); i++ {
-				b2.Y.V[i] -= alpha * b2.DJDY.V[i]
-			}
-			for i := 0; i < len(w1.Y.V); i++ {
-				w1.Y.V[i] -= alpha * w1.DJDY.V[i]
-			}
-			for i := 0; i < len(b1.Y.V); i++ {
-				b1.Y.V[i] -= alpha * b1.DJDY.V[i]
-			}
+			// Update the weights and biases.
+			adam.Step([]*autograd.Value{y3})
 		}
 
 		// Shuffle batches so we present them in a different order in the next epoch.

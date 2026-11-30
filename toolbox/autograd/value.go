@@ -38,6 +38,14 @@ type Value struct {
 	// backpropagation.
 	DJDY  *array.AF32
 	DJDYT *array.AF32 // Transpose, calculated during for efficiency
+
+	// Trainable marks a parameter: a concrete value that an optimizer should
+	// update using DJDY.  See Parameter.
+	Trainable bool
+
+	// Adam's first and second moment estimates for a trainable value, with
+	// the same shape as Y.  Allocated by the first Adam.Step.
+	AdamM, AdamV *array.AF32
 }
 
 func Concrete(y *array.AF32) *Value {
@@ -54,6 +62,14 @@ func Concrete(y *array.AF32) *Value {
 		v.DJDYT = array.AF32CopyShape(y)
 	}
 
+	return v
+}
+
+// Parameter is like Concrete, but marks the value as trainable, so that
+// optimizers such as Adam will update it.
+func Parameter(y *array.AF32) *Value {
+	v := Concrete(y)
+	v.Trainable = true
 	return v
 }
 
@@ -83,7 +99,7 @@ func Add(a, b *Value) *Value {
 //
 // Result has shape (batchSize, outputSize)
 func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/, *Value /*w*/, *Value /*b*/) {
-	w := Concrete(array.MakeAF32(outputSize, inputSize))
+	w := Parameter(array.MakeAF32(outputSize, inputSize))
 	for i := 0; i < outputSize; i++ {
 		for j := 0; j < inputSize; j++ {
 			// Magical weight initialization copied from keras.
@@ -91,7 +107,7 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 		}
 	}
 
-	b := Concrete(array.MakeAF32(outputSize))
+	b := Parameter(array.MakeAF32(outputSize))
 	for i := 0; i < outputSize; i++ {
 		b.Y.Set1(i, 0.1)
 	}
