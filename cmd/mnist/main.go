@@ -2,6 +2,9 @@
 //
 // To train: `go run ./cmd/mnist train --data-file=cmd/mnist/data/mnist.npz`
 //
+// Add `--model=conv` to train a small convolutional network instead of the
+// default fully-connected one.
+//
 // To infer: `go run ./cmd/mnist infer --weights=mnist-out.safetensors --image=cmd/mnist/data/five.png`
 package main
 
@@ -17,6 +20,7 @@ import (
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/conv"
 	"github.com/ahmedtd/ml/toolbox/simdops"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 	"github.com/chewxy/math32"
@@ -43,6 +47,7 @@ type TrainCommand struct {
 	outputWeightFile   string
 
 	accelerator string
+	model       string
 
 	cpuProfileFile string
 }
@@ -67,6 +72,8 @@ func (c *TrainCommand) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.outputWeightFile, "output-weight-file", "mnist-out.safetensors", "Path to save trained weights (safetensors format)")
 
 	f.StringVar(&c.accelerator, "accelerator", "simd", "Where to run the heavy math: \"simd\" (CPU) or \"wgpu\" (GPU)")
+
+	f.StringVar(&c.model, "model", "dense", "Network architecture: \"dense\" (fully-connected) or \"conv\" (convolutional)")
 
 	f.StringVar(&c.cpuProfileFile, "cpu-profile", "", "Write a CPU profile")
 }
@@ -128,11 +135,15 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 	r := rand.New(rand.NewSource(12345))
 
 	x0 := autograd.Concrete(array.MakeAF32(batchSize, xTrain.Shape[1]))
-	y1, _, _ := autograd.DenseLayer(28*28, 256, x0, r)
-	a1 := autograd.ReLUValue(y1)
-	y2, _, _ := autograd.DenseLayer(256, 256, a1, r)
-	a2 := autograd.ReLUValue(y2)
-	y3, _, _ := autograd.DenseLayer(256, 10, a2, r)
+	var y3 *autograd.Value
+	switch c.model {
+	case "dense":
+		y3 = denseModel(x0, r)
+	case "conv":
+		y3 = convModel(x0, r)
+	default:
+		return fmt.Errorf("unknown model %q; want \"dense\" or \"conv\"", c.model)
+	}
 
 	// Assign unique numeric IDs
 	//
@@ -203,6 +214,40 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// denseModel builds a fully-connected network on x0, whose shape is
+// (batchSize, 28*28), and returns its output logits, (batchSize, 10).
+func denseModel(x0 *autograd.Value, r *rand.Rand) *autograd.Value {
+	y1, _, _ := autograd.DenseLayer(28*28, 256, x0, r)
+	a1 := autograd.ReLUValue(y1)
+	y2, _, _ := autograd.DenseLayer(256, 256, a1, r)
+	a2 := autograd.ReLUValue(y2)
+	y3, _, _ := autograd.DenseLayer(256, 10, a2, r)
+	return y3
+}
+
+// convModel builds a convolutional network on x0, whose shape is
+// (batchSize, 28*28), and returns its output logits, (batchSize, 10).
+//
+// Two stride-2 3x3 convolutions downsample the image (instead of pooling),
+// followed by a fully-connected classifier:
+//
+//	(B, 28, 28, 1) -> (B, 14, 14, 16) -> (B, 7, 7, 32) -> (B, 128) -> (B, 10)
+func convModel(x0 *autograd.Value, r *rand.Rand) *autograd.Value {
+	batchSize := x0.Y.Shape[0]
+	down := conv.Params{StrideH: 2, StrideW: 2, PadH: 1, PadW: 1}
+
+	img := autograd.Reshape(x0, batchSize, 28, 28, 1)
+	c1, _, _ := autograd.Conv2DLayer(img, 3, 3, 16, down, r)
+	a1 := autograd.ReLUValue(c1)
+	c2, _, _ := autograd.Conv2DLayer(a1, 3, 3, 32, down, r)
+	a2 := autograd.ReLUValue(c2)
+	flat := autograd.Reshape(a2, batchSize, 7*7*32)
+	d3, _, _ := autograd.DenseLayer(7*7*32, 128, flat, r)
+	a3 := autograd.ReLUValue(d3)
+	y4, _, _ := autograd.DenseLayer(128, 10, a3, r)
+	return y4
 }
 
 // evaluate runs the full data set (x, y) through the graph rooted at out, whose

@@ -2,6 +2,7 @@ package toolbox
 
 import (
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/conv"
 )
 
 // Accelerator performs the heavy tensor math for training and evaluating
@@ -77,4 +78,48 @@ type Accelerator interface {
 	//   - w: (OutputSize, InputSize), the layer weights
 	//   - djdx: (BatchSize, InputSize), output
 	BackpropDjdx(djda, dadz, w, djdx *array.AF32) error
+
+	// Conv2D computes a 2D convolution (strictly, a cross-correlation, as is
+	// conventional) plus bias:
+	//
+	//	y[n, oh, ow, co] = b[co] + sum_{kh, kw, ci} w[co, kh, kw, ci] *
+	//	    x[n, oh*StrideH - PadH + kh, ow*StrideW - PadW + kw, ci]
+	//
+	// where out-of-bounds input pixels are zero.  See package conv for the
+	// layouts.
+	//
+	// Shapes:
+	//   - w: (Cout, KH, KW, Cin)
+	//   - x: (N, H, W, Cin)
+	//   - b: (Cout)
+	//   - y: (N, OH, OW, Cout), output; see conv.Params.OutputSize
+	Conv2D(w, x, b, y *array.AF32, p conv.Params) error
+
+	// Conv2DBackpropDjdw computes the gradient of the loss with respect to
+	// a convolution's weights:
+	//
+	//	djdw[co, kh, kw, ci] = sum_{n, oh, ow} djdy[n, oh, ow, co] *
+	//	    x[n, oh*StrideH - PadH + kh, ow*StrideW - PadW + kw, ci]
+	//
+	// The bias gradient needs no separate method: it is BackpropDjdb on djdy
+	// reshaped to (N*OH*OW, Cout).
+	//
+	// Shapes:
+	//   - x: (N, H, W, Cin), the layer input
+	//   - djdy: (N, OH, OW, Cout), the gradient of the loss wrt y
+	//   - djdw: (Cout, KH, KW, Cin), output
+	Conv2DBackpropDjdw(x, djdy, djdw *array.AF32, p conv.Params) error
+
+	// Conv2DBackpropDjdx computes the gradient of the loss with respect to
+	// a convolution's input:
+	//
+	//	djdx[n, ih, iw, ci] = sum over (kh, kw, co), and (oh, ow) such that
+	//	    ih = oh*StrideH - PadH + kh and iw = ow*StrideW - PadW + kw, of
+	//	    djdy[n, oh, ow, co] * w[co, kh, kw, ci]
+	//
+	// Shapes:
+	//   - djdy: (N, OH, OW, Cout), the gradient of the loss wrt y
+	//   - w: (Cout, KH, KW, Cin), the layer weights
+	//   - djdx: (N, H, W, Cin), output
+	Conv2DBackpropDjdx(djdy, w, djdx *array.AF32, p conv.Params) error
 }

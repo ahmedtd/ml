@@ -2,11 +2,13 @@ package autograd
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"slices"
 
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/conv"
 )
 
 type OpType int
@@ -17,6 +19,8 @@ const (
 	OpAdd
 	OpDenseLayer
 	OpReLU
+	OpConv2D
+	OpReshape
 )
 
 type Value struct {
@@ -44,6 +48,9 @@ type Value struct {
 	// (an input may feed several nodes, so contributions must be summed).
 	// Not used by all operation types.
 	DJDX []*array.AF32
+
+	// Conv holds the stride and padding of an OpConv2D node.
+	Conv conv.Params
 
 	// Trainable marks a parameter: a concrete value that an optimizer should
 	// update using DJDY.  See Parameter.
@@ -124,6 +131,62 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 	}
 
 	return v, w, b
+}
+
+// Conv2DLayer constructs an OpConv2D node, a 2D convolution plus bias, with
+// He-initialized weights.  See package conv for the layouts.
+//   - x (N, H, W, Cin)
+//   - w (outChannels, kh, kw, Cin)
+//   - b (outChannels)
+//
+// Result has shape (N, OH, OW, outChannels); see conv.Params.OutputSize.  It
+// panics if the shapes and params are inconsistent.
+func Conv2DLayer(x *Value, kh, kw, outChannels int, p conv.Params, r *rand.Rand) (*Value /*v*/, *Value /*w*/, *Value /*b*/) {
+	if len(x.Y.Shape) != 4 {
+		panic(fmt.Sprintf("Conv2DLayer input must be rank 4 (N, H, W, C), got shape %v", x.Y.Shape))
+	}
+	cin := x.Y.Shape[3]
+
+	// He initialization, suited to a following ReLU.
+	w := Parameter(array.MakeAF32(outChannels, kh, kw, cin))
+	std := math.Sqrt(2 / float64(kh*kw*cin))
+	for i := range w.Y.V {
+		w.Y.V[i] = float32(r.NormFloat64() * std)
+	}
+	b := Parameter(array.MakeAF32(outChannels))
+
+	g, err := conv.NewGeometry("x", x.Y, "w", w.Y, p)
+	if err != nil {
+		panic(fmt.Sprintf("Conv2DLayer: %v", err))
+	}
+	v := &Value{
+		Op:   OpConv2D,
+		X:    []*Value{w, x, b},
+		Conv: p,
+		Y:    array.MakeAF32(g.OutputShape()...),
+		DJDY: array.MakeAF32(g.OutputShape()...),
+		DJDX: []*array.AF32{
+			array.AF32CopyShape(w.Y),
+			array.AF32CopyShape(x.Y),
+			array.AF32CopyShape(b.Y),
+		},
+	}
+	return v, w, b
+}
+
+// Reshape constructs an OpReshape node, whose output has the same elements as
+// x in the same order, with a new shape.  For example, Reshape(x, n, h*w*c)
+// flattens a (n, h, w, c) convolution output for a dense layer.
+func Reshape(x *Value, shape ...int) *Value {
+	// The output gets its own storage rather than aliasing x's, so that
+	// Backpropagate can clear and accumulate each node's DJDY independently.
+	y := array.AF32Reshape(array.AF32CopyShape(x.Y), shape...)
+	return &Value{
+		Op:   OpReshape,
+		X:    []*Value{x},
+		Y:    y,
+		DJDY: array.AF32CopyShape(y),
+	}
 }
 
 func ReLUValue(x *Value) *Value {
@@ -220,6 +283,17 @@ func ForwardEvaluate(acc toolbox.Accelerator, roots []*Value) error {
 			if err := acc.Dense(w.Y, x.Y, b.Y, cur.Y); err != nil {
 				return fmt.Errorf("while computing dense layer: %w", err)
 			}
+
+		case OpConv2D:
+			w := cur.X[0]
+			x := cur.X[1]
+			b := cur.X[2]
+			if err := acc.Conv2D(w.Y, x.Y, b.Y, cur.Y, cur.Conv); err != nil {
+				return fmt.Errorf("while computing conv2d layer: %w", err)
+			}
+
+		case OpReshape:
+			copy(cur.Y.V, cur.X[0].Y.V)
 
 		default:
 			return fmt.Errorf("unknown op %v", cur.Op)
@@ -318,6 +392,40 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 					return fmt.Errorf("while computing dense layer input gradient: %w", err)
 				}
 				addInto(x.DJDY, djdx)
+			}
+
+		case OpConv2D:
+			w := cur.X[0]
+			x := cur.X[1]
+			b := cur.X[2]
+			djdw, djdx, djdb := cur.DJDX[0], cur.DJDX[1], cur.DJDX[2]
+
+			if needsGrad[w] {
+				if err := acc.Conv2DBackpropDjdw(x.Y, cur.DJDY, djdw, cur.Conv); err != nil {
+					return fmt.Errorf("while computing conv2d weight gradient: %w", err)
+				}
+				addInto(w.DJDY, djdw)
+			}
+			if needsGrad[b] {
+				// The bias is added at every output pixel, so its gradient
+				// is the column sum of djdy viewed as (N*OH*OW, Cout).
+				cout := cur.DJDY.Shape[3]
+				djdy2 := array.AF32Reshape(cur.DJDY, len(cur.DJDY.V)/cout, cout)
+				if err := acc.BackpropDjdb(djdy2, nil, djdb); err != nil {
+					return fmt.Errorf("while computing conv2d bias gradient: %w", err)
+				}
+				addInto(b.DJDY, djdb)
+			}
+			if needsGrad[x] {
+				if err := acc.Conv2DBackpropDjdx(cur.DJDY, w.Y, djdx, cur.Conv); err != nil {
+					return fmt.Errorf("while computing conv2d input gradient: %w", err)
+				}
+				addInto(x.DJDY, djdx)
+			}
+
+		case OpReshape:
+			if x := cur.X[0]; needsGrad[x] {
+				addInto(x.DJDY, cur.DJDY)
 			}
 
 		default:

@@ -38,6 +38,10 @@ type Accelerator struct {
 	relu     *kernel
 	reluGrad *kernel
 
+	conv2d     *kernel
+	conv2dDjdw *kernel
+	conv2dDjdx *kernel
+
 	// placeholder is a small buffer bound to kernel inputs that are unused
 	// for a particular call (e.g. a nil dadz), since every binding in a bind
 	// group must be filled.
@@ -111,6 +115,19 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		return nil, err
 	}
 
+	acc.conv2d, err = newKernel(acc.device, "conv2d", conv2dWGSL, ro, ro, ro, rw, uni)
+	if err != nil {
+		return nil, err
+	}
+	acc.conv2dDjdw, err = newKernel(acc.device, "conv2d-djdw", conv2dDjdwWGSL, ro, ro, rw, uni)
+	if err != nil {
+		return nil, err
+	}
+	acc.conv2dDjdx, err = newKernel(acc.device, "conv2d-djdx", conv2dDjdxWGSL, ro, ro, rw, uni)
+	if err != nil {
+		return nil, err
+	}
+
 	acc.placeholder, err = acc.device.CreateBuffer(&wgpu.BufferDescriptor{
 		Label: "placeholder",
 		Size:  16,
@@ -134,13 +151,14 @@ func (acc *Accelerator) Close() {
 		acc.placeholder.Release()
 		acc.placeholder = nil
 	}
-	for _, k := range []*kernel{acc.relu, acc.reluGrad, acc.colDot2, acc.dense, acc.djdw, acc.djdx} {
+	for _, k := range []*kernel{acc.relu, acc.reluGrad, acc.colDot2, acc.dense, acc.djdw, acc.djdx, acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx} {
 		if k != nil {
 			k.release()
 		}
 	}
 	acc.relu, acc.reluGrad, acc.colDot2 = nil, nil, nil
 	acc.dense, acc.djdw, acc.djdx = nil, nil, nil
+	acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx = nil, nil, nil
 	if acc.device != nil {
 		acc.device.Release()
 		acc.device = nil
@@ -176,14 +194,34 @@ func (acc *Accelerator) submit(record func(enc *wgpu.CommandEncoder) error) erro
 	return nil
 }
 
-func dispatch(enc *wgpu.CommandEncoder, k *kernel, bg *wgpu.BindGroup, wgX, wgY uint32) error {
+// grid is the shape of a dispatch, in workgroups.
+type grid struct {
+	x, y, z uint32
+}
+
+// tiledGrid returns the grid for a kernel that wants wgX x wgY workgroups.
+// If wgY exceeds the device's per-dimension limit, the y dimension is folded
+// over y and z, possibly overshooting wgY; see "Large grids" in shaders.go.
+func (acc *Accelerator) tiledGrid(label string, wgX, wgY int) (grid, error) {
+	maxWG := int(acc.limits.MaxComputeWorkgroupsPerDimension)
+	wgZ := ceilDiv(wgY, maxWG)
+	if wgZ > 1 {
+		wgY = ceilDiv(wgY, wgZ)
+	}
+	if wgX > maxWG || wgZ > maxWG {
+		return grid{}, fmt.Errorf("%s dispatch of %dx%dx%d workgroups exceeds device limit of %d per dimension", label, wgX, wgY, wgZ, maxWG)
+	}
+	return grid{uint32(wgX), uint32(wgY), uint32(wgZ)}, nil
+}
+
+func dispatch(enc *wgpu.CommandEncoder, k *kernel, bg *wgpu.BindGroup, g grid) error {
 	pass, err := enc.BeginComputePass(nil)
 	if err != nil {
 		return fmt.Errorf("while beginning %s compute pass: %w", k.label, err)
 	}
 	pass.SetPipeline(k.pipeline)
 	pass.SetBindGroup(0, bg, nil)
-	pass.Dispatch(wgX, wgY, 1)
+	pass.Dispatch(g.x, g.y, g.z)
 	if err := pass.End(); err != nil {
 		return fmt.Errorf("while ending %s compute pass: %w", k.label, err)
 	}
@@ -349,19 +387,17 @@ func (l *bufferList) upload(acc *Accelerator, label string, data []float32, extr
 	return b, nil
 }
 
-// params creates a 16-byte uniform buffer holding up to four u32 values, in
-// the order they are declared in the kernel's Params struct.
+// params creates a uniform buffer holding u32 values, in the order they are
+// declared in the kernel's Params struct.  The buffer is zero-padded to a
+// multiple of 16 bytes, so the struct should be too.
 func (l *bufferList) params(acc *Accelerator, vals ...uint32) (*wgpu.Buffer, error) {
-	var data [4]uint32
-	if len(vals) > len(data) {
-		panic("too many params")
-	}
-	copy(data[:], vals)
-	b, err := l.create(acc, "params", 16, wgpu.BufferUsageUniform|wgpu.BufferUsageCopyDst)
+	data := make([]uint32, max(ceilDiv(len(vals), 4), 1)*4)
+	copy(data, vals)
+	b, err := l.create(acc, "params", uint64(len(data))*4, wgpu.BufferUsageUniform|wgpu.BufferUsageCopyDst)
 	if err != nil {
 		return nil, err
 	}
-	if err := acc.queue.WriteBuffer(b, 0, u32Bytes(data[:])); err != nil {
+	if err := acc.queue.WriteBuffer(b, 0, u32Bytes(data)); err != nil {
 		return nil, fmt.Errorf("while writing params buffer: %w", err)
 	}
 	return b, nil

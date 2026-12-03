@@ -19,6 +19,12 @@ const tileSize = 16
 // input tile into workgroup memory, then all invocations accumulate from the
 // shared tiles.
 //
+// Large grids: the number of row tiles (wy) can exceed the device's limit on
+// workgroups per dispatch dimension, so runKernel may fold the rows over the
+// y and z dimensions of the grid.  The kernels therefore compute their row
+// tile index as ty = wid.y + wid.z * nwg.y, and must tolerate ty past the last
+// row tile (the fold can overshoot), which the bounds checks already handle.
+//
 // The loads are arranged so that adjacent invocations (adjacent lid.x) read
 // adjacent addresses, i.e. lid.x always walks the input's contiguous index.
 // When that isn't the index the tile is read along, the element is stored
@@ -45,7 +51,7 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> a: array<f32>;
 @group(0) @binding(4) var<uniform> params: Params;
 
-// xTile[bb][ii] = x[16*wid.y + bb, i0 + ii]
+// xTile[bb][ii] = x[16*ty + bb, i0 + ii]
 var<workgroup> xTile: array<array<f32, 17>, 16>;
 // wTile[oo][ii] = w[16*wid.x + oo, i0 + ii]
 var<workgroup> wTile: array<array<f32, 17>, 16>;
@@ -54,7 +60,10 @@ var<workgroup> wTile: array<array<f32, 17>, 16>;
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
+    // Row tile index; see "Large grids" above denseWGSL.
+    let ty = wid.y + wid.z * nwg.y;
     let B = params.B;
     let I = params.I;
     let O = params.O;
@@ -64,7 +73,7 @@ fn main(
         // x and w both have i contiguous, so lid.x walks i for both.
         let i = i0 + lid.x;
 
-        let xb = wid.y * 16u + lid.y;
+        let xb = ty * 16u + lid.y;
         var xv = 0.0;
         if (xb < B && i < I) {
             xv = x[xb * I + i];
@@ -85,7 +94,7 @@ fn main(
         workgroupBarrier();
     }
 
-    let b = wid.y * 16u + lid.y;
+    let b = ty * 16u + lid.y;
     let o = wid.x * 16u + lid.x;
     if (b < B && o < O) {
         a[b * O + o] = acc + bias[o];
@@ -115,7 +124,7 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> djdw: array<f32>;
 @group(0) @binding(4) var<uniform> params: Params;
 
-// gTile[oo][bb] = (djda ⊙ dadz)[b0 + bb, 16*wid.y + oo]
+// gTile[oo][bb] = (djda ⊙ dadz)[b0 + bb, 16*ty + oo]
 var<workgroup> gTile: array<array<f32, 17>, 16>;
 // xTile[ii][bb] = x[b0 + bb, 16*wid.x + ii]
 var<workgroup> xTile: array<array<f32, 17>, 16>;
@@ -124,7 +133,10 @@ var<workgroup> xTile: array<array<f32, 17>, 16>;
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
+    // Row tile index; see "Large grids" above denseWGSL.
+    let ty = wid.y + wid.z * nwg.y;
     let B = params.B;
     let I = params.I;
     let O = params.O;
@@ -137,7 +149,7 @@ fn main(
         // walks b; the elements are stored transposed in the tiles.
         let b = b0 + lid.y;
 
-        let go = wid.y * 16u + lid.x;
+        let go = ty * 16u + lid.x;
         var gv = 0.0;
         if (b < B && go < O) {
             let idx = b * O + go;
@@ -162,7 +174,7 @@ fn main(
         workgroupBarrier();
     }
 
-    let o = wid.y * 16u + lid.y;
+    let o = ty * 16u + lid.y;
     let i = wid.x * 16u + lid.x;
     if (o < O && i < I) {
         djdw[o * I + i] = acc;
@@ -192,7 +204,7 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> djdx: array<f32>;
 @group(0) @binding(4) var<uniform> params: Params;
 
-// gTile[bb][oo] = (djda ⊙ dadz)[16*wid.y + bb, o0 + oo]
+// gTile[bb][oo] = (djda ⊙ dadz)[16*ty + bb, o0 + oo]
 var<workgroup> gTile: array<array<f32, 17>, 16>;
 // wTile[ii][oo] = w[o0 + oo, 16*wid.x + ii]
 var<workgroup> wTile: array<array<f32, 17>, 16>;
@@ -201,7 +213,10 @@ var<workgroup> wTile: array<array<f32, 17>, 16>;
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
+    // Row tile index; see "Large grids" above denseWGSL.
+    let ty = wid.y + wid.z * nwg.y;
     let B = params.B;
     let I = params.I;
     let O = params.O;
@@ -210,7 +225,7 @@ fn main(
     var acc = 0.0;
     for (var o0 = 0u; o0 < O; o0 = o0 + 16u) {
         // djda has o contiguous, so lid.x walks o.
-        let gb = wid.y * 16u + lid.y;
+        let gb = ty * 16u + lid.y;
         let go = o0 + lid.x;
         var gv = 0.0;
         if (gb < B && go < O) {
@@ -239,7 +254,7 @@ fn main(
         workgroupBarrier();
     }
 
-    let b = wid.y * 16u + lid.y;
+    let b = ty * 16u + lid.y;
     let i = wid.x * 16u + lid.x;
     if (b < B && i < I) {
         djdx[b * I + i] = acc;

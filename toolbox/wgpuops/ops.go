@@ -193,7 +193,7 @@ func (acc *Accelerator) ReLUActivation(z *array.AF32) error {
 
 	numWG := min(ceilDiv(n, reluWorkgroupSize), reluMaxWorkgroups)
 	err = acc.submit(func(enc *wgpu.CommandEncoder) error {
-		if err := dispatch(enc, acc.relu, bg, uint32(numWG), 1); err != nil {
+		if err := dispatch(enc, acc.relu, bg, grid{uint32(numWG), 1, 1}); err != nil {
 			return err
 		}
 		enc.CopyBufferToBuffer(zBuf, 0, staging, 0, size)
@@ -255,7 +255,7 @@ func (acc *Accelerator) ReLUActivationGradient(z, dadz *array.AF32) error {
 
 	numWG := min(ceilDiv(n, reluWorkgroupSize), reluMaxWorkgroups)
 	err = acc.submit(func(enc *wgpu.CommandEncoder) error {
-		if err := dispatch(enc, acc.reluGrad, bg, uint32(numWG), 1); err != nil {
+		if err := dispatch(enc, acc.reluGrad, bg, grid{uint32(numWG), 1, 1}); err != nil {
 			return err
 		}
 		enc.CopyBufferToBuffer(dadzBuf, 0, staging, 0, size)
@@ -269,7 +269,8 @@ func (acc *Accelerator) ReLUActivationGradient(z, dadz *array.AF32) error {
 }
 
 // runKernel runs k over a (wgX, wgY) grid of workgroups and reads its output
-// back into out.  k's bindings must be, in order: one read-only storage
+// back into out.  If wgY is too large for one dispatch dimension, it is folded
+// over y and z (see tiledGrid), so k must use the folded row tile index.  k's bindings must be, in order: one read-only storage
 // buffer per entry of inputs, the read-write output buffer, and the uniform
 // params buffer, which is filled from params.
 //
@@ -279,8 +280,9 @@ func (acc *Accelerator) runKernel(label string, k *kernel, wgX, wgY int, inputs 
 	if len(out) == 0 {
 		return nil
 	}
-	if maxWG := int(acc.limits.MaxComputeWorkgroupsPerDimension); wgX > maxWG || wgY > maxWG {
-		return fmt.Errorf("%s dispatch of %dx%d workgroups exceeds device limit of %d per dimension", label, wgX, wgY, maxWG)
+	g, err := acc.tiledGrid(label, wgX, wgY)
+	if err != nil {
+		return err
 	}
 	if err := acc.checkBindingSize(label+" output", len(out)); err != nil {
 		return err
@@ -330,7 +332,7 @@ func (acc *Accelerator) runKernel(label string, k *kernel, wgX, wgY int, inputs 
 	defer bg.Release()
 
 	err = acc.submit(func(enc *wgpu.CommandEncoder) error {
-		if err := dispatch(enc, k, bg, uint32(wgX), uint32(wgY)); err != nil {
+		if err := dispatch(enc, k, bg, g); err != nil {
 			return err
 		}
 		enc.CopyBufferToBuffer(outBuf, 0, staging, 0, outSize)
