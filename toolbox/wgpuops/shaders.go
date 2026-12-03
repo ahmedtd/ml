@@ -314,6 +314,72 @@ fn main(
 }
 `
 
+// colSumPartialWGSL computes partial column sums of (M, N) row-major X,
+// optionally weighted by Y (as in colDot2WGSL):
+//
+//	partial[s, c] = sum over rows r in split s of X[r, c] * Y[r, c]
+//
+// where split s is rows [s*splitRows, (s+1)*splitRows).  colDot2WGSL alone
+// runs one invocation per column, which leaves the GPU idle when there are
+// few columns and many rows (a bias gradient over every pixel of a batch of
+// images); this kernel also spreads the rows over workgroups, and colDot2WGSL
+// then reduces the (splits, N) partial sums.
+//
+// Workgroup (wx, s) covers columns 16*wx .. 16*wx+16 of split s.  Within it,
+// lid.x walks columns (so adjacent invocations read adjacent addresses) and
+// the 16 lid.y lanes stride through the split's rows; the lanes' sums are
+// then added up in workgroup memory.
+const colSumPartialWGSL = `
+struct Params {
+    M: u32,
+    N: u32,
+    hasY: u32,
+    splitRows: u32,
+}
+
+@group(0) @binding(0) var<storage, read> X: array<f32>;
+@group(0) @binding(1) var<storage, read> Y: array<f32>;
+@group(0) @binding(2) var<storage, read_write> partial: array<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+var<workgroup> sums: array<array<f32, 17>, 16>;
+
+@compute @workgroup_size(16, 16)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let M = params.M;
+    let N = params.N;
+    let hasY = params.hasY != 0u;
+    let c = wid.x * 16u + lid.x;
+    let s = wid.y;
+    let rEnd = min(M, (s + 1u) * params.splitRows);
+
+    var acc = 0.0;
+    if (c < N) {
+        for (var r = s * params.splitRows + lid.y; r < rEnd; r = r + 16u) {
+            let idx = r * N + c;
+            if (hasY) {
+                acc = acc + X[idx] * Y[idx];
+            } else {
+                acc = acc + X[idx];
+            }
+        }
+    }
+    sums[lid.y][lid.x] = acc;
+
+    workgroupBarrier();
+    if (lid.y == 0u && c < N) {
+        var total = 0.0;
+        for (var i = 0u; i < 16u; i = i + 1u) {
+            total = total + sums[i][lid.x];
+        }
+        partial[s * N + c] = total;
+    }
+}
+`
+
 // reluGradWGSL computes dadz[i] = 1 if z[i] > 0, else 0, using a grid-stride
 // loop.  It shares reluWorkgroupSize and reluMaxWorkgroups with reluWGSL.
 const reluGradWGSL = `

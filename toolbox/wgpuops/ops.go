@@ -108,10 +108,17 @@ func (acc *Accelerator) BackpropDjdb(djda, dadz, djdb *array.AF32) error {
 		return fmt.Errorf("djdb has shape %v, want [%d] or [%d 1]", djdb.Shape, outputSize, outputSize)
 	}
 
-	return acc.runKernel("djdb", acc.colDot2,
-		min(ceilDiv(outputSize, colDot2WorkgroupSize), colDot2MaxWorkgroups), 1,
-		[][]float32{djda.V, dadzV}, djdb.V[:outputSize],
-		uint32(batchSize), uint32(outputSize), boolU32(dadz != nil))
+	// A split sum (see split.go), since the batch may be much longer than
+	// the output: for a conv layer's bias it is every pixel of every image.
+	tilesX := ceilDiv(outputSize, tileSize)
+	maxWG := int(acc.limits.MaxComputeWorkgroupsPerDimension)
+	if tilesX > maxWG {
+		return fmt.Errorf("djdb dispatch of %d workgroups exceeds device limit of %d per dimension", tilesX, maxWG)
+	}
+	splits, splitRows := sumSplits(batchSize, tilesX, maxWG)
+	return acc.runSplitSum("djdb", acc.colSum, grid{uint32(tilesX), uint32(splits), 1},
+		[][]float32{djda.V, dadzV}, splits, djdb.V[:outputSize],
+		uint32(batchSize), uint32(outputSize), boolU32(dadz != nil), uint32(splitRows))
 }
 
 // BackpropDjdx computes the gradient of the loss with respect to a dense

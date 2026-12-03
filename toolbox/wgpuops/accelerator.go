@@ -35,6 +35,7 @@ type Accelerator struct {
 	djdw     *kernel
 	djdx     *kernel
 	colDot2  *kernel
+	colSum   *kernel
 	relu     *kernel
 	reluGrad *kernel
 
@@ -106,6 +107,10 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	if err != nil {
 		return nil, err
 	}
+	acc.colSum, err = newKernel(acc.device, "col-sum-partial", colSumPartialWGSL, ro, ro, rw, uni)
+	if err != nil {
+		return nil, err
+	}
 	acc.relu, err = newKernel(acc.device, "relu", reluWGSL, rw, uni)
 	if err != nil {
 		return nil, err
@@ -151,12 +156,12 @@ func (acc *Accelerator) Close() {
 		acc.placeholder.Release()
 		acc.placeholder = nil
 	}
-	for _, k := range []*kernel{acc.relu, acc.reluGrad, acc.colDot2, acc.dense, acc.djdw, acc.djdx, acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx} {
+	for _, k := range []*kernel{acc.relu, acc.reluGrad, acc.colDot2, acc.colSum, acc.dense, acc.djdw, acc.djdx, acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx} {
 		if k != nil {
 			k.release()
 		}
 	}
-	acc.relu, acc.reluGrad, acc.colDot2 = nil, nil, nil
+	acc.relu, acc.reluGrad, acc.colDot2, acc.colSum = nil, nil, nil, nil
 	acc.dense, acc.djdw, acc.djdx = nil, nil, nil
 	acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx = nil, nil, nil
 	if acc.device != nil {

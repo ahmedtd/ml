@@ -13,7 +13,7 @@ import (
 // TestFoldedGrids pretends the device allows only 5 workgroups per dispatch
 // dimension, so that small problems exercise the same paths as huge ones:
 // every tiled kernel has its row tiles folded over the y and z dimensions
-// (with overshoot), and the conv djdw kernel has its splits capped.  The
+// (with overshoot), and the split sums have their splits capped.  The
 // results must still match simdops.
 func TestFoldedGrids(t *testing.T) {
 	acc := newTestAccelerator(t)
@@ -53,6 +53,9 @@ func TestFoldedGrids(t *testing.T) {
 	check("BackpropDjdw", array.MakeAF32(outputSize, inputSize),
 		func(o *array.AF32) error { return acc.BackpropDjdw(x, djda, nil, o) },
 		func(o *array.AF32) error { return cpu.BackpropDjdw(x, djda, nil, o) })
+	check("BackpropDjdb", array.MakeAF32(outputSize),
+		func(o *array.AF32) error { return acc.BackpropDjdb(djda, nil, o) },
+		func(o *array.AF32) error { return cpu.BackpropDjdb(djda, nil, o) })
 	check("BackpropDjdx", array.MakeAF32(batchSize, inputSize),
 		func(o *array.AF32) error { return acc.BackpropDjdx(djda, nil, w, o) },
 		func(o *array.AF32) error { return cpu.BackpropDjdx(djda, nil, w, o) })
@@ -88,25 +91,51 @@ func TestFoldedGrids(t *testing.T) {
 	}
 }
 
-func TestDjdwSplits(t *testing.T) {
+func TestSumSplits(t *testing.T) {
 	for _, c := range []struct {
-		m, tilesX, tilesY, maxX int
+		m, tiles, maxSplits int
 	}{
-		{1, 1, 1, 65535},
-		{401408, 1, 1, 65535}, // mnist conv1: 2048x14x14 pixels, 16x9 djdw
-		{100352, 9, 2, 65535}, // mnist conv2
-		{2185, 1, 1, 65535},
-		{1000, 2, 1, 5},
-		{1000, 5, 1, 5},
-		{1000, 64, 64, 65535},
+		{0, 1, 65535},
+		{1, 1, 65535},
+		{401408, 1, 65535}, // mnist conv1 djdw and djdb: 2048x14x14 pixels
+		{100352, 18, 7281}, // mnist conv2 djdw: 9x2 tiles
+		{2185, 1, 65535},
+		{1000, 2, 2},
+		{1000, 1, 1},
+		{1000, 4096, 65535},
 	} {
-		splits, splitRows := djdwSplits(c.m, c.tilesX, c.tilesY, c.maxX)
-		if splits < 1 || splitRows%tileSize != 0 || splits*splitRows < c.m || (splits-1)*splitRows >= c.m {
-			t.Errorf("djdwSplits(%+v) = (%d, %d): splits don't tile m with each nonempty", c, splits, splitRows)
+		splits, splitRows := sumSplits(c.m, c.tiles, c.maxSplits)
+		if splits < 1 || splitRows < tileSize || splitRows%tileSize != 0 || splits*splitRows < c.m || (c.m > 0 && (splits-1)*splitRows >= c.m) {
+			t.Errorf("sumSplits(%+v) = (%d, %d): splits don't tile m with each nonempty", c, splits, splitRows)
 		}
-		if splits*c.tilesX > c.maxX {
-			t.Errorf("djdwSplits(%+v) = (%d, %d): %d workgroups in x exceeds %d", c, splits, splitRows, splits*c.tilesX, c.maxX)
+		if splits > c.maxSplits {
+			t.Errorf("sumSplits(%+v) = (%d, %d): more than %d splits", c, splits, splitRows, c.maxSplits)
 		}
-		t.Logf("djdwSplits(%+v) = (%d, %d)", c, splits, splitRows)
+	}
+}
+
+// TestTallDjdb checks BackpropDjdb on the shape of a conv layer's bias
+// gradient: few columns, and enough rows to need many splits.
+func TestTallDjdb(t *testing.T) {
+	acc := newTestAccelerator(t)
+	var cpu simdops.Accelerator
+	r := rand.New(rand.NewPCG(31, 32))
+	const rows, cols = 100003, 3
+	djda := randAF32(r, rows, cols)
+	dadz := randAF32(r, rows, cols)
+	for _, d := range []*array.AF32{nil, dadz} {
+		gpuOut, cpuOut := array.MakeAF32(cols), array.MakeAF32(cols)
+		if err := acc.BackpropDjdb(djda, d, gpuOut); err != nil {
+			t.Fatalf("BackpropDjdb: %v", err)
+		}
+		if err := cpu.BackpropDjdb(djda, d, cpuOut); err != nil {
+			t.Fatalf("simdops.BackpropDjdb: %v", err)
+		}
+		for i := range cpuOut.V {
+			// The two sum ~1e5 terms in different orders.
+			if math.Abs(float64(gpuOut.V[i]-cpuOut.V[i])) > 0.05 {
+				t.Errorf("hasDadz=%v: djdb.V[%d]: gpu %v, cpu %v", d != nil, i, gpuOut.V[i], cpuOut.V[i])
+			}
+		}
 	}
 }
