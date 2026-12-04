@@ -1,13 +1,13 @@
 package wgpuops
 
 import (
-	"math"
 	"math/rand/v2"
 	"testing"
 
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/conv"
 	"github.com/ahmedtd/ml/toolbox/simdops"
+	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
 // TestFoldedGrids pretends the device allows only 5 workgroups per dispatch
@@ -19,26 +19,27 @@ func TestFoldedGrids(t *testing.T) {
 	acc := newTestAccelerator(t)
 	acc.limits.MaxComputeWorkgroupsPerDimension = 5
 	var cpu simdops.Accelerator
+	gat, cat := accTester{t, acc}, accTester{t, cpu}
 	r := rand.New(rand.NewPCG(21, 22))
 
-	compare := func(name string, gpu, cpu *array.AF32) {
+	// check runs op on both accelerators, with inputs uploaded to each, and
+	// compares the outputs (which start from the same random values, since
+	// the gradient ops add into them).
+	check := func(name string, inputs []*array.AF32, out *array.AF32, op func(acc accTester, in []tensor.Tensor, out tensor.Tensor) error) {
 		t.Helper()
-		for i := range cpu.V {
-			if math.Abs(float64(gpu.V[i]-cpu.V[i])) > 1e-4 {
-				t.Fatalf("%s.V[%d]: gpu %v, cpu %v", name, i, gpu.V[i], cpu.V[i])
+		var results []*array.AF32
+		for _, at := range []accTester{gat, cat} {
+			var in []tensor.Tensor
+			for _, a := range inputs {
+				in = append(in, at.up(a))
 			}
+			o := at.up(out)
+			if err := op(at, in, o); err != nil {
+				t.Fatalf("%T %s: %v", at.acc, name, err)
+			}
+			results = append(results, at.down(o))
 		}
-	}
-	check := func(name string, out *array.AF32, gpuOp, cpuOp func(out *array.AF32) error) {
-		t.Helper()
-		gpuOut, cpuOut := array.AF32CopyShape(out), array.AF32CopyShape(out)
-		if err := gpuOp(gpuOut); err != nil {
-			t.Fatalf("gpu %s: %v", name, err)
-		}
-		if err := cpuOp(cpuOut); err != nil {
-			t.Fatalf("cpu %s: %v", name, err)
-		}
-		compare(name, gpuOut, cpuOut)
+		compare(t, name, results[0], results[1], 1e-4)
 	}
 
 	// Dense: 300 rows is 19 row tiles, folded to 5x4.
@@ -46,19 +47,21 @@ func TestFoldedGrids(t *testing.T) {
 	x := randAF32(r, batchSize, inputSize)
 	w := randAF32(r, outputSize, inputSize)
 	b := randAF32(r, outputSize)
-	djda := randAF32(r, batchSize, outputSize)
-	check("Dense", array.MakeAF32(batchSize, outputSize),
-		func(a *array.AF32) error { return acc.Dense(w, x, b, a) },
-		func(a *array.AF32) error { return cpu.Dense(w, x, b, a) })
-	check("BackpropDjdw", array.MakeAF32(outputSize, inputSize),
-		func(o *array.AF32) error { return acc.BackpropDjdw(x, djda, nil, o) },
-		func(o *array.AF32) error { return cpu.BackpropDjdw(x, djda, nil, o) })
-	check("BackpropDjdb", array.MakeAF32(outputSize),
-		func(o *array.AF32) error { return acc.BackpropDjdb(djda, nil, o) },
-		func(o *array.AF32) error { return cpu.BackpropDjdb(djda, nil, o) })
-	check("BackpropDjdx", array.MakeAF32(batchSize, inputSize),
-		func(o *array.AF32) error { return acc.BackpropDjdx(djda, nil, w, o) },
-		func(o *array.AF32) error { return cpu.BackpropDjdx(djda, nil, w, o) })
+	djdy := randAF32(r, batchSize, outputSize)
+	check("Dense", []*array.AF32{w, x, b}, randAF32(r, batchSize, outputSize),
+		func(at accTester, in []tensor.Tensor, o tensor.Tensor) error {
+			return at.acc.Dense(in[0], in[1], in[2], o)
+		})
+	check("BackpropDjdw", []*array.AF32{x, djdy}, randAF32(r, outputSize, inputSize),
+		func(at accTester, in []tensor.Tensor, o tensor.Tensor) error {
+			return at.acc.BackpropDjdw(in[0], in[1], o)
+		})
+	check("BackpropDjdb", []*array.AF32{djdy}, randAF32(r, outputSize),
+		func(at accTester, in []tensor.Tensor, o tensor.Tensor) error { return at.acc.BackpropDjdb(in[0], o) })
+	check("BackpropDjdx", []*array.AF32{djdy, w}, randAF32(r, batchSize, inputSize),
+		func(at accTester, in []tensor.Tensor, o tensor.Tensor) error {
+			return at.acc.BackpropDjdx(in[0], in[1], o)
+		})
 
 	// Conv: 288 output (and input) pixels is 18 row tiles, folded to 5x4.
 	// djdw has 2 k tiles, so only 2 splits fit in the x dimension.
@@ -66,27 +69,30 @@ func TestFoldedGrids(t *testing.T) {
 	cx := randAF32(r, 2, 12, 12, 3)
 	cw := randAF32(r, 20, 3, 3, 3)
 	cb := randAF32(r, 20)
-	g, err := conv.NewGeometry("x", cx, "w", cw, p)
+	g, err := conv.NewGeometry("x", cx.Shape, "w", cw.Shape, p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := ceilDiv(g.N*g.OH*g.OW, tileSize); got <= 5 {
 		t.Fatalf("test needs more than 5 row tiles to fold, has %d", got)
 	}
-	djdy := randAF32(r, g.OutputShape()...)
-	check("Conv2D", array.MakeAF32(g.OutputShape()...),
-		func(y *array.AF32) error { return acc.Conv2D(cw, cx, cb, y, p) },
-		func(y *array.AF32) error { return cpu.Conv2D(cw, cx, cb, y, p) })
-	check("Conv2DBackpropDjdw", array.AF32CopyShape(cw),
-		func(o *array.AF32) error { return acc.Conv2DBackpropDjdw(cx, djdy, o, p) },
-		func(o *array.AF32) error { return cpu.Conv2DBackpropDjdw(cx, djdy, o, p) })
-	check("Conv2DBackpropDjdx", array.AF32CopyShape(cx),
-		func(o *array.AF32) error { return acc.Conv2DBackpropDjdx(djdy, cw, o, p) },
-		func(o *array.AF32) error { return cpu.Conv2DBackpropDjdx(djdy, cw, o, p) })
+	cdjdy := randAF32(r, g.OutputShape()...)
+	check("Conv2D", []*array.AF32{cw, cx, cb}, randAF32(r, g.OutputShape()...),
+		func(at accTester, in []tensor.Tensor, o tensor.Tensor) error {
+			return at.acc.Conv2D(in[0], in[1], in[2], o, p)
+		})
+	check("Conv2DBackpropDjdw", []*array.AF32{cx, cdjdy}, randAF32(r, cw.Shape...),
+		func(at accTester, in []tensor.Tensor, o tensor.Tensor) error {
+			return at.acc.Conv2DBackpropDjdw(in[0], in[1], o, p)
+		})
+	check("Conv2DBackpropDjdx", []*array.AF32{cdjdy, cw}, randAF32(r, cx.Shape...),
+		func(at accTester, in []tensor.Tensor, o tensor.Tensor) error {
+			return at.acc.Conv2DBackpropDjdx(in[0], in[1], o, p)
+		})
 
 	// Beyond 5x5 row tiles, the fold itself runs out of room.
-	big := array.MakeAF32(26*tileSize, inputSize)
-	if err := acc.Dense(w, big, b, array.MakeAF32(26*tileSize, outputSize)); err == nil {
+	big := gat.zeros(26*tileSize, inputSize)
+	if err := acc.Dense(gat.up(w), big, gat.up(b), gat.zeros(26*tileSize, outputSize)); err == nil {
 		t.Errorf("Dense with 26 row tiles and a 5-workgroup limit: got nil error")
 	}
 }
@@ -119,23 +125,17 @@ func TestSumSplits(t *testing.T) {
 func TestTallDjdb(t *testing.T) {
 	acc := newTestAccelerator(t)
 	var cpu simdops.Accelerator
+	gat, cat := accTester{t, acc}, accTester{t, cpu}
 	r := rand.New(rand.NewPCG(31, 32))
-	const rows, cols = 100003, 3
-	djda := randAF32(r, rows, cols)
-	dadz := randAF32(r, rows, cols)
-	for _, d := range []*array.AF32{nil, dadz} {
-		gpuOut, cpuOut := array.MakeAF32(cols), array.MakeAF32(cols)
-		if err := acc.BackpropDjdb(djda, d, gpuOut); err != nil {
-			t.Fatalf("BackpropDjdb: %v", err)
-		}
-		if err := cpu.BackpropDjdb(djda, d, cpuOut); err != nil {
-			t.Fatalf("simdops.BackpropDjdb: %v", err)
-		}
-		for i := range cpuOut.V {
-			// The two sum ~1e5 terms in different orders.
-			if math.Abs(float64(gpuOut.V[i]-cpuOut.V[i])) > 0.05 {
-				t.Errorf("hasDadz=%v: djdb.V[%d]: gpu %v, cpu %v", d != nil, i, gpuOut.V[i], cpuOut.V[i])
-			}
-		}
+	djdy := randAF32(r, 100003, 3)
+
+	gOut, cOut := gat.zeros(3), cat.zeros(3)
+	if err := acc.BackpropDjdb(gat.up(djdy), gOut); err != nil {
+		t.Fatalf("BackpropDjdb: %v", err)
 	}
+	if err := cpu.BackpropDjdb(cat.up(djdy), cOut); err != nil {
+		t.Fatalf("simdops.BackpropDjdb: %v", err)
+	}
+	// The two sum ~1e5 terms in different orders.
+	compare(t, "djdb", gat.down(gOut), cat.down(cOut), 0.05)
 }

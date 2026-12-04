@@ -148,7 +148,17 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 	// Assign unique numeric IDs
 	//
 	// TODO: Replace with human-readable strings, for safetensor loading.
-	autograd.Number([]*autograd.Value{y3})
+	roots := []*autograd.Value{y3}
+	autograd.Number(roots)
+
+	// Everything but each step's batch and labels stays on the accelerator.
+	if err := autograd.Allocate(acc, roots); err != nil {
+		return fmt.Errorf("while allocating network: %w", err)
+	}
+	labels, err := acc.Alloc(batchSize)
+	if err != nil {
+		return fmt.Errorf("while allocating labels: %w", err)
+	}
 
 	adam := autograd.NewAdam(0.01)
 
@@ -159,23 +169,37 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 			y := ys[batch]
 
 			// Set the graph inputs and run forward eval.
-			x0.Y = x
-			if err := autograd.ForwardEvaluate(acc, []*autograd.Value{y3}); err != nil {
+			if err := x0.Set(acc, x); err != nil {
+				return fmt.Errorf("while uploading batch: %w", err)
+			}
+			if err := acc.Upload(labels, y); err != nil {
+				return fmt.Errorf("while uploading labels: %w", err)
+			}
+			if err := autograd.ForwardEvaluate(acc, roots); err != nil {
 				return fmt.Errorf("while evaluating network: %w", err)
 			}
 
 			// Evaluate gradient of loss, and write it into DJDY of the top layer.
-			toolbox.SparseCategoricalCrossEntropyLossGradient(y, y3.Y, y3.DJDY)
+			if err := acc.SparseCategoricalCrossEntropyLossGradient(labels, y3.Y, y3.DJDY); err != nil {
+				return fmt.Errorf("while computing loss gradient: %w", err)
+			}
 
 			// Push the gradient down through the evaluation graph.
-			if err := autograd.Backpropagate(acc, []*autograd.Value{y3}); err != nil {
+			if err := autograd.Backpropagate(acc, roots); err != nil {
 				return fmt.Errorf("while backpropagating: %w", err)
 			}
 
 			// Update the weights and biases.
-			adam.Step([]*autograd.Value{y3})
+			if err := adam.Step(acc, roots); err != nil {
+				return fmt.Errorf("while updating parameters: %w", err)
+			}
 		}
 
+		// The accelerator may still be working through the queued steps;
+		// wait for it, so that trainTime measures them.
+		if err := y3.Get(array.MakeAF32(y3.Shape...)); err != nil {
+			return fmt.Errorf("while waiting for training: %w", err)
+		}
 		trainTime := time.Since(trainStart)
 
 		// Shuffle batches so we present them in a different order in the next epoch.
@@ -186,7 +210,7 @@ func (c *TrainCommand) executeErr(ctx context.Context) error {
 
 		checkStart := time.Now()
 
-		//Check performance on the train and test data sets.
+		// Check performance on the train and test data sets.
 		trainLoss, trainPercent, err := evaluate(acc, x0, y3, xTrain, yTrain)
 		if err != nil {
 			return fmt.Errorf("while evaluating on training set: %w", err)
@@ -235,7 +259,7 @@ func denseModel(x0 *autograd.Value, r *rand.Rand) *autograd.Value {
 //
 //	(B, 28, 28, 1) -> (B, 14, 14, 16) -> (B, 7, 7, 32) -> (B, 128) -> (B, 10)
 func convModel(x0 *autograd.Value, r *rand.Rand) *autograd.Value {
-	batchSize := x0.Y.Shape[0]
+	batchSize := x0.Shape[0]
 	down := conv.Params{StrideH: 2, StrideW: 2, PadH: 1, PadW: 1}
 
 	img := autograd.Reshape(x0, batchSize, 28, 28, 1)
@@ -258,17 +282,13 @@ func convModel(x0 *autograd.Value, r *rand.Rand) *autograd.Value {
 // set is pushed through in batch-sized chunks.  The final chunk is padded with
 // zeros, and the padding rows are ignored when scoring.
 func evaluate(acc toolbox.Accelerator, x0, out *autograd.Value, x, y *array.AF32) (loss float32, percent float32, err error) {
-	batchSize := x0.Y.Shape[0]
-	inputSize := x0.Y.Shape[1]
-	outputSize := out.Y.Shape[1]
+	batchSize := x0.Shape[0]
+	inputSize := x0.Shape[1]
+	outputSize := out.Shape[1]
 	numSamples := x.Shape[0]
 
-	// Don't clobber whatever batch the caller had installed as the input.
-	savedInput := x0.Y
-	defer func() { x0.Y = savedInput }()
-
 	chunk := array.MakeAF32(batchSize, inputSize)
-	x0.Y = chunk
+	logits := array.MakeAF32(batchSize, outputSize)
 
 	numCorrect := 0
 	for start := 0; start < numSamples; start += batchSize {
@@ -276,13 +296,19 @@ func evaluate(acc toolbox.Accelerator, x0, out *autograd.Value, x, y *array.AF32
 
 		copy(chunk.V, x.V[start*inputSize:(start+n)*inputSize])
 		clear(chunk.V[n*inputSize:])
+		if err := x0.Set(acc, chunk); err != nil {
+			return 0, 0, err
+		}
 
 		if err := autograd.ForwardEvaluate(acc, []*autograd.Value{out}); err != nil {
 			return 0, 0, err
 		}
+		if err := out.Get(logits); err != nil {
+			return 0, 0, err
+		}
 
 		// Only score the rows that correspond to real samples.
-		pred := array.AF32Reshape(&array.AF32{V: out.Y.V[:n*outputSize]}, n, outputSize)
+		pred := array.AF32Reshape(&array.AF32{V: logits.V[:n*outputSize]}, n, outputSize)
 		labels := array.AF32Reshape(&array.AF32{V: y.V[start : start+n]}, n)
 
 		loss += toolbox.SparseCategoricalCrossEntropyLoss(labels, pred, numSamples)

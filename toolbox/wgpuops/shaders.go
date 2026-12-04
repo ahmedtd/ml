@@ -1,12 +1,6 @@
 package wgpuops
 
-// reluWorkgroupSize is the number of invocations per workgroup for the ReLU
-// kernel.  Keep in sync with reluWGSL.
-const reluWorkgroupSize = 256
-
-// reluMaxWorkgroups caps how many workgroups the ReLU kernel launches; larger
-// inputs are covered by its grid-stride loop.
-const reluMaxWorkgroups = 1024
+import "fmt"
 
 // tileSize is the edge length of the square output tiles computed by each
 // workgroup of the dense, djdw, and djdx kernels.  Keep in sync with the
@@ -20,7 +14,7 @@ const tileSize = 16
 // shared tiles.
 //
 // Large grids: the number of row tiles (wy) can exceed the device's limit on
-// workgroups per dispatch dimension, so runKernel may fold the rows over the
+// workgroups per dispatch dimension, so tiledGrid may fold the rows over the
 // y and z dimensions of the grid.  The kernels therefore compute their row
 // tile index as ty = wid.y + wid.z * nwg.y, and must tolerate ty past the last
 // row tile (the fold can overshoot), which the bounds checks already handle.
@@ -102,29 +96,27 @@ fn main(
 }
 `
 
-// djdwWGSL computes the gradient of the loss with respect to a dense layer's
-// weights:
+// djdwWGSL adds the gradient of the loss with respect to a dense layer's
+// weights into djdw:
 //
-//	djdw[o, i] = sum_b djda[b, o] * dadz[b, o] * x[b, i]
+//	djdw[o, i] += sum_b djdy[b, o] * x[b, i]
 //
-// Shapes: x (B, I), djda and dadz (B, O), djdw (O, I).  If params.hasDadz is
-// 0, dadz is not read and is treated as all ones.  Workgroup (wx, wy) computes
+// Shapes: x (B, I), djdy (B, O), djdw (O, I).  Workgroup (wx, wy) computes
 // djdw[16*wy .. 16*wy+16, 16*wx .. 16*wx+16].
 const djdwWGSL = `
 struct Params {
     B: u32,
     I: u32,
     O: u32,
-    hasDadz: u32,
+    _pad0: u32,
 }
 
 @group(0) @binding(0) var<storage, read> x: array<f32>;
-@group(0) @binding(1) var<storage, read> djda: array<f32>;
-@group(0) @binding(2) var<storage, read> dadz: array<f32>;
-@group(0) @binding(3) var<storage, read_write> djdw: array<f32>;
-@group(0) @binding(4) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> djdy: array<f32>;
+@group(0) @binding(2) var<storage, read_write> djdw: array<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
 
-// gTile[oo][bb] = (djda ⊙ dadz)[b0 + bb, 16*ty + oo]
+// gTile[oo][bb] = djdy[b0 + bb, 16*ty + oo]
 var<workgroup> gTile: array<array<f32, 17>, 16>;
 // xTile[ii][bb] = x[b0 + bb, 16*wid.x + ii]
 var<workgroup> xTile: array<array<f32, 17>, 16>;
@@ -140,11 +132,10 @@ fn main(
     let B = params.B;
     let I = params.I;
     let O = params.O;
-    let hasDadz = params.hasDadz != 0u;
 
     var acc = 0.0;
     for (var b0 = 0u; b0 < B; b0 = b0 + 16u) {
-        // The sum is over b, but x and djda both have b as their outer
+        // The sum is over b, but x and djdy both have b as their outer
         // index.  lid.x walks their contiguous indices (i and o), and lid.y
         // walks b; the elements are stored transposed in the tiles.
         let b = b0 + lid.y;
@@ -152,11 +143,7 @@ fn main(
         let go = ty * 16u + lid.x;
         var gv = 0.0;
         if (b < B && go < O) {
-            let idx = b * O + go;
-            gv = djda[idx];
-            if (hasDadz) {
-                gv = gv * dadz[idx];
-            }
+            gv = djdy[b * O + go];
         }
         gTile[lid.x][lid.y] = gv;
 
@@ -177,34 +164,32 @@ fn main(
     let o = ty * 16u + lid.y;
     let i = wid.x * 16u + lid.x;
     if (o < O && i < I) {
-        djdw[o * I + i] = acc;
+        djdw[o * I + i] = djdw[o * I + i] + acc;
     }
 }
 `
 
-// djdxWGSL computes the gradient of the loss with respect to a dense layer's
-// input:
+// djdxWGSL adds the gradient of the loss with respect to a dense layer's
+// input into djdx:
 //
-//	djdx[b, i] = sum_o djda[b, o] * dadz[b, o] * w[o, i]
+//	djdx[b, i] += sum_o djdy[b, o] * w[o, i]
 //
-// Shapes: djda and dadz (B, O), w (O, I), djdx (B, I).  If params.hasDadz is
-// 0, dadz is not read and is treated as all ones.  Workgroup (wx, wy) computes
+// Shapes: djdy (B, O), w (O, I), djdx (B, I).  Workgroup (wx, wy) computes
 // djdx[16*wy .. 16*wy+16, 16*wx .. 16*wx+16].
 const djdxWGSL = `
 struct Params {
     B: u32,
     I: u32,
     O: u32,
-    hasDadz: u32,
+    _pad0: u32,
 }
 
-@group(0) @binding(0) var<storage, read> djda: array<f32>;
-@group(0) @binding(1) var<storage, read> dadz: array<f32>;
-@group(0) @binding(2) var<storage, read> w: array<f32>;
-@group(0) @binding(3) var<storage, read_write> djdx: array<f32>;
-@group(0) @binding(4) var<uniform> params: Params;
+@group(0) @binding(0) var<storage, read> djdy: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read_write> djdx: array<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
 
-// gTile[bb][oo] = (djda ⊙ dadz)[16*ty + bb, o0 + oo]
+// gTile[bb][oo] = djdy[16*ty + bb, o0 + oo]
 var<workgroup> gTile: array<array<f32, 17>, 16>;
 // wTile[ii][oo] = w[o0 + oo, 16*wid.x + ii]
 var<workgroup> wTile: array<array<f32, 17>, 16>;
@@ -220,20 +205,15 @@ fn main(
     let B = params.B;
     let I = params.I;
     let O = params.O;
-    let hasDadz = params.hasDadz != 0u;
 
     var acc = 0.0;
     for (var o0 = 0u; o0 < O; o0 = o0 + 16u) {
-        // djda has o contiguous, so lid.x walks o.
+        // djdy has o contiguous, so lid.x walks o.
         let gb = ty * 16u + lid.y;
         let go = o0 + lid.x;
         var gv = 0.0;
         if (gb < B && go < O) {
-            let idx = gb * O + go;
-            gv = djda[idx];
-            if (hasDadz) {
-                gv = gv * dadz[idx];
-            }
+            gv = djdy[gb * O + go];
         }
         gTile[lid.y][lid.x] = gv;
 
@@ -257,38 +237,37 @@ fn main(
     let b = ty * 16u + lid.y;
     let i = wid.x * 16u + lid.x;
     if (b < B && i < I) {
-        djdx[b * I + i] = acc;
+        djdx[b * I + i] = djdx[b * I + i] + acc;
     }
 }
 `
 
-// colDot2WorkgroupSize is the number of invocations per workgroup for the
-// colDot2 kernel.  Keep in sync with colDot2WGSL.
-const colDot2WorkgroupSize = 256
+// colSumAccumulateWorkgroupSize is the number of invocations per workgroup
+// for the colSumAccumulate kernel.  Keep in sync with colSumAccumulateWGSL.
+const colSumAccumulateWorkgroupSize = 256
 
-// colDot2MaxWorkgroups caps how many workgroups the colDot2 kernel launches;
-// larger problems are covered by the grid-stride loop.
-const colDot2MaxWorkgroups = 1024
+// colSumAccumulateMaxWorkgroups caps how many workgroups the colSumAccumulate
+// kernel launches; larger problems are covered by the grid-stride loop.
+const colSumAccumulateMaxWorkgroups = 1024
 
-// colDot2WGSL computes out[c] = sum_r X[r, c] * Y[r, c] for (M, N) row-major X
-// and Y.  If params.hasY is 0, Y is not read and is treated as all ones.
+// colSumAccumulateWGSL computes out[c] += sum_r X[r, c] for (M, N) row-major
+// X.  It is the second pass of a split sum (see split.go), so M is small.
 //
 // Each invocation sums one column, walking down the rows.  At every step,
 // adjacent invocations read adjacent addresses, so the reads are coalesced.
 // Invocations grid-stride over columns so that N may exceed the dispatch
 // limit.
-const colDot2WGSL = `
+const colSumAccumulateWGSL = `
 struct Params {
     M: u32,
     N: u32,
-    hasY: u32,
     _pad0: u32,
+    _pad1: u32,
 }
 
 @group(0) @binding(0) var<storage, read> X: array<f32>;
-@group(0) @binding(1) var<storage, read> Y: array<f32>;
-@group(0) @binding(2) var<storage, read_write> out: array<f32>;
-@group(0) @binding(3) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<uniform> params: Params;
 
 @compute @workgroup_size(256)
 fn main(
@@ -297,33 +276,26 @@ fn main(
 ) {
     let M = params.M;
     let N = params.N;
-    let hasY = params.hasY != 0u;
     let stride = nwg.x * 256u;
     for (var c = gid.x; c < N; c = c + stride) {
         var acc = 0.0;
         for (var r = 0u; r < M; r = r + 1u) {
-            let idx = r * N + c;
-            if (hasY) {
-                acc = acc + X[idx] * Y[idx];
-            } else {
-                acc = acc + X[idx];
-            }
+            acc = acc + X[r * N + c];
         }
-        out[c] = acc;
+        out[c] = out[c] + acc;
     }
 }
 `
 
-// colSumPartialWGSL computes partial column sums of (M, N) row-major X,
-// optionally weighted by Y (as in colDot2WGSL):
+// colSumPartialWGSL computes partial column sums of (M, N) row-major X:
 //
-//	partial[s, c] = sum over rows r in split s of X[r, c] * Y[r, c]
+//	partial[s, c] = sum over rows r in split s of X[r, c]
 //
-// where split s is rows [s*splitRows, (s+1)*splitRows).  colDot2WGSL alone
-// runs one invocation per column, which leaves the GPU idle when there are
-// few columns and many rows (a bias gradient over every pixel of a batch of
-// images); this kernel also spreads the rows over workgroups, and colDot2WGSL
-// then reduces the (splits, N) partial sums.
+// where split s is rows [s*splitRows, (s+1)*splitRows).  colSumAccumulateWGSL
+// alone runs one invocation per column, which leaves the GPU idle when there
+// are few columns and many rows (a bias gradient over every pixel of a batch
+// of images); this kernel also spreads the rows over workgroups, and
+// colSumAccumulateWGSL then reduces the (splits, N) partial sums.
 //
 // Workgroup (wx, s) covers columns 16*wx .. 16*wx+16 of split s.  Within it,
 // lid.x walks columns (so adjacent invocations read adjacent addresses) and
@@ -333,14 +305,13 @@ const colSumPartialWGSL = `
 struct Params {
     M: u32,
     N: u32,
-    hasY: u32,
     splitRows: u32,
+    _pad0: u32,
 }
 
 @group(0) @binding(0) var<storage, read> X: array<f32>;
-@group(0) @binding(1) var<storage, read> Y: array<f32>;
-@group(0) @binding(2) var<storage, read_write> partial: array<f32>;
-@group(0) @binding(3) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> partial: array<f32>;
+@group(0) @binding(2) var<uniform> params: Params;
 
 var<workgroup> sums: array<array<f32, 17>, 16>;
 
@@ -351,7 +322,6 @@ fn main(
 ) {
     let M = params.M;
     let N = params.N;
-    let hasY = params.hasY != 0u;
     let c = wid.x * 16u + lid.x;
     let s = wid.y;
     let rEnd = min(M, (s + 1u) * params.splitRows);
@@ -359,12 +329,7 @@ fn main(
     var acc = 0.0;
     if (c < N) {
         for (var r = s * params.splitRows + lid.y; r < rEnd; r = r + 16u) {
-            let idx = r * N + c;
-            if (hasY) {
-                acc = acc + X[idx] * Y[idx];
-            } else {
-                acc = acc + X[idx];
-            }
+            acc = acc + X[r * N + c];
         }
     }
     sums[lid.y][lid.x] = acc;
@@ -380,20 +345,25 @@ fn main(
 }
 `
 
-// reluGradWGSL computes dadz[i] = 1 if z[i] > 0, else 0, using a grid-stride
-// loop.  It shares reluWorkgroupSize and reluMaxWorkgroups with reluWGSL.
-const reluGradWGSL = `
-struct Params {
-    n: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
-}
+// elementwiseWorkgroupSize is the number of invocations per workgroup for
+// the elementwise kernels.  Keep in sync with elementwiseWGSL.
+const elementwiseWorkgroupSize = 256
 
-@group(0) @binding(0) var<storage, read> z: array<f32>;
-@group(0) @binding(1) var<storage, read_write> dadz: array<f32>;
-@group(0) @binding(2) var<uniform> params: Params;
+// elementwiseMaxWorkgroups caps how many workgroups the elementwise kernels
+// launch; larger inputs are covered by their grid-stride loops.
+const elementwiseMaxWorkgroups = 1024
 
+// elementwiseWGSL returns an elementwise kernel over params.n elements.
+// bindings declares the storage buffers (bindings 0, 1, ...; the Params
+// uniform follows them), each as "<access>> <name>: <type>", extraParams declares Params fields after n, and
+// body is the loop body, which computes element i.
+func elementwiseWGSL(bindings []string, extraParams, body string) string {
+	src := "struct Params {\n    n: u32,\n" + extraParams + "}\n\n"
+	for i, b := range bindings {
+		src += fmt.Sprintf("@group(0) @binding(%d) var<storage, %s;\n", i, b)
+	}
+	src += fmt.Sprintf("@group(0) @binding(%d) var<uniform> params: Params;\n", len(bindings))
+	return src + `
 @compute @workgroup_size(256)
 fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -401,31 +371,91 @@ fn main(
 ) {
     let stride = nwg.x * 256u;
     for (var i = gid.x; i < params.n; i = i + stride) {
-        dadz[i] = select(0.0, 1.0, z[i] > 0.0);
+` + body + `
     }
 }
 `
-
-// reluWGSL applies z[i] = max(z[i], 0) in place using a grid-stride loop.
-const reluWGSL = `
-struct Params {
-    n: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 }
 
-@group(0) @binding(0) var<storage, read_write> z: array<f32>;
-@group(0) @binding(1) var<uniform> params: Params;
+var (
+	addWGSL = elementwiseWGSL(
+		[]string{"read> a: array<f32>", "read> b: array<f32>", "read_write> y: array<f32>"},
+		"    _pad0: u32,\n    _pad1: u32,\n    _pad2: u32,\n",
+		"        y[i] = a[i] + b[i];")
+
+	addIntoWGSL = elementwiseWGSL(
+		[]string{"read> src: array<f32>", "read_write> dst: array<f32>"},
+		"    _pad0: u32,\n    _pad1: u32,\n    _pad2: u32,\n",
+		"        dst[i] = dst[i] + src[i];")
+
+	reluWGSL = elementwiseWGSL(
+		[]string{"read> x: array<f32>", "read_write> y: array<f32>"},
+		"    _pad0: u32,\n    _pad1: u32,\n    _pad2: u32,\n",
+		"        y[i] = max(x[i], 0.0);")
+
+	reluBackpropWGSL = elementwiseWGSL(
+		[]string{"read> x: array<f32>", "read> djdy: array<f32>", "read_write> djdx: array<f32>"},
+		"    _pad0: u32,\n    _pad1: u32,\n    _pad2: u32,\n",
+		"        if (x[i] > 0.0) {\n            djdx[i] = djdx[i] + djdy[i];\n        }")
+
+	// adamWGSL is one Adam step; see toolbox.Accelerator.AdamUpdate.
+	adamWGSL = elementwiseWGSL(
+		[]string{"read> g: array<f32>", "read_write> p: array<f32>", "read_write> m: array<f32>", "read_write> v: array<f32>"},
+		"    alphaT: f32,\n    beta1: f32,\n    beta2: f32,\n    epsilon: f32,\n    _pad0: u32,\n    _pad1: u32,\n    _pad2: u32,\n",
+		`        let gi = g[i];
+        let mi = params.beta1 * m[i] + (1.0 - params.beta1) * gi;
+        let vi = params.beta2 * v[i] + (1.0 - params.beta2) * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        p[i] = p[i] - params.alphaT * mi / (sqrt(vi) + params.epsilon);`)
+)
+
+// crossEntropyGradWGSL computes the gradient of the mean sparse categorical
+// cross-entropy loss with respect to the logits a; see
+// toolbox.SparseCategoricalCrossEntropyLossGradient.  Shapes: y (B), a and
+// djda (B, C).  Each invocation handles one row, grid-striding over rows.
+// The class count is small (10 for MNIST), so a row per invocation is
+// plenty.
+const crossEntropyGradWGSL = `
+struct Params {
+    B: u32,
+    C: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+@group(0) @binding(0) var<storage, read> y: array<f32>;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(2) var<storage, read_write> djda: array<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
 
 @compute @workgroup_size(256)
 fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
+    let B = params.B;
+    let C = params.C;
     let stride = nwg.x * 256u;
-    for (var i = gid.x; i < params.n; i = i + stride) {
-        z[i] = max(z[i], 0.0);
+    for (var k = gid.x; k < B; k = k + stride) {
+        let row = k * C;
+        // For stability, use softmax(v) = softmax(v - max(v)).
+        var maxa = a[row];
+        for (var i = 1u; i < C; i = i + 1u) {
+            maxa = max(maxa, a[row + i]);
+        }
+        var sum = 0.0;
+        for (var i = 0u; i < C; i = i + 1u) {
+            sum = sum + exp(a[row + i] - maxa);
+        }
+        for (var i = 0u; i < C; i = i + 1u) {
+            // Clamp to match the host-side loss functions.
+            var g = clamp(exp(a[row + i] - maxa) / sum, 1e-7, 1.0 - 1e-7);
+            if (y[k] == f32(i)) {
+                g = g - 1.0;
+            }
+            djda[row + i] = g / f32(B);
+        }
     }
 }
 `

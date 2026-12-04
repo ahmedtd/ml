@@ -4,14 +4,14 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
 )
 
-// BenchmarkMNISTStep times one Adam training step of the cmd/mnist network
-// (784 -> 256 ReLU -> 256 ReLU -> 10) on a 2048-sample batch, with toolbox's
-// Network implementation and with an autograd graph, for each available
-// accelerator.
+// BenchmarkMNISTStep times one Adam training step of the cmd/mnist dense
+// network (784 -> 256 ReLU -> 256 ReLU -> 10) on a 2048-sample batch, for
+// each available accelerator.  Each step uploads the batch and labels, as
+// training on a stream of batches would.  The steps run asynchronously on the
+// GPU, so a final download waits for them to finish.
 func BenchmarkMNISTStep(b *testing.B) {
 	const batchSize = 2048
 	sizes := []int{28 * 28, 256, 256, 10}
@@ -37,17 +37,32 @@ func BenchmarkMNISTStep(b *testing.B) {
 			}
 			out, _, _ := DenseLayer(sizes[2], sizes[3], h, r)
 			roots := []*Value{out}
+			labels, err := acc.Alloc(batchSize)
+			if err != nil {
+				b.Fatal(err)
+			}
 			adam := NewAdam(0.01)
 			for b.Loop() {
+				if err := x0.Set(acc, x); err != nil {
+					b.Fatal(err)
+				}
+				if err := acc.Upload(labels, y); err != nil {
+					b.Fatal(err)
+				}
 				if err := ForwardEvaluate(acc, roots); err != nil {
 					b.Fatal(err)
 				}
-				toolbox.SparseCategoricalCrossEntropyLossGradient(y, out.Y, out.DJDY)
+				if err := acc.SparseCategoricalCrossEntropyLossGradient(labels, out.Y, out.DJDY); err != nil {
+					b.Fatal(err)
+				}
 				if err := Backpropagate(acc, roots); err != nil {
 					b.Fatal(err)
 				}
-				adam.Step(roots)
+				if err := adam.Step(acc, roots); err != nil {
+					b.Fatal(err)
+				}
 			}
+			get(b, out)
 		})
 	}
 }

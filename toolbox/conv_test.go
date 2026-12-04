@@ -75,26 +75,20 @@ func TestConv2DConformance(t *testing.T) {
 				x := randAF32(r, c.n, c.h, c.w, c.cin)
 				w := randAF32(r, c.cout, c.kh, c.kw, c.cin)
 				b := randAF32(r, c.cout)
-				g, err := conv.NewGeometry("x", x, "w", w, c.p)
+				g, err := conv.NewGeometry("x", x.Shape, "w", w.Shape, c.p)
 				if err != nil {
 					t.Fatalf("NewGeometry: %v", err)
 				}
 				djdy := randAF32(r, g.OutputShape()...)
 				ref := convRef{g}
+				xT, wT, bT, djdyT := up(t, acc, x), up(t, acc, w), up(t, acc, b), up(t, acc, djdy)
 
-				// Outputs are pre-filled with garbage, which must be
-				// overwritten.
-				fill := func(a *array.AF32) *array.AF32 {
-					for i := range a.V {
-						a.V[i] = 42
-					}
-					return a
-				}
-
-				y := fill(array.MakeAF32(g.OutputShape()...))
-				if err := acc.Conv2D(w, x, b, y, c.p); err != nil {
+				// Conv2D overwrites its output, which starts as garbage.
+				yT := up(t, acc, filled(42, g.OutputShape()...))
+				if err := acc.Conv2D(wT, xT, bT, yT, c.p); err != nil {
 					t.Fatalf("Conv2D: %v", err)
 				}
+				y := down(t, acc, yT)
 				want := make([]float64, len(y.V))
 				absSum := make([]float64, len(y.V))
 				for i := range want {
@@ -108,12 +102,15 @@ func TestConv2DConformance(t *testing.T) {
 				})
 				checkClose(t, "Conv2D", y, want, absSum)
 
-				djdw := fill(array.AF32CopyShape(w))
-				if err := acc.Conv2DBackpropDjdw(x, djdy, djdw, c.p); err != nil {
+				// The gradient operations add into their outputs, so start
+				// them from random values.
+				djdw0 := randAF32(r, w.Shape...)
+				djdwT := up(t, acc, djdw0)
+				if err := acc.Conv2DBackpropDjdw(xT, djdyT, djdwT, c.p); err != nil {
 					t.Fatalf("Conv2DBackpropDjdw: %v", err)
 				}
-				want = make([]float64, len(djdw.V))
-				absSum = make([]float64, len(djdw.V))
+				djdw := down(t, acc, djdwT)
+				want, absSum = startFrom(djdw0)
 				ref.forEach(func(xi, wi, yi int) {
 					p := float64(x.V[xi]) * float64(djdy.V[yi])
 					want[wi] += p
@@ -121,12 +118,13 @@ func TestConv2DConformance(t *testing.T) {
 				})
 				checkClose(t, "Conv2DBackpropDjdw", djdw, want, absSum)
 
-				djdx := fill(array.AF32CopyShape(x))
-				if err := acc.Conv2DBackpropDjdx(djdy, w, djdx, c.p); err != nil {
+				djdx0 := randAF32(r, x.Shape...)
+				djdxT := up(t, acc, djdx0)
+				if err := acc.Conv2DBackpropDjdx(djdyT, wT, djdxT, c.p); err != nil {
 					t.Fatalf("Conv2DBackpropDjdx: %v", err)
 				}
-				want = make([]float64, len(djdx.V))
-				absSum = make([]float64, len(djdx.V))
+				djdx := down(t, acc, djdxT)
+				want, absSum = startFrom(djdx0)
 				ref.forEach(func(xi, wi, yi int) {
 					p := float64(w.V[wi]) * float64(djdy.V[yi])
 					want[xi] += p
@@ -149,14 +147,22 @@ func TestConv2D1x1MatchesDense(t *testing.T) {
 			wt := randAF32(r, cout, 1, 1, cin)
 			b := randAF32(r, cout)
 
-			y := array.MakeAF32(n, h, w, cout)
-			if err := acc.Conv2D(wt, x, b, y, conv.Unit); err != nil {
+			yT, err := acc.Alloc(n, h, w, cout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := acc.Conv2D(up(t, acc, wt), up(t, acc, x), up(t, acc, b), yT, conv.Unit); err != nil {
 				t.Fatalf("Conv2D: %v", err)
 			}
-			a := array.MakeAF32(n*h*w, cout)
-			if err := acc.Dense(array.AF32Reshape(wt, cout, cin), array.AF32Reshape(x, n*h*w, cin), b, a); err != nil {
+			y := down(t, acc, yT)
+			aT, err := acc.Alloc(n*h*w, cout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := acc.Dense(up(t, acc, array.AF32Reshape(wt, cout, cin)), up(t, acc, array.AF32Reshape(x, n*h*w, cin)), up(t, acc, b), aT); err != nil {
 				t.Fatalf("Dense: %v", err)
 			}
+			a := down(t, acc, aT)
 			for i := range a.V {
 				if math.Abs(float64(a.V[i]-y.V[i])) > 1e-5 {
 					t.Fatalf("y.V[%d] = %v, dense gives %v", i, y.V[i], a.V[i])
@@ -169,10 +175,17 @@ func TestConv2D1x1MatchesDense(t *testing.T) {
 func TestConv2DShapeErrors(t *testing.T) {
 	for accName, acc := range testAccelerators(t) {
 		t.Run(accName, func(t *testing.T) {
-			x := array.MakeAF32(2, 5, 5, 3)
-			w := array.MakeAF32(4, 3, 3, 3)
-			b := array.MakeAF32(4)
-			y := array.MakeAF32(2, 3, 3, 4)
+			zeros := func(shape ...int) Tensor {
+				tt, err := acc.Alloc(shape...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return tt
+			}
+			x := zeros(2, 5, 5, 3)
+			w := zeros(4, 3, 3, 3)
+			b := zeros(4)
+			y := zeros(2, 3, 3, 4)
 			if err := acc.Conv2D(w, x, b, y, conv.Unit); err != nil {
 				t.Fatalf("Conv2D with valid shapes: %v", err)
 			}
@@ -181,15 +194,15 @@ func TestConv2DShapeErrors(t *testing.T) {
 				name string
 				err  error
 			}{
-				{"channel mismatch", acc.Conv2D(array.MakeAF32(4, 3, 3, 2), x, b, y, conv.Unit)},
-				{"wrong output shape", acc.Conv2D(w, x, b, array.MakeAF32(2, 5, 5, 4), conv.Unit)},
-				{"wrong bias shape", acc.Conv2D(w, x, array.MakeAF32(3), y, conv.Unit)},
-				{"rank-2 input", acc.Conv2D(w, array.MakeAF32(2, 75), b, y, conv.Unit)},
+				{"channel mismatch", acc.Conv2D(zeros(4, 3, 3, 2), x, b, y, conv.Unit)},
+				{"wrong output shape", acc.Conv2D(w, x, b, zeros(2, 5, 5, 4), conv.Unit)},
+				{"wrong bias shape", acc.Conv2D(w, x, zeros(3), y, conv.Unit)},
+				{"rank-2 input", acc.Conv2D(w, zeros(2, 75), b, y, conv.Unit)},
 				{"zero stride", acc.Conv2D(w, x, b, y, conv.Params{})},
 				{"negative padding", acc.Conv2D(w, x, b, y, conv.Params{StrideH: 1, StrideW: 1, PadH: -1})},
-				{"kernel larger than input", acc.Conv2D(array.MakeAF32(4, 7, 7, 3), x, b, y, conv.Unit)},
-				{"djdw wrong djdy", acc.Conv2DBackpropDjdw(x, array.MakeAF32(2, 5, 5, 4), w, conv.Unit)},
-				{"djdx wrong djdy", acc.Conv2DBackpropDjdx(array.MakeAF32(2, 5, 5, 4), w, x, conv.Unit)},
+				{"kernel larger than input", acc.Conv2D(zeros(4, 7, 7, 3), x, b, y, conv.Unit)},
+				{"djdw wrong djdy", acc.Conv2DBackpropDjdw(x, zeros(2, 5, 5, 4), w, conv.Unit)},
+				{"djdx wrong djdy", acc.Conv2DBackpropDjdx(zeros(2, 5, 5, 4), w, x, conv.Unit)},
 			} {
 				if bad.err == nil {
 					t.Errorf("%s: got nil error", bad.name)

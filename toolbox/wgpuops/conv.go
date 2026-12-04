@@ -1,42 +1,50 @@
 package wgpuops
 
 import (
-	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/conv"
+	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
 // Conv2D computes a 2D convolution plus bias.  See toolbox.Accelerator and
 // conv2dWGSL.
-func (acc *Accelerator) Conv2D(w, x, b, y *array.AF32, p conv.Params) error {
-	g, err := conv.NewGeometry("x", x, "w", w, p)
+func (acc *Accelerator) Conv2D(w, x, b, y tensor.Tensor, p conv.Params) error {
+	bufs, err := acc.buffers([]string{"x", "w", "b", "y"}, x, w, b, y)
 	if err != nil {
 		return err
 	}
-	if err := array.CheckShape("b", b, g.Cout); err != nil {
+	g, err := conv.NewGeometry("x", x.Shape(), "w", w.Shape(), p)
+	if err != nil {
 		return err
 	}
-	if err := array.CheckShape("y", y, g.OutputShape()...); err != nil {
+	if err := tensor.CheckShape("b", b, g.Cout); err != nil {
+		return err
+	}
+	if err := tensor.CheckShape("y", y, g.OutputShape()...); err != nil {
 		return err
 	}
 
 	m := g.N * g.OH * g.OW
-	return acc.runKernel("conv2d", acc.conv2d,
-		ceilDiv(g.Cout, tileSize), ceilDiv(m, tileSize),
-		[][]float32{x.V, w.V, b.V}, y.V,
+	return acc.runTiled(acc.conv2d, m*g.Cout,
+		ceilDiv(g.Cout, tileSize), ceilDiv(m, tileSize), bufs,
 		convParams(g, 0)...)
 }
 
-// Conv2DBackpropDjdw computes the gradient of the loss with respect to a
-// convolution's weights.  See toolbox.Accelerator and conv2dDjdwWGSL.
+// Conv2DBackpropDjdw adds the gradient of the loss with respect to a
+// convolution's weights into djdw.  See toolbox.Accelerator and
+// conv2dDjdwWGSL.
 //
 // It is a split sum (see split.go): conv2dDjdwWGSL computes partial sums
-// over splits of the output pixels, then colDot2WGSL adds them up.
-func (acc *Accelerator) Conv2DBackpropDjdw(x, djdy, djdw *array.AF32, p conv.Params) error {
-	g, err := conv.NewGeometry("x", x, "djdw", djdw, p)
+// over splits of the output pixels, then colSumAccumulateWGSL adds them up.
+func (acc *Accelerator) Conv2DBackpropDjdw(x, djdy, djdw tensor.Tensor, p conv.Params) error {
+	bufs, err := acc.buffers([]string{"x", "djdy", "djdw"}, x, djdy, djdw)
 	if err != nil {
 		return err
 	}
-	if err := array.CheckShape("djdy", djdy, g.OutputShape()...); err != nil {
+	g, err := conv.NewGeometry("x", x.Shape(), "djdw", djdw.Shape(), p)
+	if err != nil {
+		return err
+	}
+	if err := tensor.CheckShape("djdy", djdy, g.OutputShape()...); err != nil {
 		return err
 	}
 
@@ -48,33 +56,35 @@ func (acc *Accelerator) Conv2DBackpropDjdw(x, djdy, djdw *array.AF32, p conv.Par
 	if err != nil {
 		return err
 	}
-	return acc.runSplitSum("conv2d-djdw", acc.conv2dDjdw, wg,
-		[][]float32{x.V, djdy.V}, splits, djdw.V,
+	return acc.runSplitSum(acc.conv2dDjdw, wg, bufs[:2], splits, bufs[2],
 		convParams(g, splitRows)...)
 }
 
-// Conv2DBackpropDjdx computes the gradient of the loss with respect to a
-// convolution's input.  See toolbox.Accelerator and conv2dDjdxWGSL.
-func (acc *Accelerator) Conv2DBackpropDjdx(djdy, w, djdx *array.AF32, p conv.Params) error {
-	g, err := conv.NewGeometry("djdx", djdx, "w", w, p)
+// Conv2DBackpropDjdx adds the gradient of the loss with respect to a
+// convolution's input into djdx.  See toolbox.Accelerator and conv2dDjdxWGSL.
+func (acc *Accelerator) Conv2DBackpropDjdx(djdy, w, djdx tensor.Tensor, p conv.Params) error {
+	bufs, err := acc.buffers([]string{"djdy", "w", "djdx"}, djdy, w, djdx)
 	if err != nil {
 		return err
 	}
-	if err := array.CheckShape("djdy", djdy, g.OutputShape()...); err != nil {
+	g, err := conv.NewGeometry("djdx", djdx.Shape(), "w", w.Shape(), p)
+	if err != nil {
+		return err
+	}
+	if err := tensor.CheckShape("djdy", djdy, g.OutputShape()...); err != nil {
 		return err
 	}
 
 	pixels := g.N * g.H * g.W
-	return acc.runKernel("conv2d-djdx", acc.conv2dDjdx,
-		ceilDiv(g.Cin, tileSize), ceilDiv(pixels, tileSize),
-		[][]float32{djdy.V, w.V}, djdx.V,
+	return acc.runTiled(acc.conv2dDjdx, pixels*g.Cin,
+		ceilDiv(g.Cin, tileSize), ceilDiv(pixels, tileSize), bufs,
 		convParams(g, 0)...)
 }
 
 // convParams packs g and splitRows (used only by conv2dDjdwWGSL) in the order
 // of convParamsWGSL's Params struct.  The derived sizes (M, K, P, R) fit in
-// u32 because each is the element count of a tensor (or a factor of one)
-// that has been checked to fit in a binding.
+// u32 because each is the element count of a tensor (or a factor of one),
+// all of which are checked to fit in a binding when allocated.
 func convParams(g conv.Geometry, splitRows int) []uint32 {
 	return []uint32{
 		uint32(g.N), uint32(g.H), uint32(g.W), uint32(g.Cin),

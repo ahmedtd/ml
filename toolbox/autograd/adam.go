@@ -1,7 +1,9 @@
 package autograd
 
 import (
-	"github.com/ahmedtd/ml/toolbox/array"
+	"fmt"
+
+	"github.com/ahmedtd/ml/toolbox"
 	"github.com/chewxy/math32"
 )
 
@@ -41,15 +43,13 @@ func (o *Adam) Steps() int {
 	return o.step
 }
 
-// Step updates every trainable Value reachable from roots, using the gradients
-// that Backpropagate left in each one's DJDY.
-func (o *Adam) Step(roots []*Value) {
+// Step updates every trainable Value reachable from roots on acc, using the
+// gradients that Backpropagate left in each one's DJDY.
+func (o *Adam) Step(acc toolbox.Accelerator, roots []*Value) error {
 	if o.step == 0 {
 		o.beta1T = o.Beta1
 		o.beta2T = o.Beta2
 	}
-
-	beta1, beta2, epsilon := o.Beta1, o.Beta2, o.Epsilon
 
 	// Fold the bias corrections for both moments into the step size.
 	alphaT := o.Alpha * math32.Sqrt(1-o.beta2T) / (1 - o.beta1T)
@@ -58,23 +58,28 @@ func (o *Adam) Step(roots []*Value) {
 		if !p.Trainable {
 			continue
 		}
-		if p.AdamM == nil {
-			p.AdamM = array.AF32CopyShape(p.Y)
-			p.AdamV = array.AF32CopyShape(p.Y)
+		if p.acc != acc {
+			return fmt.Errorf("parameter %d is not allocated on this accelerator", p.ID)
 		}
-
-		y := p.Y.V
-		g := p.DJDY.V[:len(y)]
-		m := p.AdamM.V[:len(y)]
-		v := p.AdamV.V[:len(y)]
-		for i := range y {
-			m[i] = beta1*m[i] + (1-beta1)*g[i]
-			v[i] = beta2*v[i] + (1-beta2)*g[i]*g[i]
-			y[i] -= alphaT * m[i] / (math32.Sqrt(v[i]) + epsilon)
+		if p.AdamM == nil {
+			m, err := acc.Alloc(p.Shape...)
+			if err != nil {
+				return fmt.Errorf("while allocating Adam state: %w", err)
+			}
+			v, err := acc.Alloc(p.Shape...)
+			if err != nil {
+				acc.Free(m)
+				return fmt.Errorf("while allocating Adam state: %w", err)
+			}
+			p.AdamM, p.AdamV = m, v
+		}
+		if err := acc.AdamUpdate(p.Y, p.DJDY, p.AdamM, p.AdamV, alphaT, o.Beta1, o.Beta2, o.Epsilon); err != nil {
+			return fmt.Errorf("while updating parameter %d: %w", p.ID, err)
 		}
 	}
 
-	o.beta1T *= beta1
-	o.beta2T *= beta2
+	o.beta1T *= o.Beta1
+	o.beta2T *= o.Beta2
 	o.step++
+	return nil
 }

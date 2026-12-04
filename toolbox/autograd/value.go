@@ -9,6 +9,7 @@ import (
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/conv"
+	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
 type OpType int
@@ -23,6 +24,13 @@ const (
 	OpReshape
 )
 
+// Value is a node in a computation graph.
+//
+// Building a graph only records shapes and initial values; nothing touches an
+// accelerator.  The node's tensors are allocated on an accelerator by
+// Allocate, which ForwardEvaluate and Backpropagate call as needed, and stay
+// there: use Set and Get, or the accelerator directly, to move data in and
+// out.
 type Value struct {
 	ID int
 	Op OpType
@@ -30,24 +38,12 @@ type Value struct {
 	// The inputs of this node.
 	X []*Value
 
-	// The output of this node, filled out during forward evaluation
-	Y *array.AF32
+	// Shape is the shape of the node's output.
+	Shape []int
 
-	// Scratch value filled out during forward computation, to save the gradient
-	// of the output with respect to each input.  Not used by all operation
-	// types.
-	DYDX []*array.AF32
-
-	// Gradient of loss with respect to output, filled out during
-	// backpropagation.
-	DJDY *array.AF32
-
-	// Scratch space for this node's contribution to the gradient of the loss
-	// with respect to each input, filled out during backpropagation.  The
-	// accelerator writes it here, and it is then added into the input's DJDY
-	// (an input may feed several nodes, so contributions must be summed).
-	// Not used by all operation types.
-	DJDX []*array.AF32
+	// Init, if non-nil, is uploaded into Y when the node is allocated.  It
+	// holds the initial value of a Concrete or Parameter.
+	Init *array.AF32
 
 	// Conv holds the stride and padding of an OpConv2D node.
 	Conv conv.Params
@@ -61,18 +57,29 @@ type Value struct {
 	// to get the gradient of the loss with respect to the graph's input).
 	RequiresGrad bool
 
+	// acc is the accelerator the tensors below were allocated on, or nil.
+	acc toolbox.Accelerator
+
+	// The output of this node, filled out during forward evaluation.
+	Y toolbox.Tensor
+
+	// Gradient of loss with respect to output, filled out during
+	// backpropagation.
+	DJDY toolbox.Tensor
+
 	// Adam's first and second moment estimates for a trainable value, with
 	// the same shape as Y.  Allocated by the first Adam.Step.
-	AdamM, AdamV *array.AF32
+	AdamM, AdamV toolbox.Tensor
 }
 
+// Concrete makes a leaf node whose value is y (which is uploaded when the
+// node is allocated, and may be replaced later with Set).
 func Concrete(y *array.AF32) *Value {
-	v := &Value{
-		Op:   OpConcrete,
-		Y:    y,
-		DJDY: array.AF32CopyShape(y),
+	return &Value{
+		Op:    OpConcrete,
+		Shape: slices.Clone(y.Shape),
+		Init:  y,
 	}
-	return v
 }
 
 // Parameter is like Concrete, but marks the value as trainable, so that
@@ -84,15 +91,13 @@ func Parameter(y *array.AF32) *Value {
 }
 
 func Add(a, b *Value) *Value {
-	if !slices.Equal(a.Y.Shape, b.Y.Shape) {
-		panic("a.Output.Shape != b.Output.Shape")
+	if !slices.Equal(a.Shape, b.Shape) {
+		panic(fmt.Sprintf("Add: shapes %v and %v differ", a.Shape, b.Shape))
 	}
-
 	return &Value{
-		Op:   OpAdd,
-		X:    []*Value{a, b},
-		Y:    array.AF32CopyShape(a.Y),
-		DJDY: array.MakeAF32(a.Y.Shape...),
+		Op:    OpAdd,
+		X:     []*Value{a, b},
+		Shape: slices.Clone(a.Shape),
 	}
 }
 
@@ -104,32 +109,28 @@ func Add(a, b *Value) *Value {
 //
 // Result has shape (batchSize, outputSize)
 func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/, *Value /*w*/, *Value /*b*/) {
-	w := Parameter(array.MakeAF32(outputSize, inputSize))
-	for i := 0; i < outputSize; i++ {
-		for j := 0; j < inputSize; j++ {
-			// Magical weight initialization copied from keras.
-			w.Y.Set2(i, j, float32(r.NormFloat64())*0.1)
-		}
+	if len(x.Shape) != 2 || x.Shape[1] != inputSize {
+		panic(fmt.Sprintf("DenseLayer input has shape %v, want (batchSize, %d)", x.Shape, inputSize))
 	}
 
-	b := Parameter(array.MakeAF32(outputSize))
-	for i := 0; i < outputSize; i++ {
-		b.Y.Set1(i, 0.1)
+	wInit := array.MakeAF32(outputSize, inputSize)
+	for i := range wInit.V {
+		// Magical weight initialization copied from keras.
+		wInit.V[i] = float32(r.NormFloat64()) * 0.1
 	}
+	w := Parameter(wInit)
 
-	batchSize := x.Y.Shape[0]
+	bInit := array.MakeAF32(outputSize)
+	for i := range bInit.V {
+		bInit.V[i] = 0.1
+	}
+	b := Parameter(bInit)
+
 	v := &Value{
-		Op:   OpDenseLayer,
-		X:    []*Value{w, x, b},
-		Y:    array.MakeAF32(batchSize, outputSize),
-		DJDY: array.MakeAF32(batchSize, outputSize),
-		DJDX: []*array.AF32{
-			array.AF32CopyShape(w.Y),
-			array.AF32CopyShape(x.Y),
-			array.AF32CopyShape(b.Y),
-		},
+		Op:    OpDenseLayer,
+		X:     []*Value{w, x, b},
+		Shape: []int{x.Shape[0], outputSize},
 	}
-
 	return v, w, b
 }
 
@@ -142,34 +143,29 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 // Result has shape (N, OH, OW, outChannels); see conv.Params.OutputSize.  It
 // panics if the shapes and params are inconsistent.
 func Conv2DLayer(x *Value, kh, kw, outChannels int, p conv.Params, r *rand.Rand) (*Value /*v*/, *Value /*w*/, *Value /*b*/) {
-	if len(x.Y.Shape) != 4 {
-		panic(fmt.Sprintf("Conv2DLayer input must be rank 4 (N, H, W, C), got shape %v", x.Y.Shape))
+	if len(x.Shape) != 4 {
+		panic(fmt.Sprintf("Conv2DLayer input must be rank 4 (N, H, W, C), got shape %v", x.Shape))
 	}
-	cin := x.Y.Shape[3]
+	cin := x.Shape[3]
 
 	// He initialization, suited to a following ReLU.
-	w := Parameter(array.MakeAF32(outChannels, kh, kw, cin))
+	wInit := array.MakeAF32(outChannels, kh, kw, cin)
 	std := math.Sqrt(2 / float64(kh*kw*cin))
-	for i := range w.Y.V {
-		w.Y.V[i] = float32(r.NormFloat64() * std)
+	for i := range wInit.V {
+		wInit.V[i] = float32(r.NormFloat64() * std)
 	}
+	w := Parameter(wInit)
 	b := Parameter(array.MakeAF32(outChannels))
 
-	g, err := conv.NewGeometry("x", x.Y, "w", w.Y, p)
+	g, err := conv.NewGeometry("x", x.Shape, "w", wInit.Shape, p)
 	if err != nil {
 		panic(fmt.Sprintf("Conv2DLayer: %v", err))
 	}
 	v := &Value{
-		Op:   OpConv2D,
-		X:    []*Value{w, x, b},
-		Conv: p,
-		Y:    array.MakeAF32(g.OutputShape()...),
-		DJDY: array.MakeAF32(g.OutputShape()...),
-		DJDX: []*array.AF32{
-			array.AF32CopyShape(w.Y),
-			array.AF32CopyShape(x.Y),
-			array.AF32CopyShape(b.Y),
-		},
+		Op:    OpConv2D,
+		X:     []*Value{w, x, b},
+		Conv:  p,
+		Shape: g.OutputShape(),
 	}
 	return v, w, b
 }
@@ -178,25 +174,100 @@ func Conv2DLayer(x *Value, kh, kw, outChannels int, p conv.Params, r *rand.Rand)
 // x in the same order, with a new shape.  For example, Reshape(x, n, h*w*c)
 // flattens a (n, h, w, c) convolution output for a dense layer.
 func Reshape(x *Value, shape ...int) *Value {
+	if tensor.Size(shape) != tensor.Size(x.Shape) {
+		panic(fmt.Sprintf("Reshape: can't reshape %v to %v", x.Shape, shape))
+	}
 	// The output gets its own storage rather than aliasing x's, so that
 	// Backpropagate can clear and accumulate each node's DJDY independently.
-	y := array.AF32Reshape(array.AF32CopyShape(x.Y), shape...)
 	return &Value{
-		Op:   OpReshape,
-		X:    []*Value{x},
-		Y:    y,
-		DJDY: array.AF32CopyShape(y),
+		Op:    OpReshape,
+		X:     []*Value{x},
+		Shape: slices.Clone(shape),
 	}
 }
 
 func ReLUValue(x *Value) *Value {
 	return &Value{
-		Op:   OpReLU,
-		X:    []*Value{x},
-		DYDX: []*array.AF32{array.MakeAF32(x.Y.Shape...)},
-		Y:    array.MakeAF32(x.Y.Shape...),
-		DJDY: array.MakeAF32(x.Y.Shape...),
+		Op:    OpReLU,
+		X:     []*Value{x},
+		Shape: slices.Clone(x.Shape),
 	}
+}
+
+// Allocate allocates Y and DJDY on acc for every node reachable from roots
+// that doesn't have them yet, uploading each node's Init.  It is an error for
+// a node to already be allocated on a different accelerator.
+func Allocate(acc toolbox.Accelerator, roots []*Value) error {
+	for _, v := range TopologicalSort(roots) {
+		if v.acc == acc {
+			continue
+		}
+		if v.acc != nil {
+			return fmt.Errorf("value %d is allocated on a different accelerator", v.ID)
+		}
+		y, err := acc.Alloc(v.Shape...)
+		if err != nil {
+			return fmt.Errorf("while allocating value %d: %w", v.ID, err)
+		}
+		djdy, err := acc.Alloc(v.Shape...)
+		if err != nil {
+			acc.Free(y)
+			return fmt.Errorf("while allocating gradient of value %d: %w", v.ID, err)
+		}
+		if v.Init != nil {
+			if err := acc.Upload(y, v.Init); err != nil {
+				acc.Free(y)
+				acc.Free(djdy)
+				return fmt.Errorf("while uploading value %d: %w", v.ID, err)
+			}
+		}
+		v.acc, v.Y, v.DJDY = acc, y, djdy
+	}
+	return nil
+}
+
+// Free releases the accelerator tensors of every node reachable from roots,
+// so that the graph may be allocated again (on the same or another
+// accelerator).  Each node's Init is kept, but not updated: a trained
+// parameter's value is lost unless it was downloaded first.
+func Free(roots []*Value) {
+	for _, v := range TopologicalSort(roots) {
+		if v.acc == nil {
+			continue
+		}
+		for _, t := range []toolbox.Tensor{v.Y, v.DJDY, v.AdamM, v.AdamV} {
+			if t != nil {
+				v.acc.Free(t)
+			}
+		}
+		v.acc, v.Y, v.DJDY, v.AdamM, v.AdamV = nil, nil, nil, nil, nil
+	}
+}
+
+// Set uploads a into the node's value, allocating the node on acc if needed.
+// It is typically used to feed a new batch into a Concrete input.
+func (v *Value) Set(acc toolbox.Accelerator, a *array.AF32) error {
+	if err := Allocate(acc, []*Value{v}); err != nil {
+		return err
+	}
+	return acc.Upload(v.Y, a)
+}
+
+// Get downloads the node's value into dst, waiting for any queued
+// operations that compute it.
+func (v *Value) Get(dst *array.AF32) error {
+	if v.acc == nil {
+		return fmt.Errorf("value %d is not allocated", v.ID)
+	}
+	return v.acc.Download(dst, v.Y)
+}
+
+// GetGrad downloads the node's gradient (DJDY) into dst.
+func (v *Value) GetGrad(dst *array.AF32) error {
+	if v.acc == nil {
+		return fmt.Errorf("value %d is not allocated", v.ID)
+	}
+	return v.acc.Download(dst, v.DJDY)
 }
 
 // TopologicalSort sorts the value DAG rooted at roots so that each node comes
@@ -249,54 +320,43 @@ func Number(roots []*Value) {
 }
 
 // ForwardEvaluate computes Y for every node reachable from roots, using acc
-// for the tensor operations.
+// for the tensor operations, allocating the graph on acc first if needed.
+// The operations may run asynchronously; see toolbox.Accelerator.
 func ForwardEvaluate(acc toolbox.Accelerator, roots []*Value) error {
+	if err := Allocate(acc, roots); err != nil {
+		return err
+	}
 	order := TopologicalSort(roots)
 	slices.Reverse(order)
 
 	for _, cur := range order {
+		var err error
 		switch cur.Op {
 		case OpConcrete:
-			// Nothing to do --- the concrete value is already in output.
+			// Nothing to do --- the concrete value is already in Y.
 
 		case OpAdd:
-			a := cur.X[0]
-			b := cur.X[1]
-			for i := 0; i < len(cur.Y.V); i++ {
-				cur.Y.V[i] = a.Y.V[i] + b.Y.V[i]
-			}
+			err = acc.Add(cur.X[0].Y, cur.X[1].Y, cur.Y)
 
 		case OpReLU:
-			a := cur.X[0]
-			if err := acc.ReLUActivationGradient(a.Y, cur.DYDX[0]); err != nil {
-				return fmt.Errorf("while computing ReLU gradient: %w", err)
-			}
-			copy(cur.Y.V, a.Y.V)
-			if err := acc.ReLUActivation(cur.Y); err != nil {
-				return fmt.Errorf("while computing ReLU: %w", err)
-			}
+			err = acc.ReLU(cur.X[0].Y, cur.Y)
 
 		case OpDenseLayer:
-			w := cur.X[0]
-			x := cur.X[1]
-			b := cur.X[2]
-			if err := acc.Dense(w.Y, x.Y, b.Y, cur.Y); err != nil {
-				return fmt.Errorf("while computing dense layer: %w", err)
-			}
+			w, x, b := cur.X[0], cur.X[1], cur.X[2]
+			err = acc.Dense(w.Y, x.Y, b.Y, cur.Y)
 
 		case OpConv2D:
-			w := cur.X[0]
-			x := cur.X[1]
-			b := cur.X[2]
-			if err := acc.Conv2D(w.Y, x.Y, b.Y, cur.Y, cur.Conv); err != nil {
-				return fmt.Errorf("while computing conv2d layer: %w", err)
-			}
+			w, x, b := cur.X[0], cur.X[1], cur.X[2]
+			err = acc.Conv2D(w.Y, x.Y, b.Y, cur.Y, cur.Conv)
 
 		case OpReshape:
-			copy(cur.Y.V, cur.X[0].Y.V)
+			err = acc.Copy(cur.Y, cur.X[0].Y)
 
 		default:
-			return fmt.Errorf("unknown op %v", cur.Op)
+			err = fmt.Errorf("unknown op %v", cur.Op)
+		}
+		if err != nil {
+			return fmt.Errorf("while evaluating value %d (op %v): %w", cur.ID, cur.Op, err)
 		}
 	}
 
@@ -305,14 +365,18 @@ func ForwardEvaluate(acc toolbox.Accelerator, roots []*Value) error {
 
 // Backpropagate computes DJDY for the nodes reachable from roots that need
 // it, using acc for the tensor operations.  The caller must have filled in
-// each root's DJDY with the gradient of the loss with respect to that root,
-// and run ForwardEvaluate.
+// each root's DJDY with the gradient of the loss with respect to that root
+// (for example with acc.SparseCategoricalCrossEntropyLossGradient), and run
+// ForwardEvaluate.
 //
 // A node needs its gradient if it is Trainable, has RequiresGrad set, or has
 // an input that needs its gradient.  Other nodes' DJDY is left untouched.  In
 // particular, the gradient with respect to a Concrete input is skipped unless
 // requested, which saves a large matmul at the first layer of a network.
 func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
+	if err := Allocate(acc, roots); err != nil {
+		return err
+	}
 	order := TopologicalSort(roots)
 
 	// order has consumers before inputs, so walk it backward to see each
@@ -327,11 +391,14 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 		needsGrad[cur] = needs
 	}
 
-	// Gradients are accumulated into each node's DJDY, so clear out the values
-	// from the previous pass.  The roots' DJDY was filled in by the caller.
+	// The accelerator's gradient operations add into each input's DJDY (an
+	// input may feed several nodes), so clear out the values from the
+	// previous pass.  The roots' DJDY was filled in by the caller.
 	for _, cur := range order {
 		if needsGrad[cur] && !slices.Contains(roots, cur) {
-			clear(cur.DJDY.V)
+			if err := acc.Zero(cur.DJDY); err != nil {
+				return fmt.Errorf("while clearing gradient of value %d: %w", cur.ID, err)
+			}
 		}
 	}
 
@@ -342,104 +409,62 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 
 		// The nodes processed before us have filled up cur.DJDY with the full
 		// gradient of the loss with respect to the output of this node.
-
+		var err error
 		switch cur.Op {
 		case OpConcrete:
-			// Nothing to do --- this node has no inputs, so GradientOfLossWRTOutput
-			// is the correct gradient of the output with respect to the concrete
-			// value.
+			// Nothing to do --- this node has no inputs.
 
 		case OpAdd:
 			for _, inp := range cur.X {
-				if needsGrad[inp] {
-					addInto(inp.DJDY, cur.DJDY)
+				if err == nil && needsGrad[inp] {
+					err = acc.AddInto(inp.DJDY, cur.DJDY)
 				}
 			}
 
 		case OpReLU:
-			// Only one input: dj/dx = dj/dy * dy/dx
 			if x := cur.X[0]; needsGrad[x] {
-				for i := 0; i < len(x.Y.V); i++ {
-					x.DJDY.V[i] += cur.DJDY.V[i] * cur.DYDX[0].V[i]
-				}
+				err = acc.ReLUBackprop(x.Y, cur.DJDY, x.DJDY)
 			}
 
 		case OpDenseLayer:
 			// y = x * transpose(w) + b
-			w := cur.X[0]
-			x := cur.X[1]
-			b := cur.X[2]
-			djdw, djdx, djdb := cur.DJDX[0], cur.DJDX[1], cur.DJDX[2]
-
-			// There's no activation function folded into this node, so pass
-			// a nil activation gradient, which the accelerator treats as all
-			// ones.
-
+			w, x, b := cur.X[0], cur.X[1], cur.X[2]
 			if needsGrad[w] {
-				if err := acc.BackpropDjdw(x.Y, cur.DJDY, nil, djdw); err != nil {
-					return fmt.Errorf("while computing dense layer weight gradient: %w", err)
-				}
-				addInto(w.DJDY, djdw)
+				err = acc.BackpropDjdw(x.Y, cur.DJDY, w.DJDY)
 			}
-			if needsGrad[b] {
-				if err := acc.BackpropDjdb(cur.DJDY, nil, djdb); err != nil {
-					return fmt.Errorf("while computing dense layer bias gradient: %w", err)
-				}
-				addInto(b.DJDY, djdb)
+			if err == nil && needsGrad[b] {
+				err = acc.BackpropDjdb(cur.DJDY, b.DJDY)
 			}
-			if needsGrad[x] {
-				if err := acc.BackpropDjdx(cur.DJDY, nil, w.Y, djdx); err != nil {
-					return fmt.Errorf("while computing dense layer input gradient: %w", err)
-				}
-				addInto(x.DJDY, djdx)
+			if err == nil && needsGrad[x] {
+				err = acc.BackpropDjdx(cur.DJDY, w.Y, x.DJDY)
 			}
 
 		case OpConv2D:
-			w := cur.X[0]
-			x := cur.X[1]
-			b := cur.X[2]
-			djdw, djdx, djdb := cur.DJDX[0], cur.DJDX[1], cur.DJDX[2]
-
+			w, x, b := cur.X[0], cur.X[1], cur.X[2]
 			if needsGrad[w] {
-				if err := acc.Conv2DBackpropDjdw(x.Y, cur.DJDY, djdw, cur.Conv); err != nil {
-					return fmt.Errorf("while computing conv2d weight gradient: %w", err)
-				}
-				addInto(w.DJDY, djdw)
+				err = acc.Conv2DBackpropDjdw(x.Y, cur.DJDY, w.DJDY, cur.Conv)
 			}
-			if needsGrad[b] {
+			if err == nil && needsGrad[b] {
 				// The bias is added at every output pixel, so its gradient
-				// is the column sum of djdy viewed as (N*OH*OW, Cout).
-				cout := cur.DJDY.Shape[3]
-				djdy2 := array.AF32Reshape(cur.DJDY, len(cur.DJDY.V)/cout, cout)
-				if err := acc.BackpropDjdb(djdy2, nil, djdb); err != nil {
-					return fmt.Errorf("while computing conv2d bias gradient: %w", err)
-				}
-				addInto(b.DJDY, djdb)
+				// sums djdy over all of them.
+				err = acc.BackpropDjdb(cur.DJDY, b.DJDY)
 			}
-			if needsGrad[x] {
-				if err := acc.Conv2DBackpropDjdx(cur.DJDY, w.Y, djdx, cur.Conv); err != nil {
-					return fmt.Errorf("while computing conv2d input gradient: %w", err)
-				}
-				addInto(x.DJDY, djdx)
+			if err == nil && needsGrad[x] {
+				err = acc.Conv2DBackpropDjdx(cur.DJDY, w.Y, x.DJDY, cur.Conv)
 			}
 
 		case OpReshape:
 			if x := cur.X[0]; needsGrad[x] {
-				addInto(x.DJDY, cur.DJDY)
+				err = acc.AddInto(x.DJDY, cur.DJDY)
 			}
 
 		default:
-			return fmt.Errorf("unknown op %v", cur.Op)
+			err = fmt.Errorf("unknown op %v", cur.Op)
+		}
+		if err != nil {
+			return fmt.Errorf("while backpropagating through value %d (op %v): %w", cur.ID, cur.Op, err)
 		}
 	}
 
 	return nil
-}
-
-// addInto computes dst += src elementwise.
-func addInto(dst, src *array.AF32) {
-	d := dst.V[:len(src.V)]
-	for i, v := range src.V {
-		d[i] += v
-	}
 }

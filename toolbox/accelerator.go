@@ -3,81 +3,121 @@ package toolbox
 import (
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/conv"
+	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
-// Accelerator performs the heavy tensor math for training and evaluating
-// networks.
+// Tensor is a tensor stored by an Accelerator.  See tensor.Tensor.
+type Tensor = tensor.Tensor
+
+// Accelerator stores tensors and performs the heavy tensor math for training
+// and evaluating networks.
 //
 // Implementations:
 //   - simdops.Accelerator runs on the CPU, using SIMD when available.
 //   - wgpuops.Accelerator runs on the GPU via WebGPU.
 //
-// All tensors are passed in their natural layouts (the same layouts that
-// Dense uses); any rearrangement an implementation wants for speed, such as
-// transposing for contiguous inner loops, is its own business.
+// Tensors live in the accelerator's memory (for the GPU, in GPU buffers), and
+// only move to or from the host through Upload and Download.  A training step
+// therefore only needs to upload its input batch and labels; the weights,
+// activations, gradients, and optimizer state stay put.  Operations may run
+// asynchronously: an operation's effects are only guaranteed to be visible
+// to the host once a later Download returns.
 //
-// All methods return an error if the tensor shapes are inconsistent.
+// All tensors are in their natural row-major layouts, and all methods return
+// an error if the tensor shapes are inconsistent.  An operation's output must
+// not also be one of its inputs (wgpuops can't bind a buffer as both).
+//
+// Gradient methods (BackpropDjdw, ReLUBackprop, ...) add their result into
+// their output rather than overwriting it, since a value that feeds several
+// operations receives the sum of their gradient contributions.
 type Accelerator interface {
-	// Dense computes the linear part of a dense layer, a = x * transpose(w) + b:
+	// Alloc allocates a zero-filled tensor of the given shape.
+	Alloc(shape ...int) (Tensor, error)
+
+	// Free releases t's memory.  t must not be used afterward.
+	Free(t Tensor)
+
+	// Upload copies src from the host into dst, which must have the same
+	// shape.  src may be reused as soon as Upload returns.
+	Upload(dst Tensor, src *array.AF32) error
+
+	// Download copies src to the host, into dst, which must have the same
+	// shape.  It waits for all previously requested operations to finish.
+	Download(dst *array.AF32, src Tensor) error
+
+	// Zero sets every element of t to 0.
+	Zero(t Tensor) error
+
+	// Copy copies src into dst.  They must have the same number of elements,
+	// but may differ in shape (making Copy a reshape).
+	Copy(dst, src Tensor) error
+
+	// Add computes y = a + b elementwise.  All three must have the same
+	// shape.
+	Add(a, b, y Tensor) error
+
+	// AddInto computes dst += src elementwise.  They must have the same
+	// number of elements, but may differ in shape (as for Copy).
+	AddInto(dst, src Tensor) error
+
+	// ReLU computes y = max(x, 0) elementwise.  x and y must have the same
+	// shape.
+	ReLU(x, y Tensor) error
+
+	// ReLUBackprop adds the gradient of the loss with respect to the input
+	// of a ReLU into djdx:
 	//
-	//	a[k, i] = sum_j w[i, j] * x[k, j] + b[i]
+	//	djdx[i] += djdy[i] if x[i] > 0
+	//
+	// x, djdy, and djdx must have the same shape.
+	ReLUBackprop(x, djdy, djdx Tensor) error
+
+	// Dense computes the linear part of a dense layer, y = x * transpose(w) + b:
+	//
+	//	y[k, i] = sum_j w[i, j] * x[k, j] + b[i]
 	//
 	// Shapes:
 	//   - w: (OutputSize, InputSize)
 	//   - x: (BatchSize, InputSize)
 	//   - b: (OutputSize)
-	//   - a: (BatchSize, OutputSize), output
-	Dense(w, x, b, a *array.AF32) error
+	//   - y: (BatchSize, OutputSize), output
+	Dense(w, x, b, y Tensor) error
 
-	// ReLUActivation computes z = max(z, 0) elementwise, in place.  z may have
-	// any shape.
-	ReLUActivation(z *array.AF32) error
-
-	// ReLUActivationGradient computes the derivative of ReLU at z,
-	// elementwise:
+	// BackpropDjdw adds the gradient of the loss with respect to a dense
+	// layer's weights into djdw:
 	//
-	//	dadz[i] = 1 if z[i] > 0, else 0
-	//
-	// z may have any shape; dadz (output) must have the same shape.
-	ReLUActivationGradient(z, dadz *array.AF32) error
-
-	// BackpropDjdw computes the gradient of the loss with respect to a dense
-	// layer's weights:
-	//
-	//	djdw[i, j] = sum_k djda[k, i] * dadz[k, i] * x[k, j]
+	//	djdw[i, j] += sum_k djdy[k, i] * x[k, j]
 	//
 	// Shapes:
 	//   - x: (BatchSize, InputSize), the layer input
-	//   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
-	//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to
-	//     treat it as all ones
+	//   - djdy: (BatchSize, OutputSize), the gradient of the loss wrt y
 	//   - djdw: (OutputSize, InputSize), output
-	BackpropDjdw(x, djda, dadz, djdw *array.AF32) error
+	BackpropDjdw(x, djdy, djdw Tensor) error
 
-	// BackpropDjdb computes the gradient of the loss with respect to a dense
-	// layer's biases:
+	// BackpropDjdb adds the gradient of the loss with respect to a layer's
+	// biases into djdb.  djdy may have any rank; the bias is broadcast over
+	// all but its last dimension, which are summed over:
 	//
-	//	djdb[i] = sum_k djda[k, i] * dadz[k, i]
+	//	djdb[i] += sum_{k...} djdy[k..., i]
+	//
+	// This serves both dense layers, with djdy (BatchSize, OutputSize), and
+	// conv layers, with djdy (N, OH, OW, Cout).
 	//
 	// Shapes:
-	//   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
-	//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to
-	//     treat it as all ones
-	//   - djdb: (OutputSize) or (OutputSize, 1), output
-	BackpropDjdb(djda, dadz, djdb *array.AF32) error
+	//   - djdy: (..., OutputSize), the gradient of the loss wrt y
+	//   - djdb: (OutputSize), output
+	BackpropDjdb(djdy, djdb Tensor) error
 
-	// BackpropDjdx computes the gradient of the loss with respect to a dense
-	// layer's input:
+	// BackpropDjdx adds the gradient of the loss with respect to a dense
+	// layer's input into djdx:
 	//
-	//	djdx[k, j] = sum_i djda[k, i] * dadz[k, i] * w[i, j]
+	//	djdx[k, j] += sum_i djdy[k, i] * w[i, j]
 	//
 	// Shapes:
-	//   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
-	//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to
-	//     treat it as all ones
+	//   - djdy: (BatchSize, OutputSize), the gradient of the loss wrt y
 	//   - w: (OutputSize, InputSize), the layer weights
 	//   - djdx: (BatchSize, InputSize), output
-	BackpropDjdx(djda, dadz, w, djdx *array.AF32) error
+	BackpropDjdx(djdy, w, djdx Tensor) error
 
 	// Conv2D computes a 2D convolution (strictly, a cross-correlation, as is
 	// conventional) plus bias:
@@ -86,34 +126,31 @@ type Accelerator interface {
 	//	    x[n, oh*StrideH - PadH + kh, ow*StrideW - PadW + kw, ci]
 	//
 	// where out-of-bounds input pixels are zero.  See package conv for the
-	// layouts.
+	// layouts.  The bias gradient is BackpropDjdb.
 	//
 	// Shapes:
 	//   - w: (Cout, KH, KW, Cin)
 	//   - x: (N, H, W, Cin)
 	//   - b: (Cout)
 	//   - y: (N, OH, OW, Cout), output; see conv.Params.OutputSize
-	Conv2D(w, x, b, y *array.AF32, p conv.Params) error
+	Conv2D(w, x, b, y Tensor, p conv.Params) error
 
-	// Conv2DBackpropDjdw computes the gradient of the loss with respect to
-	// a convolution's weights:
+	// Conv2DBackpropDjdw adds the gradient of the loss with respect to a
+	// convolution's weights into djdw:
 	//
-	//	djdw[co, kh, kw, ci] = sum_{n, oh, ow} djdy[n, oh, ow, co] *
+	//	djdw[co, kh, kw, ci] += sum_{n, oh, ow} djdy[n, oh, ow, co] *
 	//	    x[n, oh*StrideH - PadH + kh, ow*StrideW - PadW + kw, ci]
-	//
-	// The bias gradient needs no separate method: it is BackpropDjdb on djdy
-	// reshaped to (N*OH*OW, Cout).
 	//
 	// Shapes:
 	//   - x: (N, H, W, Cin), the layer input
 	//   - djdy: (N, OH, OW, Cout), the gradient of the loss wrt y
 	//   - djdw: (Cout, KH, KW, Cin), output
-	Conv2DBackpropDjdw(x, djdy, djdw *array.AF32, p conv.Params) error
+	Conv2DBackpropDjdw(x, djdy, djdw Tensor, p conv.Params) error
 
-	// Conv2DBackpropDjdx computes the gradient of the loss with respect to
-	// a convolution's input:
+	// Conv2DBackpropDjdx adds the gradient of the loss with respect to a
+	// convolution's input into djdx:
 	//
-	//	djdx[n, ih, iw, ci] = sum over (kh, kw, co), and (oh, ow) such that
+	//	djdx[n, ih, iw, ci] += sum over (kh, kw, co), and (oh, ow) such that
 	//	    ih = oh*StrideH - PadH + kh and iw = ow*StrideW - PadW + kw, of
 	//	    djdy[n, oh, ow, co] * w[co, kh, kw, ci]
 	//
@@ -121,5 +158,26 @@ type Accelerator interface {
 	//   - djdy: (N, OH, OW, Cout), the gradient of the loss wrt y
 	//   - w: (Cout, KH, KW, Cin), the layer weights
 	//   - djdx: (N, H, W, Cin), output
-	Conv2DBackpropDjdx(djdy, w, djdx *array.AF32, p conv.Params) error
+	Conv2DBackpropDjdx(djdy, w, djdx Tensor, p conv.Params) error
+
+	// SparseCategoricalCrossEntropyLossGradient computes (overwriting, not
+	// adding into djda) the gradient of the mean sparse categorical
+	// cross-entropy loss with respect to the logits a.  See the host-side
+	// SparseCategoricalCrossEntropyLossGradient for the definition.
+	//
+	// Shapes:
+	//   - y: (BatchSize), the class labels, as float32 integers
+	//   - a: (BatchSize, NumClasses), the logits
+	//   - djda: (BatchSize, NumClasses), output
+	SparseCategoricalCrossEntropyLossGradient(y, a, djda Tensor) error
+
+	// AdamUpdate applies one step of the Adam optimizer to the parameter p,
+	// given its gradient g and moment estimates m and v (all the same shape):
+	//
+	//	m = beta1*m + (1-beta1)*g
+	//	v = beta2*v + (1-beta2)*g*g
+	//	p -= alphaT * m / (sqrt(v) + epsilon)
+	//
+	// alphaT is the step size with the bias corrections folded in.
+	AdamUpdate(p, g, m, v Tensor, alphaT, beta1, beta2, epsilon float32) error
 }

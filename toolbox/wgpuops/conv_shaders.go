@@ -137,7 +137,8 @@ fn main(
 //	partial[s, o, k] = sum over m in split s of djdy[m, o] * patch(m, k)
 //
 // The splits are laid out along the x dimension of the grid: wid.x = s *
-// tilesX + (k tile).  colDot2WGSL then reduces partial over s; see split.go.
+// tilesX + (k tile).  colSumAccumulateWGSL then adds partial, summed over s,
+// into djdw; see split.go.
 const conv2dDjdwWGSL = convParamsWGSL + convPatchWGSL + `
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(1) var<storage, read> djdy: array<f32>;
@@ -201,7 +202,7 @@ fn main(
 }
 `
 
-// conv2dDjdxWGSL computes djdx(P, Cin) = gathered(P, R) * wr(R, Cin).
+// conv2dDjdxWGSL computes djdx(P, Cin) += gathered(P, R) * wr(R, Cin).
 // Workgroup (wx, wy) computes djdx[16*wy .. 16*wy+16, 16*wx .. 16*wx+16].  See
 // djdxWGSL.
 //
@@ -296,7 +297,7 @@ fn main(
     let p = ty * 16u + lid.y;
     let ci = wid.x * 16u + lid.x;
     if (p < P && ci < C) {
-        djdx[p * C + ci] = acc;
+        djdx[p * C + ci] = djdx[p * C + ci] + acc;
     }
 }
 `

@@ -1,17 +1,32 @@
 // Package wgpuops implements tensor operations on the GPU using WebGPU
 // (github.com/gogpu/wgpu).
 //
-// The current implementations are "eager": every call uploads its inputs to
-// freshly-allocated GPU buffers, runs the kernel(s), and immediately reads the
-// results back to the CPU.
+// Tensors live in GPU storage buffers.  Operations are recorded into a
+// pending command encoder rather than run immediately; the encoder is
+// submitted when the host needs to see results (Download), or must not race
+// ahead of queued work (Upload, AdamUpdate).  So a typical training step is
+// a handful of submissions, and the GPU and host only synchronize when the
+// host downloads something.
+//
+// The per-operation GPU objects (uniform params buffers, bind groups, and
+// scratch buffers) are cached by the tensors and parameters they were made
+// for.  A graph of fixed-shape tensors evaluated repeatedly, as in training,
+// therefore allocates nothing after its first step.
 package wgpuops
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 	"unsafe"
 
+	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/tensor"
 	"github.com/gogpu/gputypes"
 	"github.com/gogpu/wgpu"
 )
@@ -20,10 +35,12 @@ import (
 // staging buffer to become mappable.
 const readbackTimeout = 30 * time.Second
 
-// Accelerator holds an initialized WebGPU device and queue, plus the compiled
-// compute pipelines for each supported operation.
+// Accelerator holds an initialized WebGPU device and queue, the compiled
+// compute pipelines for each supported operation, and the tensors allocated
+// on it.
 //
-// An Accelerator must be released with Close when no longer needed.
+// An Accelerator must be released with Close when no longer needed.  It is
+// not safe for concurrent use.
 type Accelerator struct {
 	instance *wgpu.Instance
 	adapter  *wgpu.Adapter
@@ -31,23 +48,67 @@ type Accelerator struct {
 	queue    *wgpu.Queue
 	limits   gputypes.Limits
 
-	dense    *kernel
-	djdw     *kernel
-	djdx     *kernel
-	colDot2  *kernel
-	colSum   *kernel
-	relu     *kernel
-	reluGrad *kernel
+	dense            *kernel
+	djdw             *kernel
+	djdx             *kernel
+	colSumAccumulate *kernel
+	colSumPartial    *kernel
+	conv2d           *kernel
+	conv2dDjdw       *kernel
+	conv2dDjdx       *kernel
+	add              *kernel
+	addInto          *kernel
+	relu             *kernel
+	reluBackprop     *kernel
+	crossEntropyGrad *kernel
+	adam             *kernel
 
-	conv2d     *kernel
-	conv2dDjdw *kernel
-	conv2dDjdx *kernel
+	// nextID numbers buffers, for cache keys.  IDs are never reused.
+	nextID uint64
 
-	// placeholder is a small buffer bound to kernel inputs that are unused
-	// for a particular call (e.g. a nil dadz), since every binding in a bind
-	// group must be filled.
-	placeholder *wgpu.Buffer
+	// tensors holds every live tensor, by buffer ID.
+	tensors map[uint64]*gpuTensor
+
+	// enc is the pending command encoder, or nil if nothing is pending.
+	enc *wgpu.CommandEncoder
+
+	// cache holds per-operation GPU objects, by a key naming the kernel,
+	// buffer IDs, and params they were made for.  idKeys indexes the keys
+	// by the buffer IDs they mention, so that freeing a buffer can evict
+	// the entries that refer to it.
+	cache  map[string]*cacheEntry
+	idKeys map[uint64][]string
 }
+
+// buffer is a GPU buffer of float32s with a unique ID.
+type buffer struct {
+	id  uint64
+	buf *wgpu.Buffer
+	n   int // number of float32s
+}
+
+// gpuTensor is the tensor.Tensor implementation for Accelerator.
+type gpuTensor struct {
+	acc   *Accelerator
+	shape []int
+	b     *buffer // nil once freed
+}
+
+func (t *gpuTensor) Shape() []int { return t.shape }
+
+// cacheEntry holds GPU objects cached for one operation.
+type cacheEntry struct {
+	bg      *wgpu.BindGroup
+	params  *wgpu.Buffer
+	scratch *buffer
+
+	// ids are the buffers the entry is indexed under in idKeys.
+	ids []uint64
+}
+
+// ErrNoAdapter is returned (wrapped) by NewAccelerator when no suitable GPU
+// adapter is available, as opposed to a failure to set one up.
+var ErrNoAdapter = errors.New("no wgpu adapter available")
 
 // Options configures NewAccelerator.
 type Options struct {
@@ -64,7 +125,11 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		opts = &Options{}
 	}
 
-	acc := &Accelerator{}
+	acc := &Accelerator{
+		tensors: map[uint64]*gpuTensor{},
+		cache:   map[string]*cacheEntry{},
+		idKeys:  map[uint64][]string{},
+	}
 	defer func() {
 		if retErr != nil {
 			acc.Close()
@@ -78,7 +143,7 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	}
 	acc.adapter, err = acc.instance.RequestAdapter(opts.Adapter)
 	if err != nil {
-		return nil, fmt.Errorf("while requesting wgpu adapter: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrNoAdapter, err)
 	}
 	acc.device, err = acc.adapter.RequestDevice(nil)
 	if err != nil {
@@ -91,58 +156,42 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	rw := gputypes.BufferBindingTypeStorage
 	uni := gputypes.BufferBindingTypeUniform
 
-	acc.dense, err = newKernel(acc.device, "dense", denseWGSL, ro, ro, ro, rw, uni)
-	if err != nil {
-		return nil, err
-	}
-	acc.djdw, err = newKernel(acc.device, "djdw", djdwWGSL, ro, ro, ro, rw, uni)
-	if err != nil {
-		return nil, err
-	}
-	acc.djdx, err = newKernel(acc.device, "djdx", djdxWGSL, ro, ro, ro, rw, uni)
-	if err != nil {
-		return nil, err
-	}
-	acc.colDot2, err = newKernel(acc.device, "col-dot2", colDot2WGSL, ro, ro, rw, uni)
-	if err != nil {
-		return nil, err
-	}
-	acc.colSum, err = newKernel(acc.device, "col-sum-partial", colSumPartialWGSL, ro, ro, rw, uni)
-	if err != nil {
-		return nil, err
-	}
-	acc.relu, err = newKernel(acc.device, "relu", reluWGSL, rw, uni)
-	if err != nil {
-		return nil, err
-	}
-	acc.reluGrad, err = newKernel(acc.device, "relu-grad", reluGradWGSL, ro, rw, uni)
-	if err != nil {
-		return nil, err
-	}
-
-	acc.conv2d, err = newKernel(acc.device, "conv2d", conv2dWGSL, ro, ro, ro, rw, uni)
-	if err != nil {
-		return nil, err
-	}
-	acc.conv2dDjdw, err = newKernel(acc.device, "conv2d-djdw", conv2dDjdwWGSL, ro, ro, rw, uni)
-	if err != nil {
-		return nil, err
-	}
-	acc.conv2dDjdx, err = newKernel(acc.device, "conv2d-djdx", conv2dDjdxWGSL, ro, ro, rw, uni)
-	if err != nil {
-		return nil, err
-	}
-
-	acc.placeholder, err = acc.device.CreateBuffer(&wgpu.BufferDescriptor{
-		Label: "placeholder",
-		Size:  16,
-		Usage: wgpu.BufferUsageStorage,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("while creating placeholder buffer: %w", err)
+	for _, k := range []struct {
+		dst      **kernel
+		label    string
+		wgsl     string
+		bindings []gputypes.BufferBindingType
+	}{
+		{&acc.dense, "dense", denseWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.djdw, "djdw", djdwWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.djdx, "djdx", djdxWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.colSumAccumulate, "col-sum-accumulate", colSumAccumulateWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
+		{&acc.colSumPartial, "col-sum-partial", colSumPartialWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
+		{&acc.conv2d, "conv2d", conv2dWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.conv2dDjdw, "conv2d-djdw", conv2dDjdwWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.conv2dDjdx, "conv2d-djdx", conv2dDjdxWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.add, "add", addWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.addInto, "add-into", addIntoWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
+		{&acc.relu, "relu", reluWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
+		{&acc.reluBackprop, "relu-backprop", reluBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.crossEntropyGrad, "cross-entropy-grad", crossEntropyGradWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.adam, "adam", adamWGSL, []gputypes.BufferBindingType{ro, rw, rw, rw, uni}},
+	} {
+		*k.dst, err = newKernel(acc.device, k.label, k.wgsl, k.bindings...)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return acc, nil
+}
+
+func (acc *Accelerator) kernels() []*kernel {
+	return []*kernel{
+		acc.dense, acc.djdw, acc.djdx, acc.colSumAccumulate, acc.colSumPartial,
+		acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx, acc.add, acc.addInto,
+		acc.relu, acc.reluBackprop, acc.crossEntropyGrad, acc.adam,
+	}
 }
 
 // AdapterInfo describes the adapter the Accelerator is running on.
@@ -150,20 +199,32 @@ func (acc *Accelerator) AdapterInfo() gputypes.AdapterInfo {
 	return acc.adapter.Info()
 }
 
-// Close releases all GPU resources held by the Accelerator.
+// Close releases all GPU resources held by the Accelerator, including all of
+// its tensors.
 func (acc *Accelerator) Close() {
-	if acc.placeholder != nil {
-		acc.placeholder.Release()
-		acc.placeholder = nil
+	if acc.device != nil {
+		// Let in-flight work finish before releasing what it uses.
+		_ = acc.flush()
+		_ = acc.device.WaitIdle()
 	}
-	for _, k := range []*kernel{acc.relu, acc.reluGrad, acc.colDot2, acc.colSum, acc.dense, acc.djdw, acc.djdx, acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx} {
+	for key, e := range acc.cache {
+		e.release()
+		delete(acc.cache, key)
+	}
+	clear(acc.idKeys)
+	for id, t := range acc.tensors {
+		t.b.buf.Release()
+		t.b = nil
+		delete(acc.tensors, id)
+	}
+	for _, k := range acc.kernels() {
 		if k != nil {
 			k.release()
 		}
 	}
-	acc.relu, acc.reluGrad, acc.colDot2, acc.colSum = nil, nil, nil, nil
-	acc.dense, acc.djdw, acc.djdx = nil, nil, nil
-	acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx = nil, nil, nil
+	acc.dense, acc.djdw, acc.djdx, acc.colSumAccumulate, acc.colSumPartial = nil, nil, nil, nil, nil
+	acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx, acc.add, acc.addInto = nil, nil, nil, nil, nil
+	acc.relu, acc.reluBackprop, acc.crossEntropyGrad, acc.adam = nil, nil, nil, nil
 	if acc.device != nil {
 		acc.device.Release()
 		acc.device = nil
@@ -179,22 +240,348 @@ func (acc *Accelerator) Close() {
 	}
 }
 
-// submit records commands with record, then submits them to the queue.
-func (acc *Accelerator) submit(record func(enc *wgpu.CommandEncoder) error) error {
-	enc, err := acc.device.CreateCommandEncoder(nil)
-	if err != nil {
-		return fmt.Errorf("while creating command encoder: %w", err)
+// newBuffer creates a storage buffer of n float32s.  Small and empty buffers
+// get at least 16 bytes, since empty buffers can't be bound.
+func (acc *Accelerator) newBuffer(label string, n int, usage gputypes.BufferUsage) (*buffer, error) {
+	if err := acc.checkBindingSize(label, n); err != nil {
+		return nil, err
 	}
-	if err := record(enc); err != nil {
-		enc.DiscardEncoding()
+	b, err := acc.device.CreateBuffer(&wgpu.BufferDescriptor{
+		Label: label,
+		Size:  uint64(max(n, 4)) * 4,
+		Usage: usage,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("while creating %s buffer: %w", label, err)
+	}
+	acc.nextID++
+	return &buffer{id: acc.nextID, buf: b, n: n}, nil
+}
+
+// Alloc allocates a zero-filled tensor.
+func (acc *Accelerator) Alloc(shape ...int) (tensor.Tensor, error) {
+	if err := tensor.CheckValidShape(shape); err != nil {
+		return nil, err
+	}
+	b, err := acc.newBuffer("tensor", tensor.Size(shape), wgpu.BufferUsageStorage|wgpu.BufferUsageCopySrc|wgpu.BufferUsageCopyDst)
+	if err != nil {
+		return nil, err
+	}
+	// WebGPU zero-initializes buffers, but clear it explicitly rather than
+	// depend on every backend getting that right.
+	enc, err := acc.encoder()
+	if err != nil {
+		b.buf.Release()
+		return nil, err
+	}
+	enc.ClearBuffer(b.buf, 0, b.buf.Size())
+
+	t := &gpuTensor{acc: acc, shape: append([]int(nil), shape...), b: b}
+	acc.tensors[b.id] = t
+	return t, nil
+}
+
+// Free releases t's buffer.  It waits for the GPU to go idle first, so that
+// no queued operation still uses the buffer; it is meant for occasional
+// cleanup, not for use inside a training loop.
+func (acc *Accelerator) Free(t tensor.Tensor) {
+	gt, ok := t.(*gpuTensor)
+	if !ok || gt == nil || gt.acc != acc || gt.b == nil {
+		return
+	}
+	_ = acc.sync()
+	acc.evict(gt.b.id)
+	gt.b.buf.Release()
+	delete(acc.tensors, gt.b.id)
+	gt.b = nil
+}
+
+// Upload copies src into dst.
+func (acc *Accelerator) Upload(dst tensor.Tensor, src *array.AF32) error {
+	d, err := acc.buffer("dst", dst)
+	if err != nil {
 		return err
 	}
+	if err := array.CheckShape("src", src, dst.Shape()...); err != nil {
+		return err
+	}
+	if len(src.V) == 0 {
+		return nil
+	}
+	// Queue writes take effect before any commands submitted after them, so
+	// submit the pending commands first: they must see dst's old contents.
+	if err := acc.flush(); err != nil {
+		return err
+	}
+	if err := acc.queue.WriteBuffer(d.buf, 0, f32Bytes(src.V)); err != nil {
+		return fmt.Errorf("while writing dst buffer: %w", err)
+	}
+	return nil
+}
+
+// Download copies src into dst, waiting for queued operations to finish.
+func (acc *Accelerator) Download(dst *array.AF32, src tensor.Tensor) error {
+	s, err := acc.buffer("src", src)
+	if err != nil {
+		return err
+	}
+	if err := array.CheckShape("dst", dst, src.Shape()...); err != nil {
+		return err
+	}
+	if len(dst.V) == 0 {
+		return nil
+	}
+	size := uint64(len(dst.V)) * 4
+	staging, err := acc.device.CreateBuffer(&wgpu.BufferDescriptor{
+		Label: "download staging",
+		Size:  size,
+		Usage: wgpu.BufferUsageMapRead | wgpu.BufferUsageCopyDst,
+	})
+	if err != nil {
+		return fmt.Errorf("while creating staging buffer: %w", err)
+	}
+	defer staging.Release()
+
+	enc, err := acc.encoder()
+	if err != nil {
+		return err
+	}
+	enc.CopyBufferToBuffer(s.buf, 0, staging, 0, size)
+	if err := acc.flush(); err != nil {
+		return err
+	}
+	return readback(staging, dst.V)
+}
+
+// buffer returns the buffer of t, which must be a live tensor of acc.
+func (acc *Accelerator) buffer(name string, t tensor.Tensor) (*buffer, error) {
+	gt, ok := t.(*gpuTensor)
+	if !ok || gt == nil {
+		return nil, fmt.Errorf("%s (%T) was not allocated by a wgpuops.Accelerator", name, t)
+	}
+	if gt.acc != acc {
+		return nil, fmt.Errorf("%s was allocated by a different wgpuops.Accelerator", name)
+	}
+	if gt.b == nil {
+		return nil, fmt.Errorf("%s has been freed", name)
+	}
+	return gt.b, nil
+}
+
+// buffers is buffer for several tensors at once; names and ts are parallel.
+func (acc *Accelerator) buffers(names []string, ts ...tensor.Tensor) ([]*buffer, error) {
+	out := make([]*buffer, len(ts))
+	for i, t := range ts {
+		b, err := acc.buffer(names[i], t)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = b
+	}
+	return out, nil
+}
+
+// encoder returns the pending command encoder, creating it if needed.
+func (acc *Accelerator) encoder() (*wgpu.CommandEncoder, error) {
+	if acc.enc == nil {
+		enc, err := acc.device.CreateCommandEncoder(nil)
+		if err != nil {
+			return nil, fmt.Errorf("while creating command encoder: %w", err)
+		}
+		acc.enc = enc
+	}
+	return acc.enc, nil
+}
+
+// flush submits the pending commands, if any, without waiting for them.
+func (acc *Accelerator) flush() error {
+	if acc.enc == nil {
+		return nil
+	}
+	enc := acc.enc
+	acc.enc = nil
 	cmd, err := enc.Finish()
 	if err != nil {
 		return fmt.Errorf("while finishing command encoder: %w", err)
 	}
 	if _, err := acc.queue.Submit(cmd); err != nil {
 		return fmt.Errorf("while submitting commands: %w", err)
+	}
+	return nil
+}
+
+// sync submits the pending commands and waits for the GPU to go idle.
+func (acc *Accelerator) sync() error {
+	if err := acc.flush(); err != nil {
+		return err
+	}
+	if err := acc.device.WaitIdle(); err != nil {
+		return fmt.Errorf("while waiting for GPU: %w", err)
+	}
+	return nil
+}
+
+// discard abandons the pending commands after an error while recording.
+func (acc *Accelerator) discard() {
+	if acc.enc != nil {
+		acc.enc.DiscardEncoding()
+		acc.enc = nil
+	}
+}
+
+// cacheKey names an operation's GPU objects: the kernel (or other label),
+// the buffers it binds, and its params.
+func cacheKey(label string, bufs []*buffer, params []uint32) string {
+	var sb strings.Builder
+	sb.WriteString(label)
+	sb.WriteString(" b")
+	for _, b := range bufs {
+		sb.WriteByte(' ')
+		sb.WriteString(strconv.FormatUint(b.id, 10))
+	}
+	sb.WriteString(" p")
+	for _, p := range params {
+		sb.WriteByte(' ')
+		sb.WriteString(strconv.FormatUint(uint64(p), 10))
+	}
+	return sb.String()
+}
+
+// addCache records a cache entry under key, indexed by the buffers it
+// refers to.
+func (acc *Accelerator) addCache(key string, bufs []*buffer, e *cacheEntry) {
+	acc.cache[key] = e
+	for _, b := range bufs {
+		if !slices.Contains(e.ids, b.id) {
+			e.ids = append(e.ids, b.id)
+			acc.idKeys[b.id] = append(acc.idKeys[b.id], key)
+		}
+	}
+}
+
+// evict releases the cache entries that refer to buffer id, and, through
+// their scratch buffers, the entries that refer to those.  The caller must
+// ensure the GPU no longer uses them.
+func (acc *Accelerator) evict(id uint64) {
+	keys := acc.idKeys[id]
+	delete(acc.idKeys, id)
+	for _, key := range keys {
+		e, ok := acc.cache[key]
+		if !ok {
+			continue
+		}
+		delete(acc.cache, key)
+		e.release()
+		// Unindex the entry from the other buffers it refers to.
+		for _, other := range e.ids {
+			if other == id {
+				continue
+			}
+			acc.idKeys[other] = slices.DeleteFunc(acc.idKeys[other], func(k string) bool { return k == key })
+			if len(acc.idKeys[other]) == 0 {
+				delete(acc.idKeys, other)
+			}
+		}
+		if e.scratch != nil {
+			acc.evict(e.scratch.id)
+		}
+	}
+}
+
+func (e *cacheEntry) release() {
+	if e.bg != nil {
+		e.bg.Release()
+	}
+	if e.params != nil {
+		e.params.Release()
+	}
+	if e.scratch != nil {
+		e.scratch.buf.Release()
+	}
+}
+
+// scratch returns a scratch buffer of n float32s, cached under key (which
+// should name the operation and buffers it is for, as from cacheKey) and
+// evicted along with any of refs.
+func (acc *Accelerator) scratch(key string, refs []*buffer, n int) (*buffer, error) {
+	key = "scratch " + key
+	if e, ok := acc.cache[key]; ok {
+		return e.scratch, nil
+	}
+	b, err := acc.newBuffer(key, n, wgpu.BufferUsageStorage)
+	if err != nil {
+		return nil, err
+	}
+	acc.addCache(key, refs, &cacheEntry{scratch: b})
+	return b, nil
+}
+
+// run records a dispatch of k over grid g, with bufs bound in order and then
+// a uniform buffer holding params.
+//
+// The bind group and params buffer are cached.  If dynamic is false, params
+// are part of the cache key.  If dynamic is true, they aren't, and the
+// params buffer is rewritten on every call; since a queue write takes effect
+// before any unsubmitted commands, that requires submitting the pending
+// commands first, so it is for params that change on every call (like
+// Adam's step size).
+func (acc *Accelerator) run(k *kernel, g grid, bufs []*buffer, params []uint32, dynamic bool) error {
+	if err := k.checkAliasing(bufs); err != nil {
+		return err
+	}
+
+	// Uniform buffers are padded to a multiple of 16 bytes, as is each
+	// kernel's Params struct.
+	data := make([]uint32, max(ceilDiv(len(params), 4), 1)*4)
+	copy(data, params)
+
+	key := cacheKey(k.label, bufs, data)
+	if dynamic {
+		key = cacheKey(k.label+" dynamic", bufs, nil)
+	}
+	e, ok := acc.cache[key]
+	if !ok {
+		pb, err := acc.device.CreateBuffer(&wgpu.BufferDescriptor{
+			Label: k.label + " params",
+			Size:  uint64(len(data)) * 4,
+			Usage: wgpu.BufferUsageUniform | wgpu.BufferUsageCopyDst,
+		})
+		if err != nil {
+			return fmt.Errorf("while creating %s params buffer: %w", k.label, err)
+		}
+		// No command using pb has been recorded yet, so this write needs no
+		// flush.
+		if err := acc.queue.WriteBuffer(pb, 0, u32Bytes(data)); err != nil {
+			pb.Release()
+			return fmt.Errorf("while writing %s params buffer: %w", k.label, err)
+		}
+		bindings := make([]*wgpu.Buffer, 0, len(bufs)+1)
+		for _, b := range bufs {
+			bindings = append(bindings, b.buf)
+		}
+		bg, err := k.bindGroup(acc.device, append(bindings, pb)...)
+		if err != nil {
+			pb.Release()
+			return err
+		}
+		e = &cacheEntry{bg: bg, params: pb}
+		acc.addCache(key, bufs, e)
+	} else if dynamic {
+		if err := acc.flush(); err != nil {
+			return err
+		}
+		if err := acc.queue.WriteBuffer(e.params, 0, u32Bytes(data)); err != nil {
+			return fmt.Errorf("while writing %s params buffer: %w", k.label, err)
+		}
+	}
+
+	enc, err := acc.encoder()
+	if err != nil {
+		return err
+	}
+	if err := dispatch(enc, k, e.bg, g); err != nil {
+		acc.discard()
+		return err
 	}
 	return nil
 }
@@ -217,6 +604,12 @@ func (acc *Accelerator) tiledGrid(label string, wgX, wgY int) (grid, error) {
 		return grid{}, fmt.Errorf("%s dispatch of %dx%dx%d workgroups exceeds device limit of %d per dimension", label, wgX, wgY, wgZ, maxWG)
 	}
 	return grid{uint32(wgX), uint32(wgY), uint32(wgZ)}, nil
+}
+
+// elementwiseGrid returns the grid for an elementwise kernel over n
+// elements; the kernels grid-stride over anything beyond it.
+func elementwiseGrid(n int) grid {
+	return grid{uint32(min(ceilDiv(n, elementwiseWorkgroupSize), elementwiseMaxWorkgroups)), 1, 1}
 }
 
 func dispatch(enc *wgpu.CommandEncoder, k *kernel, bg *wgpu.BindGroup, g grid) error {
@@ -259,6 +652,7 @@ func readback(staging *wgpu.Buffer, dst []float32) error {
 // sequentially from 0.
 type kernel struct {
 	label    string
+	bindings []gputypes.BufferBindingType
 	shader   *wgpu.ShaderModule
 	bgl      *wgpu.BindGroupLayout
 	layout   *wgpu.PipelineLayout
@@ -266,7 +660,7 @@ type kernel struct {
 }
 
 func newKernel(device *wgpu.Device, label, wgsl string, bindings ...gputypes.BufferBindingType) (_ *kernel, retErr error) {
-	k := &kernel{label: label}
+	k := &kernel{label: label, bindings: bindings}
 	defer func() {
 		if retErr != nil {
 			k.release()
@@ -319,6 +713,22 @@ func newKernel(device *wgpu.Device, label, wgsl string, bindings ...gputypes.Buf
 	return k, nil
 }
 
+// checkAliasing verifies that no buffer bound read-write in bufs is also
+// bound elsewhere, which WebGPU forbids within a dispatch.
+func (k *kernel) checkAliasing(bufs []*buffer) error {
+	for i, b := range bufs {
+		if k.bindings[i] != gputypes.BufferBindingTypeStorage {
+			continue
+		}
+		for j, other := range bufs {
+			if j != i && other.id == b.id {
+				return fmt.Errorf("%s: output tensor (binding %d) must not also be an input (binding %d)", k.label, i, j)
+			}
+		}
+	}
+	return nil
+}
+
 // bindGroup binds buffers (in binding order) to the kernel's layout.
 func (k *kernel) bindGroup(device *wgpu.Device, buffers ...*wgpu.Buffer) (*wgpu.BindGroup, error) {
 	entries := make([]wgpu.BindGroupEntry, len(buffers))
@@ -355,68 +765,21 @@ func (k *kernel) release() {
 	}
 }
 
-// bufferList tracks buffers created during a single operation so they can be
-// released together.
-type bufferList []*wgpu.Buffer
-
-func (l *bufferList) release() {
-	for _, b := range *l {
-		b.Release()
+// checkBindingSize verifies that a tensor of n float32s fits in a single
+// storage buffer binding, and that it can be indexed with u32 in the shaders.
+func (acc *Accelerator) checkBindingSize(name string, n int) error {
+	if uint64(n)*4 > acc.limits.MaxStorageBufferBindingSize {
+		return fmt.Errorf("%s is %d bytes, exceeding device max storage buffer binding size of %d", name, uint64(n)*4, acc.limits.MaxStorageBufferBindingSize)
 	}
-	*l = nil
-}
-
-func (l *bufferList) create(acc *Accelerator, label string, size uint64, usage gputypes.BufferUsage) (*wgpu.Buffer, error) {
-	b, err := acc.device.CreateBuffer(&wgpu.BufferDescriptor{
-		Label: label,
-		Size:  size,
-		Usage: usage,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("while creating %s buffer: %w", label, err)
+	// Leave headroom for the grid-stride loops' i + stride.
+	if uint64(n) > math.MaxUint32-elementwiseMaxWorkgroups*elementwiseWorkgroupSize {
+		return fmt.Errorf("%s has %d elements, too many to index with u32", name, n)
 	}
-	*l = append(*l, b)
-	return b, nil
-}
-
-// upload creates a storage buffer holding data.  extraUsage is OR'd into the
-// buffer's usage flags.
-func (l *bufferList) upload(acc *Accelerator, label string, data []float32, extraUsage gputypes.BufferUsage) (*wgpu.Buffer, error) {
-	b, err := l.create(acc, label, uint64(len(data))*4, wgpu.BufferUsageStorage|wgpu.BufferUsageCopyDst|extraUsage)
-	if err != nil {
-		return nil, err
-	}
-	if err := acc.queue.WriteBuffer(b, 0, f32Bytes(data)); err != nil {
-		return nil, fmt.Errorf("while writing %s buffer: %w", label, err)
-	}
-	return b, nil
-}
-
-// params creates a uniform buffer holding u32 values, in the order they are
-// declared in the kernel's Params struct.  The buffer is zero-padded to a
-// multiple of 16 bytes, so the struct should be too.
-func (l *bufferList) params(acc *Accelerator, vals ...uint32) (*wgpu.Buffer, error) {
-	data := make([]uint32, max(ceilDiv(len(vals), 4), 1)*4)
-	copy(data, vals)
-	b, err := l.create(acc, "params", uint64(len(data))*4, wgpu.BufferUsageUniform|wgpu.BufferUsageCopyDst)
-	if err != nil {
-		return nil, err
-	}
-	if err := acc.queue.WriteBuffer(b, 0, u32Bytes(data)); err != nil {
-		return nil, fmt.Errorf("while writing params buffer: %w", err)
-	}
-	return b, nil
+	return nil
 }
 
 func ceilDiv(a, b int) int {
 	return (a + b - 1) / b
-}
-
-func nonEmpty(s []float32) []float32 {
-	if len(s) == 0 {
-		return []float32{0}
-	}
-	return s
 }
 
 // f32Bytes reinterprets s as bytes.  WebGPU buffers are little-endian, as are

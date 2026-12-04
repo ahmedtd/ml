@@ -12,8 +12,7 @@ package conv
 
 import (
 	"fmt"
-
-	"github.com/ahmedtd/ml/toolbox/array"
+	"slices"
 )
 
 // Params configures a 2D convolution.
@@ -64,29 +63,32 @@ type Geometry struct {
 	OH, OW       int // output
 }
 
-// NewGeometry validates the input-shaped tensor x (N, H, W, Cin) and the
-// weight-shaped tensor w (Cout, KH, KW, Cin) against p, and returns the
+// NewGeometry validates an input-shaped tensor shape x (N, H, W, Cin) and a
+// weight-shaped tensor shape w (Cout, KH, KW, Cin) against p, and returns the
 // resulting geometry.  xName and wName are used in error messages.
-func NewGeometry(xName string, x *array.AF32, wName string, w *array.AF32, p Params) (Geometry, error) {
+func NewGeometry(xName string, x []int, wName string, w []int, p Params) (Geometry, error) {
 	if p.StrideH < 1 || p.StrideW < 1 {
 		return Geometry{}, fmt.Errorf("conv strides must be >= 1, got (%d, %d)", p.StrideH, p.StrideW)
 	}
 	if p.PadH < 0 || p.PadW < 0 {
 		return Geometry{}, fmt.Errorf("conv padding must be >= 0, got (%d, %d)", p.PadH, p.PadW)
 	}
-	if err := array.CheckRank(xName, x, 4); err != nil {
-		return Geometry{}, err
+	if len(x) != 4 {
+		return Geometry{}, fmt.Errorf("%s must be rank 4 (N, H, W, C), got shape %v", xName, x)
 	}
-	if err := array.CheckRank(wName, w, 4); err != nil {
-		return Geometry{}, err
+	if len(w) != 4 {
+		return Geometry{}, fmt.Errorf("%s must be rank 4 (Cout, KH, KW, Cin), got shape %v", wName, w)
+	}
+	if slices.Min(x) < 0 || slices.Min(w) < 0 {
+		return Geometry{}, fmt.Errorf("%s %v and %s %v must not have negative dimensions", xName, x, wName, w)
 	}
 	g := Geometry{
 		Params: p,
-		N:      x.Shape[0], H: x.Shape[1], W: x.Shape[2], Cin: x.Shape[3],
-		Cout: w.Shape[0], KH: w.Shape[1], KW: w.Shape[2],
+		N:      x[0], H: x[1], W: x[2], Cin: x[3],
+		Cout: w[0], KH: w[1], KW: w[2],
 	}
-	if w.Shape[3] != g.Cin {
-		return Geometry{}, fmt.Errorf("%s has shape %v, but %s has %d input channels", wName, w.Shape, xName, g.Cin)
+	if w[3] != g.Cin {
+		return Geometry{}, fmt.Errorf("%s has shape %v, but %s has %d input channels", wName, w, xName, g.Cin)
 	}
 	g.OH, g.OW = p.OutputSize(g.H, g.W, g.KH, g.KW)
 	if g.OH < 1 || g.OW < 1 {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/conv"
+	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
 // TestConvGradients checks Backpropagate through a small convolutional
@@ -35,13 +36,13 @@ func TestConvGradients(t *testing.T) {
 			out, wd, bd := DenseLayer(16, 5, Reshape(z2, n, 16), r)
 			// Nonzero biases, so their effect on the ReLU is exercised.
 			for _, b := range []*Value{b1, b2} {
-				for i := range b.Y.V {
-					b.Y.V[i] = r.Float32()*2 - 1
+				for i := range b.Init.V {
+					b.Init.V[i] = r.Float32()*2 - 1
 				}
 			}
 			roots := []*Value{out}
 
-			c := make([]float32, len(out.Y.V))
+			c := make([]float32, tensor.Size(out.Shape))
 			for i := range c {
 				c[i] = r.Float32()*2 - 1
 			}
@@ -50,14 +51,14 @@ func TestConvGradients(t *testing.T) {
 					t.Fatalf("ForwardEvaluate: %v", err)
 				}
 				var j float64
-				for i, v := range out.Y.V {
+				for i, v := range get(t, out).V {
 					j += float64(c[i]) * float64(v)
 				}
 				return j
 			}
 
 			loss()
-			copy(out.DJDY.V, c)
+			setGrad(t, acc, out, c)
 			if err := Backpropagate(acc, roots); err != nil {
 				t.Fatalf("Backpropagate: %v", err)
 			}
@@ -69,14 +70,18 @@ func TestConvGradients(t *testing.T) {
 			}{
 				{"x", x}, {"w1", w1}, {"b1", b1}, {"w2", w2}, {"b2", b2}, {"wd", wd}, {"bd", bd},
 			} {
-				got := check.v.DJDY.V // Untouched by the forward passes below.
-				for i := range check.v.Y.V {
-					orig := check.v.Y.V[i]
-					check.v.Y.V[i] = orig + eps
+				got := grad(t, check.v).V
+				vals := get(t, check.v).V
+				for i := range vals {
+					orig := vals[i]
+					vals[i] = orig + eps
+					set(t, acc, check.v, vals)
 					jp := loss()
-					check.v.Y.V[i] = orig - eps
+					vals[i] = orig - eps
+					set(t, acc, check.v, vals)
 					jm := loss()
-					check.v.Y.V[i] = orig
+					vals[i] = orig
+					set(t, acc, check.v, vals)
 					want := (jp - jm) / (2 * eps)
 					if math.Abs(float64(got[i])-want) > 2e-3+1e-2*math.Abs(want) {
 						t.Errorf("%s.DJDY.V[%d] = %v, finite difference gives %v", check.name, i, got[i], want)
@@ -88,39 +93,45 @@ func TestConvGradients(t *testing.T) {
 }
 
 func TestReshapeGradientAccumulates(t *testing.T) {
-	// x feeds both a reshape and, directly, an add; its gradient must be the
-	// sum of both paths.
-	x := Concrete(array.MakeAF32(2, 3))
-	x.RequiresGrad = true
-	flat := Reshape(x, 6)
-	back := Reshape(flat, 2, 3)
-	out := Add(back, x)
-	for i := range x.Y.V {
-		x.Y.V[i] = float32(i)
-	}
+	for accName, acc := range testAccelerators(t) {
+		t.Run(accName, func(t *testing.T) {
+			// x feeds both a reshape and, directly, an add; its gradient
+			// must be the sum of both paths.
+			xv := array.MakeAF32(2, 3)
+			for i := range xv.V {
+				xv.V[i] = float32(i)
+			}
+			x := Concrete(xv)
+			x.RequiresGrad = true
+			flat := Reshape(x, 6)
+			back := Reshape(flat, 2, 3)
+			out := Add(back, x)
 
-	acc := testAccelerators(t)["simd"]
-	if err := ForwardEvaluate(acc, []*Value{out}); err != nil {
-		t.Fatalf("ForwardEvaluate: %v", err)
-	}
-	for i, v := range out.Y.V {
-		if v != 2*float32(i) {
-			t.Fatalf("out.Y.V[%d] = %v, want %v", i, v, 2*float32(i))
-		}
-	}
-	if len(flat.Y.Shape) != 1 || flat.Y.Shape[0] != 6 {
-		t.Fatalf("flat.Y.Shape = %v, want [6]", flat.Y.Shape)
-	}
+			if err := ForwardEvaluate(acc, []*Value{out}); err != nil {
+				t.Fatalf("ForwardEvaluate: %v", err)
+			}
+			for i, v := range get(t, out).V {
+				if v != 2*float32(i) {
+					t.Fatalf("out.Y.V[%d] = %v, want %v", i, v, 2*float32(i))
+				}
+			}
+			if got := flat.Y.Shape(); len(got) != 1 || got[0] != 6 {
+				t.Fatalf("flat.Y.Shape() = %v, want [6]", got)
+			}
 
-	for i := range out.DJDY.V {
-		out.DJDY.V[i] = float32(i + 1)
-	}
-	if err := Backpropagate(acc, []*Value{out}); err != nil {
-		t.Fatalf("Backpropagate: %v", err)
-	}
-	for i, v := range x.DJDY.V {
-		if want := 2 * float32(i+1); v != want {
-			t.Errorf("x.DJDY.V[%d] = %v, want %v", i, v, want)
-		}
+			g := make([]float32, 6)
+			for i := range g {
+				g[i] = float32(i + 1)
+			}
+			setGrad(t, acc, out, g)
+			if err := Backpropagate(acc, []*Value{out}); err != nil {
+				t.Fatalf("Backpropagate: %v", err)
+			}
+			for i, v := range grad(t, x).V {
+				if want := 2 * float32(i+1); v != want {
+					t.Errorf("x.DJDY.V[%d] = %v, want %v", i, v, want)
+				}
+			}
+		})
 	}
 }

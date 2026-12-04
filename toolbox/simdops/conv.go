@@ -1,8 +1,8 @@
 package simdops
 
 import (
-	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/conv"
+	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
 // The convolutions are computed directly, without materializing an im2col
@@ -11,15 +11,20 @@ import (
 // elements in both the input and the weights, which the inner loops walk.
 
 // Conv2D computes a 2D convolution plus bias.  See toolbox.Accelerator.
-func (Accelerator) Conv2D(w, x, b, y *array.AF32, p conv.Params) error {
-	g, err := conv.NewGeometry("x", x, "w", w, p)
+func (Accelerator) Conv2D(wt, xt, bt, yt tensor.Tensor, p conv.Params) error {
+	h, err := hosts([]string{"w", "x", "b", "y"}, wt, xt, bt, yt)
 	if err != nil {
 		return err
 	}
-	if err := array.CheckShape("b", b, g.Cout); err != nil {
+	w, x, b, y := h[0], h[1], h[2], h[3]
+	g, err := conv.NewGeometry("x", x.Shape, "w", w.Shape, p)
+	if err != nil {
 		return err
 	}
-	if err := array.CheckShape("y", y, g.OutputShape()...); err != nil {
+	if err := tensor.CheckShape("b", bt, g.Cout); err != nil {
+		return err
+	}
+	if err := tensor.CheckShape("y", yt, g.OutputShape()...); err != nil {
 		return err
 	}
 
@@ -41,18 +46,22 @@ func (Accelerator) Conv2D(w, x, b, y *array.AF32, p conv.Params) error {
 	return nil
 }
 
-// Conv2DBackpropDjdw computes the gradient of the loss with respect to a
-// convolution's weights.  See toolbox.Accelerator.
-func (Accelerator) Conv2DBackpropDjdw(x, djdy, djdw *array.AF32, p conv.Params) error {
-	g, err := conv.NewGeometry("x", x, "djdw", djdw, p)
+// Conv2DBackpropDjdw adds the gradient of the loss with respect to a
+// convolution's weights into djdw.  See toolbox.Accelerator.
+func (Accelerator) Conv2DBackpropDjdw(xt, djdyt, djdwt tensor.Tensor, p conv.Params) error {
+	h, err := hosts([]string{"x", "djdy", "djdw"}, xt, djdyt, djdwt)
 	if err != nil {
 		return err
 	}
-	if err := array.CheckShape("djdy", djdy, g.OutputShape()...); err != nil {
+	x, djdy, djdw := h[0], h[1], h[2]
+	g, err := conv.NewGeometry("x", x.Shape, "djdw", djdw.Shape, p)
+	if err != nil {
+		return err
+	}
+	if err := tensor.CheckShape("djdy", djdyt, g.OutputShape()...); err != nil {
 		return err
 	}
 
-	clear(djdw.V)
 	for n := range g.N {
 		for oh := range g.OH {
 			for ow := range g.OW {
@@ -69,20 +78,24 @@ func (Accelerator) Conv2DBackpropDjdw(x, djdy, djdw *array.AF32, p conv.Params) 
 	return nil
 }
 
-// Conv2DBackpropDjdx computes the gradient of the loss with respect to a
-// convolution's input.  See toolbox.Accelerator.
-func (Accelerator) Conv2DBackpropDjdx(djdy, w, djdx *array.AF32, p conv.Params) error {
-	g, err := conv.NewGeometry("djdx", djdx, "w", w, p)
+// Conv2DBackpropDjdx adds the gradient of the loss with respect to a
+// convolution's input into djdx.  See toolbox.Accelerator.
+func (Accelerator) Conv2DBackpropDjdx(djdyt, wt, djdxt tensor.Tensor, p conv.Params) error {
+	h, err := hosts([]string{"djdy", "w", "djdx"}, djdyt, wt, djdxt)
 	if err != nil {
 		return err
 	}
-	if err := array.CheckShape("djdy", djdy, g.OutputShape()...); err != nil {
+	djdy, w, djdx := h[0], h[1], h[2]
+	g, err := conv.NewGeometry("djdx", djdx.Shape, "w", w.Shape, p)
+	if err != nil {
+		return err
+	}
+	if err := tensor.CheckShape("djdy", djdyt, g.OutputShape()...); err != nil {
 		return err
 	}
 
 	// Scatter each output gradient back onto the input pixels it was computed
 	// from.  (The GPU instead gathers, to avoid write conflicts.)
-	clear(djdx.V)
 	for n := range g.N {
 		for oh := range g.OH {
 			for ow := range g.OW {

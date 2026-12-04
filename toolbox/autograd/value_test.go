@@ -1,6 +1,7 @@
 package autograd
 
 import (
+	"errors"
 	"math"
 	"math/rand"
 	"testing"
@@ -8,6 +9,7 @@ import (
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/simdops"
+	"github.com/ahmedtd/ml/toolbox/tensor"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
@@ -19,8 +21,10 @@ func testAccelerators(t testing.TB) map[string]toolbox.Accelerator {
 		"simd": simdops.Accelerator{},
 	}
 	wacc, err := wgpuops.NewAccelerator(nil)
-	if err != nil {
+	if errors.Is(err, wgpuops.ErrNoAdapter) {
 		t.Logf("Skipping wgpu accelerator: %v", err)
+	} else if err != nil {
+		t.Fatalf("wgpuops.NewAccelerator: %v", err)
 	} else {
 		t.Cleanup(wacc.Close)
 		accs["wgpu"] = wacc
@@ -155,29 +159,29 @@ func TestSharedInputGradient(t *testing.T) {
 			if err := ForwardEvaluate(acc, roots); err != nil {
 				t.Fatalf("ForwardEvaluate: %v", err)
 			}
+			outY := get(t, out)
 			for i, v := range xv.V {
 				want := max(v, 0) + v
-				if out.Y.V[i] != want {
-					t.Errorf("out.Y.V[%d] = %v, want %v", i, out.Y.V[i], want)
+				if outY.V[i] != want {
+					t.Errorf("out.Y.V[%d] = %v, want %v", i, outY.V[i], want)
 				}
 			}
 
 			// Run backprop twice to check that gradients from the previous
 			// pass are cleared rather than accumulated.
 			for pass := range 2 {
-				for i := range out.DJDY.V {
-					out.DJDY.V[i] = 1
-				}
+				setGrad(t, acc, out, constant(len(xv.V), 1))
 				if err := Backpropagate(acc, roots); err != nil {
 					t.Fatalf("Backpropagate: %v", err)
 				}
+				xGrad := grad(t, x)
 				for i, v := range xv.V {
 					want := float32(1)
 					if v > 0 {
 						want = 2
 					}
-					if x.DJDY.V[i] != want {
-						t.Errorf("pass %d: x.DJDY.V[%d] = %v for x = %v, want %v", pass, i, x.DJDY.V[i], v, want)
+					if xGrad.V[i] != want {
+						t.Errorf("pass %d: x.DJDY.V[%d] = %v for x = %v, want %v", pass, i, xGrad.V[i], v, want)
 					}
 				}
 			}
@@ -207,8 +211,8 @@ func TestDenseGradients(t *testing.T) {
 			z1, w1, b1 := DenseLayer(inputSize, outputSize, x, r)
 			z2, w2, b2 := DenseLayer(inputSize, outputSize, x, r)
 			for _, b := range []*Value{b1, b2} {
-				for i := range b.Y.V {
-					b.Y.V[i] = r.Float32()*2 - 1
+				for i := range b.Init.V {
+					b.Init.V[i] = r.Float32()*2 - 1
 				}
 			}
 			out := Add(ReLUValue(z1), z2)
@@ -217,19 +221,21 @@ func TestDenseGradients(t *testing.T) {
 			if err := ForwardEvaluate(acc, roots); err != nil {
 				t.Fatalf("ForwardEvaluate: %v", err)
 			}
-			c := out.DJDY
+			c := array.MakeAF32(batchSize, outputSize)
 			for i := range c.V {
 				c.V[i] = r.Float32()*2 - 1
 			}
+			setGrad(t, acc, out, c.V)
 			if err := Backpropagate(acc, roots); err != nil {
 				t.Fatalf("Backpropagate: %v", err)
 			}
 
-			// float64 reference.
+			// float64 reference, from the initial values (which the graph
+			// was allocated with, and which nothing has changed).
 			dense := func(w, b *Value, k, i int) float64 {
-				z := float64(b.Y.V[i])
+				z := float64(b.Init.V[i])
 				for j := range inputSize {
-					z += float64(w.Y.At2(i, j)) * float64(x.Y.At2(k, j))
+					z += float64(w.Init.At2(i, j)) * float64(xv.At2(k, j))
 				}
 				return z
 			}
@@ -251,7 +257,7 @@ func TestDenseGradients(t *testing.T) {
 			for k := range batchSize {
 				for j := range inputSize {
 					for i := range outputSize {
-						wantDJDX[k*inputSize+j] += g1[k*outputSize+i]*float64(w1.Y.At2(i, j)) + g2[k*outputSize+i]*float64(w2.Y.At2(i, j))
+						wantDJDX[k*inputSize+j] += g1[k*outputSize+i]*float64(w1.Init.At2(i, j)) + g2[k*outputSize+i]*float64(w2.Init.At2(i, j))
 					}
 				}
 			}
@@ -260,7 +266,7 @@ func TestDenseGradients(t *testing.T) {
 				for i := range outputSize {
 					for j := range inputSize {
 						for k := range batchSize {
-							out[i*inputSize+j] += g[k*outputSize+i] * float64(x.Y.At2(k, j))
+							out[i*inputSize+j] += g[k*outputSize+i] * float64(xv.At2(k, j))
 						}
 					}
 				}
@@ -281,12 +287,12 @@ func TestDenseGradients(t *testing.T) {
 				got  *array.AF32
 				want []float64
 			}{
-				{"out.Y", out.Y, wantOut},
-				{"x.DJDY", x.DJDY, wantDJDX},
-				{"w1.DJDY", w1.DJDY, wantDJDW(g1)},
-				{"w2.DJDY", w2.DJDY, wantDJDW(g2)},
-				{"b1.DJDY", b1.DJDY, wantDJDB(g1)},
-				{"b2.DJDY", b2.DJDY, wantDJDB(g2)},
+				{"out.Y", get(t, out), wantOut},
+				{"x.DJDY", grad(t, x), wantDJDX},
+				{"w1.DJDY", grad(t, w1), wantDJDW(g1)},
+				{"w2.DJDY", grad(t, w2), wantDJDW(g2)},
+				{"b1.DJDY", grad(t, b1), wantDJDB(g1)},
+				{"b2.DJDY", grad(t, b2), wantDJDB(g2)},
 			} {
 				if len(check.got.V) != len(check.want) {
 					t.Fatalf("%s has %d elements, want %d", check.name, len(check.got.V), len(check.want))
@@ -319,26 +325,23 @@ func TestBackpropagateSkipsUnneededGradients(t *testing.T) {
 	out, w2, _ := DenseLayer(5, 2, Add(h, c), r)
 	roots := []*Value{out}
 
-	// Mark the unneeded gradients with a sentinel, to detect writes.
-	const sentinel = 42
-	for _, v := range []*Value{x, c} {
-		for i := range v.DJDY.V {
-			v.DJDY.V[i] = sentinel
-		}
-	}
-
 	if err := ForwardEvaluate(acc, roots); err != nil {
 		t.Fatalf("ForwardEvaluate: %v", err)
 	}
-	for i := range out.DJDY.V {
-		out.DJDY.V[i] = 1
+
+	// Mark the unneeded gradients with a sentinel, to detect writes.
+	const sentinel = 42
+	for _, v := range []*Value{x, c} {
+		setGrad(t, acc, v, constant(tensor.Size(v.Shape), sentinel))
 	}
+
+	setGrad(t, acc, out, constant(tensor.Size(out.Shape), 1))
 	if err := Backpropagate(acc, roots); err != nil {
 		t.Fatalf("Backpropagate: %v", err)
 	}
 
 	for name, v := range map[string]*Value{"x": x, "c": c} {
-		for i, g := range v.DJDY.V {
+		for i, g := range grad(t, v).V {
 			if g != sentinel {
 				t.Fatalf("%s.DJDY.V[%d] = %v; expected it to be left alone", name, i, g)
 			}
@@ -348,7 +351,7 @@ func TestBackpropagateSkipsUnneededGradients(t *testing.T) {
 	// The parameters' gradients must still be computed.
 	for name, v := range map[string]*Value{"w1": w1, "b1": b1, "w2": w2} {
 		nonzero := false
-		for _, g := range v.DJDY.V {
+		for _, g := range grad(t, v).V {
 			if g != 0 {
 				nonzero = true
 			}

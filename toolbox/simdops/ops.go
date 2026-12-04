@@ -6,11 +6,171 @@ import (
 	"fmt"
 
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/tensor"
+	"github.com/chewxy/math32"
 )
 
 // Accelerator runs tensor operations on the CPU.  It holds no state; the zero
-// value is ready to use.
+// value is ready to use.  Its tensors are ordinary host memory, and all
+// operations run synchronously.
 type Accelerator struct{}
+
+// cpuTensor is the tensor.Tensor implementation for Accelerator.
+type cpuTensor struct {
+	a *array.AF32
+}
+
+func (t *cpuTensor) Shape() []int { return t.a.Shape }
+
+// host returns the storage of t, which must have been allocated by an
+// Accelerator.
+func host(name string, t tensor.Tensor) (*array.AF32, error) {
+	ct, ok := t.(*cpuTensor)
+	if !ok || ct == nil || ct.a == nil {
+		return nil, fmt.Errorf("%s (%T) was not allocated by simdops.Accelerator, or has been freed", name, t)
+	}
+	return ct.a, nil
+}
+
+// hosts is host for several tensors at once; names and ts are parallel.
+func hosts(names []string, ts ...tensor.Tensor) ([]*array.AF32, error) {
+	out := make([]*array.AF32, len(ts))
+	for i, t := range ts {
+		a, err := host(names[i], t)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = a
+	}
+	return out, nil
+}
+
+func (Accelerator) Alloc(shape ...int) (tensor.Tensor, error) {
+	if err := tensor.CheckValidShape(shape); err != nil {
+		return nil, err
+	}
+	return &cpuTensor{a: &array.AF32{
+		V:     make([]float32, tensor.Size(shape)),
+		Shape: append([]int(nil), shape...),
+	}}, nil
+}
+
+func (Accelerator) Free(t tensor.Tensor) {
+	if ct, ok := t.(*cpuTensor); ok {
+		ct.a = nil
+	}
+}
+
+func (Accelerator) Upload(dst tensor.Tensor, src *array.AF32) error {
+	d, err := host("dst", dst)
+	if err != nil {
+		return err
+	}
+	if err := array.CheckShape("src", src, d.Shape...); err != nil {
+		return err
+	}
+	copy(d.V, src.V)
+	return nil
+}
+
+func (Accelerator) Download(dst *array.AF32, src tensor.Tensor) error {
+	s, err := host("src", src)
+	if err != nil {
+		return err
+	}
+	if err := array.CheckShape("dst", dst, s.Shape...); err != nil {
+		return err
+	}
+	copy(dst.V, s.V)
+	return nil
+}
+
+func (Accelerator) Zero(t tensor.Tensor) error {
+	a, err := host("t", t)
+	if err != nil {
+		return err
+	}
+	clear(a.V)
+	return nil
+}
+
+func (Accelerator) Copy(dst, src tensor.Tensor) error {
+	h, err := hosts([]string{"dst", "src"}, dst, src)
+	if err != nil {
+		return err
+	}
+	if err := tensor.CheckSameSize("dst", dst, "src", src); err != nil {
+		return err
+	}
+	copy(h[0].V, h[1].V)
+	return nil
+}
+
+func (Accelerator) Add(a, b, y tensor.Tensor) error {
+	h, err := hosts([]string{"a", "b", "y"}, a, b, y)
+	if err != nil {
+		return err
+	}
+	if err := checkSameShapes([]string{"a", "b", "y"}, a, b, y); err != nil {
+		return err
+	}
+	av, bv, yv := h[0].V, h[1].V, h[2].V
+	for i := range yv {
+		yv[i] = av[i] + bv[i]
+	}
+	return nil
+}
+
+func (Accelerator) AddInto(dst, src tensor.Tensor) error {
+	h, err := hosts([]string{"dst", "src"}, dst, src)
+	if err != nil {
+		return err
+	}
+	if err := tensor.CheckSameSize("dst", dst, "src", src); err != nil {
+		return err
+	}
+	axpy(h[0].V, 1, h[1].V)
+	return nil
+}
+
+func (Accelerator) ReLU(x, y tensor.Tensor) error {
+	h, err := hosts([]string{"x", "y"}, x, y)
+	if err != nil {
+		return err
+	}
+	if err := checkSameShapes([]string{"x", "y"}, x, y); err != nil {
+		return err
+	}
+	copy(h[1].V, h[0].V)
+	reluActivation(h[1].V)
+	return nil
+}
+
+func (Accelerator) ReLUBackprop(x, djdy, djdx tensor.Tensor) error {
+	h, err := hosts([]string{"x", "djdy", "djdx"}, x, djdy, djdx)
+	if err != nil {
+		return err
+	}
+	if err := checkSameShapes([]string{"x", "djdy", "djdx"}, x, djdy, djdx); err != nil {
+		return err
+	}
+	xv, gv, dv := h[0].V, h[1].V, h[2].V
+	for i, v := range xv {
+		if v > 0 {
+			dv[i] += gv[i]
+		}
+	}
+	return nil
+}
+
+func checkSameShapes(names []string, ts ...tensor.Tensor) error {
+	for i := 1; i < len(ts); i++ {
+		if err := tensor.CheckShape(names[i], ts[i], ts[0].Shape()...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // DenseDot2 computes sum(x[i] * y[i]).  x and y must have the same length.
 func DenseDot2(x, y []float32) float32 {
@@ -29,238 +189,217 @@ func DenseDot3(x, y, z []float32) float32 {
 	return denseDot3SIMD(x, y, z)
 }
 
-// Dense computes the linear part of a dense layer, a = x * transpose(w) + b:
-//
-//	a[k, i] = sum_j w[i, j] * x[k, j] + b[i]
-//
-// Shapes:
-//   - w: (OutputSize, InputSize)
-//   - x: (BatchSize, InputSize)
-//   - b: (OutputSize)
-//   - a: (BatchSize, OutputSize), output
-func (Accelerator) Dense(w, x, b, a *array.AF32) error {
-	if err := array.CheckRank("w", w, 2); err != nil {
+// denseShapes validates the shapes of a dense layer's weights w (outputSize,
+// inputSize) and a batch-major tensor bx (batchSize, inputSize).
+func denseShapes(w, bx tensor.Tensor, bxName string) (batchSize, inputSize, outputSize int, err error) {
+	if err := tensor.CheckRank("w", w, 2); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := tensor.CheckRank(bxName, bx, 2); err != nil {
+		return 0, 0, 0, err
+	}
+	outputSize, inputSize = w.Shape()[0], w.Shape()[1]
+	batchSize = bx.Shape()[0]
+	if err := tensor.CheckShape(bxName, bx, batchSize, inputSize); err != nil {
+		return 0, 0, 0, err
+	}
+	return batchSize, inputSize, outputSize, nil
+}
+
+func (Accelerator) Dense(w, x, b, y tensor.Tensor) error {
+	h, err := hosts([]string{"w", "x", "b", "y"}, w, x, b, y)
+	if err != nil {
 		return err
 	}
-	if err := array.CheckRank("x", x, 2); err != nil {
+	batchSize, inputSize, outputSize, err := denseShapes(w, x, "x")
+	if err != nil {
 		return err
 	}
-	outputSize, inputSize := w.Shape[0], w.Shape[1]
-	batchSize := x.Shape[0]
-	if err := array.CheckShape("x", x, batchSize, inputSize); err != nil {
+	if err := tensor.CheckShape("b", b, outputSize); err != nil {
 		return err
 	}
-	if err := array.CheckShape("b", b, outputSize); err != nil {
+	if err := tensor.CheckShape("y", y, batchSize, outputSize); err != nil {
 		return err
 	}
-	if err := array.CheckShape("a", a, batchSize, outputSize); err != nil {
-		return err
-	}
+	wv, xv, bv, yv := h[0].V, h[1].V, h[2].V, h[3].V
 
 	for k := 0; k < batchSize; k++ {
-		xRow := x.V[k*inputSize : k*inputSize+inputSize]
-		aRow := a.V[k*outputSize : k*outputSize+outputSize]
-		for i := range aRow {
-			aRow[i] = denseDot2SIMD(w.V[i*inputSize:i*inputSize+inputSize], xRow) + b.V[i]
+		xRow := xv[k*inputSize : k*inputSize+inputSize]
+		yRow := yv[k*outputSize : k*outputSize+outputSize]
+		for i := range yRow {
+			yRow[i] = denseDot2SIMD(wv[i*inputSize:i*inputSize+inputSize], xRow) + bv[i]
 		}
 	}
 	return nil
 }
 
-// ReLUActivation computes z = max(z, 0) elementwise, in place.  z may have any
-// shape.
-func (Accelerator) ReLUActivation(z *array.AF32) error {
-	if err := array.CheckStorage("z", z); err != nil {
+func (Accelerator) BackpropDjdw(x, djdy, djdw tensor.Tensor) error {
+	h, err := hosts([]string{"x", "djdy", "djdw"}, x, djdy, djdw)
+	if err != nil {
 		return err
 	}
-	reluActivation(z.V)
-	return nil
-}
+	batchSize, inputSize, outputSize, err := denseShapes(djdw, x, "x")
+	if err != nil {
+		return err
+	}
+	if err := tensor.CheckShape("djdy", djdy, batchSize, outputSize); err != nil {
+		return err
+	}
+	xv, gv, dv := h[0].V, h[1].V, h[2].V
 
-// ReLUActivationGradient computes the derivative of ReLU at z, elementwise:
-//
-//	dadz[i] = 1 if z[i] > 0, else 0
-//
-// z may have any shape; dadz (output) must have the same shape.
-func (Accelerator) ReLUActivationGradient(z, dadz *array.AF32) error {
-	if err := array.CheckStorage("z", z); err != nil {
-		return err
-	}
-	if err := array.CheckShape("dadz", dadz, z.Shape...); err != nil {
-		return err
-	}
-	dadzV := dadz.V[:len(z.V)]
-	for i, v := range z.V {
-		if v > 0 {
-			dadzV[i] = 1
-		} else {
-			dadzV[i] = 0
-		}
-	}
-	return nil
-}
-
-// BackpropDjdw computes the gradient of the loss with respect to a dense
-// layer's weights:
-//
-//	djdw[i, j] = sum_k djda[k, i] * dadz[k, i] * x[k, j]
-//
-// Shapes:
-//   - x: (BatchSize, InputSize), the layer input
-//   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
-//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to treat
-//     it as all ones
-//   - djdw: (OutputSize, InputSize), output
-func (Accelerator) BackpropDjdw(x, djda, dadz, djdw *array.AF32) error {
-	if err := array.CheckRank("x", x, 2); err != nil {
-		return err
-	}
-	if err := array.CheckRank("djda", djda, 2); err != nil {
-		return err
-	}
-	batchSize, inputSize := x.Shape[0], x.Shape[1]
-	outputSize := djda.Shape[1]
-	if err := array.CheckShape("djda", djda, batchSize, outputSize); err != nil {
-		return err
-	}
-	var dadzV []float32
-	if dadz != nil {
-		if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
-			return err
-		}
-		dadzV = dadz.V
-	}
-	if err := array.CheckShape("djdw", djdw, outputSize, inputSize); err != nil {
-		return err
-	}
-
-	// Each djdw[i, j] is a dot product over the batch, so transpose djdz =
-	// djda ⊙ dadz and x to make the batch index the contiguous one in both.
-	djdzTBuf := getScratch(outputSize * batchSize)
-	defer putScratch(djdzTBuf)
-	djdzT := *djdzTBuf
-	transposeMul(djdzT, djda.V, dadzV, batchSize, outputSize)
+	// Each djdw[i, j] is a dot product over the batch, so transpose djdy and
+	// x to make the batch index the contiguous one in both.
+	gTBuf := getScratch(outputSize * batchSize)
+	defer putScratch(gTBuf)
+	gT := *gTBuf
+	transposeMul(gT, gv, nil, batchSize, outputSize)
 
 	xTBuf := getScratch(inputSize * batchSize)
 	defer putScratch(xTBuf)
 	xT := *xTBuf
-	transposeMul(xT, x.V, nil, batchSize, inputSize)
+	transposeMul(xT, xv, nil, batchSize, inputSize)
 
 	for i := 0; i < outputSize; i++ {
-		djdzRow := djdzT[i*batchSize : i*batchSize+batchSize]
-		djdwRow := djdw.V[i*inputSize : i*inputSize+inputSize]
-		for j := range djdwRow {
-			djdwRow[j] = denseDot2SIMD(djdzRow, xT[j*batchSize:j*batchSize+batchSize])
+		gRow := gT[i*batchSize : i*batchSize+batchSize]
+		dRow := dv[i*inputSize : i*inputSize+inputSize]
+		for j := range dRow {
+			dRow[j] += denseDot2SIMD(gRow, xT[j*batchSize:j*batchSize+batchSize])
 		}
 	}
 	return nil
 }
 
-// BackpropDjdb computes the gradient of the loss with respect to a dense
-// layer's biases:
-//
-//	djdb[i] = sum_k djda[k, i] * dadz[k, i]
-//
-// Shapes:
-//   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
-//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to treat
-//     it as all ones
-//   - djdb: (OutputSize) or (OutputSize, 1), output
-func (Accelerator) BackpropDjdb(djda, dadz, djdb *array.AF32) error {
-	if err := array.CheckRank("djda", djda, 2); err != nil {
+func (Accelerator) BackpropDjdb(djdy, djdb tensor.Tensor) error {
+	h, err := hosts([]string{"djdy", "djdb"}, djdy, djdb)
+	if err != nil {
 		return err
 	}
-	batchSize, outputSize := djda.Shape[0], djda.Shape[1]
-	if dadz != nil {
-		if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
-			return err
-		}
+	rows, outputSize, err := biasShapes(djdy, djdb)
+	if err != nil {
+		return err
 	}
-	if array.CheckShape("djdb", djdb, outputSize) != nil && array.CheckShape("djdb", djdb, outputSize, 1) != nil {
-		return fmt.Errorf("djdb has shape %v, want [%d] or [%d 1]", djdb.Shape, outputSize, outputSize)
-	}
+	gv, out := h[0].V, h[1].V
 
-	// Sum the rows of djda ⊙ dadz.  Walking row by row keeps every access
+	// Sum the rows of djdy.  Walking row by row keeps every access
 	// contiguous, so no transpose is needed.
-	out := djdb.V[:outputSize]
-	clear(out)
-	for k := 0; k < batchSize; k++ {
-		djdaRow := djda.V[k*outputSize : k*outputSize+outputSize]
-		if dadz == nil {
-			for i, v := range djdaRow {
-				out[i] += v
-			}
-			continue
-		}
-		dadzRow := dadz.V[k*outputSize : k*outputSize+outputSize]
-		for i, v := range djdaRow {
-			out[i] += v * dadzRow[i]
-		}
+	for k := 0; k < rows; k++ {
+		axpy(out, 1, gv[k*outputSize:k*outputSize+outputSize])
 	}
 	return nil
 }
 
-// BackpropDjdx computes the gradient of the loss with respect to a dense
-// layer's input:
-//
-//	djdx[k, j] = sum_i djda[k, i] * dadz[k, i] * w[i, j]
-//
-// Shapes:
-//   - djda: (BatchSize, OutputSize), the gradient of the loss wrt a
-//   - dadz: (BatchSize, OutputSize), the activation gradient, or nil to treat
-//     it as all ones
-//   - w: (OutputSize, InputSize), the layer weights
-//   - djdx: (BatchSize, InputSize), output
-func (Accelerator) BackpropDjdx(djda, dadz, w, djdx *array.AF32) error {
-	if err := array.CheckRank("djda", djda, 2); err != nil {
+// biasShapes validates the shapes for BackpropDjdb, returning djdy's shape
+// as a (rows, outputSize) matrix.
+func biasShapes(djdy, djdb tensor.Tensor) (rows, outputSize int, err error) {
+	shape := djdy.Shape()
+	if len(shape) == 0 {
+		return 0, 0, fmt.Errorf("djdy must have rank at least 1")
+	}
+	outputSize = shape[len(shape)-1]
+	if err := tensor.CheckShape("djdb", djdb, outputSize); err != nil {
+		return 0, 0, err
+	}
+	return tensor.Size(shape[:len(shape)-1]), outputSize, nil
+}
+
+func (Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
+	h, err := hosts([]string{"djdy", "w", "djdx"}, djdy, w, djdx)
+	if err != nil {
 		return err
 	}
-	if err := array.CheckRank("w", w, 2); err != nil {
+	batchSize, inputSize, outputSize, err := denseShapes(w, djdx, "djdx")
+	if err != nil {
 		return err
 	}
-	batchSize, outputSize := djda.Shape[0], djda.Shape[1]
-	inputSize := w.Shape[1]
-	if dadz != nil {
-		if err := array.CheckShape("dadz", dadz, batchSize, outputSize); err != nil {
-			return err
-		}
-	}
-	if err := array.CheckShape("w", w, outputSize, inputSize); err != nil {
+	if err := tensor.CheckShape("djdy", djdy, batchSize, outputSize); err != nil {
 		return err
 	}
-	if err := array.CheckShape("djdx", djdx, batchSize, inputSize); err != nil {
-		return err
-	}
+	gv, wv, dv := h[0].V, h[1].V, h[2].V
 
 	// Each djdx[k, j] is a dot product over the outputs, so transpose w to
 	// make the output index the contiguous one.
 	wTBuf := getScratch(inputSize * outputSize)
 	defer putScratch(wTBuf)
 	wT := *wTBuf
-	transposeMul(wT, w.V, nil, outputSize, inputSize)
-
-	// djdz = djda ⊙ dadz is the same for every column of a djdx row, so
-	// compute it once per row rather than in the inner loop.
-	var djdzRow []float32
-	if dadz != nil {
-		djdzRowBuf := getScratch(outputSize)
-		defer putScratch(djdzRowBuf)
-		djdzRow = *djdzRowBuf
-	}
+	transposeMul(wT, wv, nil, outputSize, inputSize)
 
 	for k := 0; k < batchSize; k++ {
-		gRow := djda.V[k*outputSize : k*outputSize+outputSize]
-		if dadz != nil {
-			dadzRow := dadz.V[k*outputSize : k*outputSize+outputSize]
-			for i := range djdzRow {
-				djdzRow[i] = gRow[i] * dadzRow[i]
+		gRow := gv[k*outputSize : k*outputSize+outputSize]
+		dRow := dv[k*inputSize : k*inputSize+inputSize]
+		for j := range dRow {
+			dRow[j] += denseDot2SIMD(gRow, wT[j*outputSize:j*outputSize+outputSize])
+		}
+	}
+	return nil
+}
+
+func (Accelerator) SparseCategoricalCrossEntropyLossGradient(y, a, djda tensor.Tensor) error {
+	h, err := hosts([]string{"y", "a", "djda"}, y, a, djda)
+	if err != nil {
+		return err
+	}
+	batchSize, numClasses, err := crossEntropyShapes(y, a, djda)
+	if err != nil {
+		return err
+	}
+	yv, av, dv := h[0].V, h[1].V, h[2].V
+
+	// ref https://eli.thegreenplace.net/2016/the-softmax-function-and-its-derivative/
+	for k := 0; k < batchSize; k++ {
+		aRow := av[k*numClasses : k*numClasses+numClasses]
+		dRow := dv[k*numClasses : k*numClasses+numClasses]
+
+		// For stability, use softmax(v) = softmax(v - max(v)).
+		maxa := math32.Inf(-1)
+		for _, v := range aRow {
+			maxa = max(maxa, v)
+		}
+		var sum float32
+		for _, v := range aRow {
+			sum += math32.Exp(v - maxa)
+		}
+		for i, v := range aRow {
+			// Clamp softmax to keep the loss finite, matching the host-side
+			// loss functions.  https://stackoverflow.com/a/70608107
+			softmax := min(max(math32.Exp(v-maxa)/sum, 1e-7), 1-1e-7)
+			if yv[k] == float32(i) {
+				softmax -= 1
 			}
-			gRow = djdzRow
+			dRow[i] = softmax / float32(batchSize)
 		}
-		djdxRow := djdx.V[k*inputSize : k*inputSize+inputSize]
-		for j := range djdxRow {
-			djdxRow[j] = denseDot2SIMD(gRow, wT[j*outputSize:j*outputSize+outputSize])
-		}
+	}
+	return nil
+}
+
+// crossEntropyShapes validates the shapes for
+// SparseCategoricalCrossEntropyLossGradient.
+func crossEntropyShapes(y, a, djda tensor.Tensor) (batchSize, numClasses int, err error) {
+	if err := tensor.CheckRank("a", a, 2); err != nil {
+		return 0, 0, err
+	}
+	batchSize, numClasses = a.Shape()[0], a.Shape()[1]
+	if err := tensor.CheckShape("y", y, batchSize); err != nil {
+		return 0, 0, err
+	}
+	if err := tensor.CheckShape("djda", djda, batchSize, numClasses); err != nil {
+		return 0, 0, err
+	}
+	return batchSize, numClasses, nil
+}
+
+func (Accelerator) AdamUpdate(p, g, m, v tensor.Tensor, alphaT, beta1, beta2, epsilon float32) error {
+	h, err := hosts([]string{"p", "g", "m", "v"}, p, g, m, v)
+	if err != nil {
+		return err
+	}
+	if err := checkSameShapes([]string{"p", "g", "m", "v"}, p, g, m, v); err != nil {
+		return err
+	}
+	pv, gv, mv, vv := h[0].V, h[1].V, h[2].V, h[3].V
+	for i := range pv {
+		mv[i] = beta1*mv[i] + (1-beta1)*gv[i]
+		vv[i] = beta2*vv[i] + (1-beta2)*gv[i]*gv[i]
+		pv[i] -= alphaT * mv[i] / (math32.Sqrt(vv[i]) + epsilon)
 	}
 	return nil
 }
