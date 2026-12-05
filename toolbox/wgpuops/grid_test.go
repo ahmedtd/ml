@@ -139,3 +139,47 @@ func TestTallDjdb(t *testing.T) {
 	// The two sum ~1e5 terms in different orders.
 	compare(t, "djdb", gat.down(gOut), cat.down(cOut), 0.05)
 }
+
+// TestLargeEmbedding checks the embedding kernels at a size where the
+// forward pass grid-strides and the backward pass spans several workgroups
+// of columns, with heavily repeated IDs (as for common tokens).
+func TestLargeEmbedding(t *testing.T) {
+	acc := newTestAccelerator(t)
+	var cpu simdops.Accelerator
+	gat, cat := accTester{t, acc}, accTester{t, cpu}
+	r := rand.New(rand.NewPCG(41, 42))
+	const vocabSize, dim, n = 5000, 300, 20000
+	w := randAF32(r, vocabSize, dim)
+	ids := array.MakeAF32(4, n/4)
+	for i := range ids.V {
+		// Mostly a few hundred common tokens, plus some from the whole
+		// vocabulary.
+		if r.IntN(10) == 0 {
+			ids.V[i] = float32(r.IntN(vocabSize))
+		} else {
+			ids.V[i] = float32(r.IntN(300))
+		}
+	}
+	djdy := randAF32(r, 4, n/4, dim)
+
+	gIDs, cIDs := gat.up(ids), cat.up(ids)
+	gY, cY := gat.zeros(4, n/4, dim), cat.zeros(4, n/4, dim)
+	if err := acc.Embedding(gat.up(w), gIDs, gY); err != nil {
+		t.Fatalf("Embedding: %v", err)
+	}
+	if err := cpu.Embedding(cat.up(w), cIDs, cY); err != nil {
+		t.Fatalf("simdops.Embedding: %v", err)
+	}
+	compare(t, "y", gat.down(gY), cat.down(cY), 0)
+
+	gDjdw, cDjdw := gat.zeros(vocabSize, dim), cat.zeros(vocabSize, dim)
+	if err := acc.EmbeddingBackpropDjdw(gIDs, gat.up(djdy), gDjdw); err != nil {
+		t.Fatalf("EmbeddingBackpropDjdw: %v", err)
+	}
+	if err := cpu.EmbeddingBackpropDjdw(cIDs, cat.up(djdy), cDjdw); err != nil {
+		t.Fatalf("simdops.EmbeddingBackpropDjdw: %v", err)
+	}
+	// Both sum each row's tokens in order, so only fused multiply-adds and
+	// the like could make them differ.
+	compare(t, "djdw", gat.down(gDjdw), cat.down(cDjdw), 1e-4)
+}

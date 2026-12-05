@@ -61,3 +61,18 @@ func CheckValidShape(shape []int) error {
 	}
 	return nil
 }
+
+// EmbeddingShapes validates the shapes for an embedding lookup: a table w
+// (vocabSize, dim), token IDs ids of any shape with n elements, and an output
+// or output gradient y of shape ids.Shape ++ [dim].  yName is used in the
+// error message, as is wName for w.
+func EmbeddingShapes(wName string, w, ids Tensor, yName string, y Tensor) (vocabSize, dim, n int, err error) {
+	if err := CheckRank(wName, w, 2); err != nil {
+		return 0, 0, 0, err
+	}
+	vocabSize, dim = w.Shape()[0], w.Shape()[1]
+	if err := CheckShape(yName, y, append(slices.Clone(ids.Shape()), dim)...); err != nil {
+		return 0, 0, 0, err
+	}
+	return vocabSize, dim, Size(ids.Shape()), nil
+}

@@ -22,6 +22,7 @@ const (
 	OpReLU
 	OpConv2D
 	OpReshape
+	OpEmbedding
 )
 
 // Value is a node in a computation graph.
@@ -168,6 +169,37 @@ func Conv2DLayer(x *Value, kh, kw, outChannels int, p conv.Params, r *rand.Rand)
 		Shape: g.OutputShape(),
 	}
 	return v, w, b
+}
+
+// Embedding constructs an OpEmbedding node that looks up a vector for each
+// token ID, with a new trainable table of N(0, 1)-initialized embeddings (as
+// in torch.nn.Embedding).
+//   - ids: any shape; float32s holding integer token IDs in [0, vocabSize)
+//   - w (vocabSize, dim), the table
+//
+// Result has shape ids.Shape ++ (dim).  A token with an invalid ID gets a
+// vector of zeros; see toolbox.Accelerator.Embedding.  ids gets no gradient.
+func Embedding(ids *Value, vocabSize, dim int, r *rand.Rand) (*Value /*v*/, *Value /*w*/) {
+	wInit := array.MakeAF32(vocabSize, dim)
+	for i := range wInit.V {
+		wInit.V[i] = float32(r.NormFloat64())
+	}
+	w := Parameter(wInit)
+	return EmbeddingFrom(ids, w), w
+}
+
+// EmbeddingFrom is like Embedding, but looks up vectors in an existing table
+// w (vocabSize, dim): for example, pretrained weights, or a table shared
+// with another layer.
+func EmbeddingFrom(ids, w *Value) *Value {
+	if len(w.Shape) != 2 {
+		panic(fmt.Sprintf("EmbeddingFrom: table must be rank 2 (vocabSize, dim), got shape %v", w.Shape))
+	}
+	return &Value{
+		Op:    OpEmbedding,
+		X:     []*Value{w, ids},
+		Shape: append(slices.Clone(ids.Shape), w.Shape[1]),
+	}
 }
 
 // Reshape constructs an OpReshape node, whose output has the same elements as
@@ -352,6 +384,10 @@ func ForwardEvaluate(acc toolbox.Accelerator, roots []*Value) error {
 		case OpReshape:
 			err = acc.Copy(cur.Y, cur.X[0].Y)
 
+		case OpEmbedding:
+			w, ids := cur.X[0], cur.X[1]
+			err = acc.Embedding(w.Y, ids.Y, cur.Y)
+
 		default:
 			err = fmt.Errorf("unknown op %v", cur.Op)
 		}
@@ -456,6 +492,18 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 		case OpReshape:
 			if x := cur.X[0]; needsGrad[x] {
 				err = acc.AddInto(x.DJDY, cur.DJDY)
+			}
+
+		case OpEmbedding:
+			w, ids := cur.X[0], cur.X[1]
+			if needsGrad[ids] {
+				// The output is piecewise constant in the IDs, so a gradient
+				// with respect to them would be meaningless (and silently
+				// zero).
+				err = fmt.Errorf("token IDs (value %d) can't have a gradient; is RequiresGrad set, or do they depend on a parameter?", ids.ID)
+			}
+			if err == nil && needsGrad[w] {
+				err = acc.EmbeddingBackpropDjdw(ids.Y, cur.DJDY, w.DJDY)
 			}
 
 		default:

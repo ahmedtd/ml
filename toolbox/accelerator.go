@@ -160,6 +160,33 @@ type Accelerator interface {
 	//   - djdx: (N, H, W, Cin), output
 	Conv2DBackpropDjdx(djdy, w, djdx Tensor, p conv.Params) error
 
+	// Embedding looks up a row of the table w for each token ID:
+	//
+	//	y[k..., :] = w[ids[k...], :]
+	//
+	// The IDs are float32s holding integers (exact up to 2^24).  An ID that
+	// isn't an integer in [0, VocabSize) gives a row of zeros.
+	//
+	// Shapes:
+	//   - w: (VocabSize, Dim)
+	//   - ids: any shape
+	//   - y: ids.Shape ++ (Dim), output
+	Embedding(w, ids, y Tensor) error
+
+	// EmbeddingBackpropDjdw adds the gradient of the loss with respect to an
+	// embedding table into djdw.  Each token's output gradient goes into its
+	// row, so a row used by several tokens receives the sum:
+	//
+	//	djdw[ids[k...], :] += djdy[k..., :]
+	//
+	// Tokens with invalid IDs (see Embedding) contribute nothing.
+	//
+	// Shapes:
+	//   - ids: any shape
+	//   - djdy: ids.Shape ++ (Dim), the gradient of the loss wrt y
+	//   - djdw: (VocabSize, Dim), output
+	EmbeddingBackpropDjdw(ids, djdy, djdw Tensor) error
+
 	// SparseCategoricalCrossEntropyLossGradient computes (overwriting, not
 	// adding into djda) the gradient of the mean sparse categorical
 	// cross-entropy loss with respect to the logits a.  See the host-side

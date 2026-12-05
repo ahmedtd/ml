@@ -62,6 +62,8 @@ type Accelerator struct {
 	reluBackprop     *kernel
 	crossEntropyGrad *kernel
 	adam             *kernel
+	embedding        *kernel
+	embeddingDjdw    *kernel
 
 	// nextID numbers buffers, for cache keys.  IDs are never reused.
 	nextID uint64
@@ -176,6 +178,8 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		{&acc.reluBackprop, "relu-backprop", reluBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.crossEntropyGrad, "cross-entropy-grad", crossEntropyGradWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.adam, "adam", adamWGSL, []gputypes.BufferBindingType{ro, rw, rw, rw, uni}},
+		{&acc.embedding, "embedding", embeddingWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.embeddingDjdw, "embedding-djdw", embeddingDjdwWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 	} {
 		*k.dst, err = newKernel(acc.device, k.label, k.wgsl, k.bindings...)
 		if err != nil {
@@ -191,6 +195,7 @@ func (acc *Accelerator) kernels() []*kernel {
 		acc.dense, acc.djdw, acc.djdx, acc.colSumAccumulate, acc.colSumPartial,
 		acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx, acc.add, acc.addInto,
 		acc.relu, acc.reluBackprop, acc.crossEntropyGrad, acc.adam,
+		acc.embedding, acc.embeddingDjdw,
 	}
 }
 
