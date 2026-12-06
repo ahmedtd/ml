@@ -196,11 +196,30 @@ Not done, deliberately:
   anyway, but they do change the T5 sequence.
 
 ### Phase 3: CLIP-L text model
-- [ ] Weight loading by tensor name into autograd `Parameter`s.
-- [ ] Embeddings (token + position), 12 encoder layers, final LN, pooled gather.
-- [ ] Match HF `CLIPTextModel` per layer and for the pooled output (target
-      max abs err about 1e-3 against the fp32 reference).
-- [ ] Run on CPU (simdops) and GPU (wgpuops).
+Package `models/clip` (`clip.Load`, `clip.CLIPL`, `Model.Build`,
+`Graph.SetTokens`).
+- [x] Weight loading by HF tensor name into frozen `autograd.Concrete`
+      values (F16 → fp32). `Model.Parameters()` lists them all, so a finetune
+      can set `Trainable`.
+- [x] Token embedding + position embedding (looked up with `EmbeddingFrom` on
+      positions 0..T-1, so any T ≤ 77 works), 12 pre-LN layers built from
+      `autograd.Attention`/`Linear`/`LayerNorm`/`Activate`, final LN, pooled
+      output gathered at each sequence's first EOS (host-computed row index,
+      `Reshape` + `EmbeddingFrom`). `Graph` exposes every layer's output.
+- [x] Matches HF `CLIPTextModel` (`TestMatchesReference`). Max abs error at
+      every layer is 1.6e-3; that's on CLIP's BOS outlier feature of about
+      850, so it's a relative error of 2e-6. `last_hidden_state` is off by
+      4.6e-5 and `pooled` by 1.4e-5. Changing the activation to GELUTanh
+      makes the test fail (pooled error 4.0).
+- [x] Runs on both simdops and wgpuops. One forward pass of 3×77 tokens
+      plus load takes 15 s on simd and 0.8 s on wgpu.
+- [x] `TestPrefixMatchesFullSequence`: because of the causal mask, an 8-token
+      graph must reproduce the first 8 positions of the 77-token graph.
+- [x] `TestGoldenTokens`: `bpe.CLIPTokenizer.EncodeContext` on the golden
+      prompts gives exactly the golden `input_ids`, so tokenizer + model is
+      the same end to end as ComfyUI.
+- Memory: every node still gets a DJDY buffer, so the weights take 2× their
+  size. That's fine for CLIP-L (about 1 GB) but not for T5.
 
 ### Phase 4: T5 tokenizer
 - [ ] SentencePiece Unigram from `tokenizer.json` (Viterbi over vocab scores,
@@ -240,6 +259,14 @@ Not done, deliberately:
     extended to those.
 - **Inference-only mode for autograd.** Can we skip allocating DJDY buffers for
   frozen graphs? That matters for T5's memory use.
+- **TODO: make test inputs self-provisioning.** Today the large-file tests
+  need the checkpoints from a ComfyUI install (`ML_TEXT_ENCODERS_DIR`), and
+  the golden outputs need someone to run `python/gen_text_encoder_golden.py`
+  with ComfyUI's venv first. Come back and make everything the tests need
+  downloadable at test time, or by one `go run ./cmd/...` step (fetch the
+  checkpoints and pre-generated goldens from a known location, verify
+  hashes, cache them). Tests should then skip with a message pointing at that
+  command, not silently depend on a local ComfyUI checkout.
 - **Op granularity.** Should attention be one fused op or built from
   MatMul/Softmax primitives? Primitives are simpler to gradient-check; a fused
   op is faster. Start with primitives.
@@ -266,3 +293,7 @@ Not done, deliberately:
   Phase 2 (CLIP tokenizer) done. Next: Phase 3, the CLIP-L model. Before
   running goldens, regenerate them with
   `python/gen_text_encoder_golden.py clip` (they're gitignored).
+- 2026-12-06: Phase 3 (CLIP-L model) done and matches PyTorch on both
+  backends. Added the TODO about self-provisioning test inputs. Next:
+  Phase 4 (T5 tokenizer). Before Phase 5, do fp16 weight storage and
+  inference-only allocation (no DJDY for frozen graphs).
