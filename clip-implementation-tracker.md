@@ -1,0 +1,162 @@
+# Flux text encoders (CLIP-L + T5-XXL): implementation tracker
+
+Branch: `clip-impl`. This is a multi-session effort. Update the checkboxes and
+the session log at the end of each session.
+
+## Goal
+
+Run the two text encoders that Flux conditions on, in Go, on top of
+`toolbox/autograd`. The outputs should match the PyTorch reference
+numerically:
+
+- **CLIP-L** (`clip_l.safetensors`) → pooled vector `[B, 768]`. This is the
+  EOS-token hidden state after the final LayerNorm, with no `text_projection`.
+  It feeds Flux's `vector_in`.
+- **T5-XXL encoder** (`t5xxl_fp16.safetensors`) → token sequence
+  `[B, ≥256, 4096]`. It feeds Flux's `txt_in`.
+
+Non-goals for now: training or finetuning the encoders. Flux keeps both frozen,
+and finetuning can cache their outputs. We still want the ops to have backprop,
+because Gemma will need it.
+
+Most of these ops (attention, softmax, LayerNorm/RMSNorm, GELU variants,
+gated FFN) are also building blocks for Gemma. Write them generically.
+
+## Reference material
+
+- Weights: `~/project/ComfyUI/models/text_encoders/{clip_l,t5xxl_fp16}.safetensors`
+  (both F16).
+- ComfyUI reference implementations:
+  - `comfy/clip_model.py`: CLIP text transformer. Causal mask at line ~174;
+    pooled output via EOS argmax at line ~189.
+  - `comfy/sd1_clip.py`: `SDClipModel` wrapper (layer selection, padding).
+  - `comfy/text_encoders/t5.py`: T5 encoder.
+  - `comfy/text_encoders/flux.py`: `FluxClipModel` and `FluxTokenizer`. Shows
+    which outputs Flux keeps.
+  - `comfy/ldm/flux/model.py`: how Flux consumes them (`txt_in`, `vector_in`,
+    `guidance_in`).
+- Tokenizer data:
+  - CLIP: `~/project/ComfyUI/comfy/sd1_tokenizer/{vocab.json,merges.txt}`
+  - T5: `~/project/ComfyUI/comfy/text_encoders/t5_tokenizer/tokenizer.json`
+- Python with torch/transformers/safetensors: `~/project/ComfyUI/venv`. Use it
+  to generate golden outputs; don't add torch to `python/venv`.
+
+### CLIP-L text model (openai/clip-vit-large-patch14)
+
+| | |
+|---|---|
+| vocab | 49408 (BOS 49406, EOS 49407, pad = EOS for SD/Flux usage) |
+| context | 77 tokens, learned absolute position embedding `[77, 768]` |
+| layers / width / heads | 12 / 768 / 12 (head dim 64) |
+| MLP | 768 → 3072 → 768, `quick_gelu(x) = x·sigmoid(1.702x)` |
+| norm | pre-LN LayerNorm (eps 1e-5) with bias; `final_layer_norm` at the end |
+| attention | **causal mask**, scaled by 1/√64, q/k/v/out projections all have bias |
+| pooled | `final_layer_norm(x)[b, index of first EOS token]` |
+
+Tensor names look like `text_model.encoder.layers.N.{layer_norm1,self_attn.{q,k,v,out}_proj,layer_norm2,mlp.fc1,mlp.fc2}`,
+plus `text_model.embeddings.*` and `text_model.final_layer_norm`. 196 tensors,
+123M params.
+
+### T5 v1.1 XXL encoder
+
+| | |
+|---|---|
+| vocab | 32128, SentencePiece/Unigram; EOS `</s>` = 1, pad = 0, no BOS |
+| layers / width / heads | 24 / 4096 / 64 (head dim 64) |
+| FFN | gated GELU: `wo(gelu_tanh(wi_0 x) * wi_1 x)`, inner 10240, no biases |
+| norm | RMSNorm (no mean subtraction, no bias), eps 1e-6, pre-norm; `final_layer_norm` at the end |
+| attention | bidirectional plus padding mask, **no 1/√d scaling**, no biases |
+| positions | no position embeddings. Relative position bias, 32 buckets, max distance 128, bidirectional bucketing. Stored only in block 0 (`relative_attention_bias.weight [32, 64]`) and shared by all layers |
+
+220 tensors, 4.9B params, about 9.8 GB in F16 and about 19.6 GB as F32.
+
+## Phases
+
+### Phase 0: Infrastructure
+- [ ] safetensors reader in Go (header parse, mmap or streamed read, F16/BF16/F32 → `array.AF32`).
+      Nothing in the repo reads safetensors yet.
+- [ ] fp16 → fp32 conversion (`float16` bits → `float32`), with tests.
+- [ ] Golden-output script (`python/`, run with ComfyUI's venv) that dumps
+      tokens, intermediate activations and final outputs for a few fixed prompts
+      to `.npz`/`.safetensors` under a gitignored testdata dir.
+- [ ] Decide test gating for tests that need the large weight files (skip
+      when files are absent; env var for the path).
+
+### Phase 1: Ops needed by both encoders (and Gemma)
+Each op needs: an autograd `OpType`, a forward pass, backprop, a simdops
+implementation, a wgpuops implementation, and gradient-check tests in the style
+of the existing `value_test.go`.
+
+- [ ] Elementwise `Mul` (needed for gated FFN and scaling)
+- [ ] Batched `MatMul` (`[..., M, K] × [..., K, N]`) for QKᵀ and attn·V
+- [ ] `Transpose`/`Permute` for heads: `[B, T, H, D] ↔ [B, H, T, D]`
+- [ ] Dense layer applied over a leading token dim (`[B, T, in] → [B, T, out]`);
+      check whether the existing `DenseLayer` + `Reshape` already covers this
+- [ ] `Softmax` over the last axis, with an additive mask input (causal, padding,
+      relative bias)
+- [ ] `LayerNorm` (weight + bias)
+- [ ] `RMSNorm` (weight only)
+- [ ] `QuickGELU`
+- [ ] `GELU` (tanh approximation)
+- [ ] Gather rows by index (CLIP pooled EOS selection)
+- [ ] Scalar scale (1/√d), or fold it into MatMul
+
+### Phase 2: CLIP tokenizer
+- [ ] Reuse or generalize `bpe/`. CLIP BPE differs from GPT-2's: it lowercases,
+      cleans whitespace, uses a different pre-tokenize regex, and marks
+      end-of-word with `</w>` instead of byte-level spaces.
+- [ ] BOS/EOS wrapping, truncate to 77, pad with EOS.
+- [ ] Test against HF `CLIPTokenizer` on several prompts.
+
+### Phase 3: CLIP-L text model
+- [ ] Weight loading by tensor name into autograd `Parameter`s.
+- [ ] Embeddings (token + position), 12 encoder layers, final LN, pooled gather.
+- [ ] Match HF `CLIPTextModel` per layer and for the pooled output (target
+      max abs err about 1e-3 against the fp32 reference).
+- [ ] Run on CPU (simdops) and GPU (wgpuops).
+
+### Phase 4: T5 tokenizer
+- [ ] SentencePiece Unigram from `tokenizer.json` (Viterbi over vocab scores,
+      `▁` whitespace marker, NFKC-ish normalization as specified in the file).
+- [ ] Append EOS, pad to ≥256 with pad id 0.
+- [ ] Test against HF `T5TokenizerFast`.
+
+### Phase 5: T5-XXL encoder
+- [ ] Relative position bucket computation and bias tensor `[H, T, T]`.
+- [ ] 24 blocks, final RMSNorm.
+- [ ] Memory: 19.6 GB as fp32 likely won't fit on the GPU. See open questions.
+- [ ] Match HF `T5EncoderModel` output.
+
+### Phase 6: Flux conditioning glue
+- [ ] `EncodeFlux(clipPrompt, t5Prompt string) (txt [B,T,4096], vec [B,768])`
+      equivalent to `CLIPTextEncodeFlux`, with the guidance value passed through.
+- [ ] Optional: a cmd to cache encodings for a caption dataset (for finetuning).
+
+## Open questions / decisions
+
+- **fp16 storage on the accelerator: DECIDED (2026-12-05).** Phases 0–4 use
+  fp32 throughout; F16/BF16 weights are converted to fp32 at load. Before
+  Phase 5, add **fp16 storage with fp32 compute** for weight tensors only. On
+  wgpu, weights are stored packed in `u32` and widened with WGSL's built-in
+  `unpack2x16float`, so the optional `shader-f16` feature isn't needed. Only
+  the ops that read large weights need the narrow path (Dense, MatMul with a
+  weight operand, Embedding); activations and gradients stay fp32.
+  - Why: target machine is an RTX 5080 (16 GB VRAM) with 60 GB RAM. CLIP-L is
+    0.5 GB at fp32, so it doesn't need fp16. T5-XXL is 19.6 GB at fp32 and
+    9.8 GB at fp16, so it only fits in fp16. Computing fully in fp16 is not
+    the goal: T5 is known to overflow in fp16.
+  - Meanwhile: keep the element type out of hard-coded assumptions in new
+    code that handles weights, so adding a narrow storage path later is a
+    contained change.
+  - Later: Flux-dev is 24 GB even at fp16, so it will need fp8 storage or
+    layer-by-layer offloading. Design the narrow-storage path so it can be
+    extended to those.
+- **Inference-only mode for autograd.** Can we skip allocating DJDY buffers for
+  frozen graphs? That matters for T5's memory use.
+- **Op granularity.** Should attention be one fused op or built from
+  MatMul/Softmax primitives? Primitives are simpler to gradient-check; a fused
+  op is faster. Start with primitives.
+
+## Session log
+
+- 2026-12-05: Created branch and this tracker. No code yet.
