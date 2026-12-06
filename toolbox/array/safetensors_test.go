@@ -1,0 +1,302 @@
+package array
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// TestF16Exhaustive checks every binary16 bit pattern against a conversion
+// written independently, from the format's definition.
+func TestF16Exhaustive(t *testing.T) {
+	for h := range 1 << 16 {
+		sign := 1.0
+		if h&0x8000 != 0 {
+			sign = -1.0
+		}
+		exp := (h >> 10) & 0x1f
+		mant := float64(h & 0x3ff)
+
+		var want float64
+		switch {
+		case exp == 0x1f && mant == 0:
+			want = math.Inf(int(sign))
+		case exp == 0x1f:
+			want = math.NaN()
+		case exp == 0:
+			want = sign * math.Ldexp(mant/1024, -14)
+		default:
+			want = sign * math.Ldexp(1+mant/1024, exp-15)
+		}
+
+		got := f16Table[h]
+		if math.IsNaN(want) {
+			if !math.IsNaN(float64(got)) {
+				t.Fatalf("f16 %#04x: got %v, want NaN", h, got)
+			}
+			continue
+		}
+		if float64(got) != want || math.Signbit(float64(got)) != (sign < 0) {
+			t.Fatalf("f16 %#04x: got %v, want %v", h, got, want)
+		}
+	}
+}
+
+func TestBF16ToF32(t *testing.T) {
+	src := []uint16{0x0000, 0x8000, 0x3f80, 0xc020, 0x7f80, 0xff80, 0x0001}
+	want := []float32{0, float32(math.Copysign(0, -1)), 1, -2.5, float32(math.Inf(1)), float32(math.Inf(-1)), math.Float32frombits(0x00010000)}
+	got := make([]float32, len(src))
+	BF16ToF32(got, src)
+	for i := range want {
+		if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
+			t.Errorf("bf16 %#04x: got %v, want %v", src[i], got[i], want[i])
+		}
+	}
+}
+
+// TestReadReferenceFixture reads a file written by the Python safetensors
+// library (see python/gen_safetensors_testdata.py) and compares each 16-bit
+// tensor against torch's own conversion to float32.
+func TestReadReferenceFixture(t *testing.T) {
+	fh, err := os.Open("testdata/mixed_dtypes.safetensors")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+
+	f, err := OpenSafeTensors(fh)
+	if err != nil {
+		t.Fatalf("OpenSafeTensors: %v", err)
+	}
+
+	if f.Metadata["format"] != "pt" || f.Metadata["note"] != "test fixture" {
+		t.Errorf("Metadata = %v", f.Metadata)
+	}
+	wantNames := []string{"bf16", "expected_bf16", "expected_f16", "expected_f16_2d", "f16", "f16_2d", "f32_4d"}
+	if got := f.Names(); !slices.Equal(got, wantNames) {
+		t.Errorf("Names() = %v, want %v", got, wantNames)
+	}
+	if got := f.Tensors["f16"].DType; got != "F16" {
+		t.Errorf("f16 dtype = %s", got)
+	}
+	if got := f.Tensors["bf16"].DType; got != "BF16" {
+		t.Errorf("bf16 dtype = %s", got)
+	}
+
+	for _, name := range []string{"f16", "bf16", "f16_2d"} {
+		got, err := f.ReadAF32(name)
+		if err != nil {
+			t.Fatalf("ReadAF32(%q): %v", name, err)
+		}
+		want, err := f.ReadAF32("expected_" + name)
+		if err != nil {
+			t.Fatalf("ReadAF32(expected_%q): %v", name, err)
+		}
+		if !slices.Equal(got.Shape, want.Shape) {
+			t.Errorf("%s: shape %v, want %v", name, got.Shape, want.Shape)
+		}
+		for i := range want.V {
+			if math.Float32bits(got.V[i]) != math.Float32bits(want.V[i]) {
+				t.Errorf("%s[%d] = %v, want %v", name, i, got.V[i], want.V[i])
+			}
+		}
+	}
+
+	x, err := f.ReadAF32("f32_4d")
+	if err != nil {
+		t.Fatalf("ReadAF32(f32_4d): %v", err)
+	}
+	if !slices.Equal(x.Shape, []int{2, 3, 1, 2}) || len(x.V) != 12 {
+		t.Errorf("f32_4d: shape %v, len %d", x.Shape, len(x.V))
+	}
+
+	if _, err := f.ReadAF32("missing"); err == nil {
+		t.Error("ReadAF32(missing) succeeded")
+	}
+}
+
+func TestWriteReadRoundTrip(t *testing.T) {
+	in := map[string]*AF32{
+		"a": {V: []float32{1, 2, 3, 4, 5, 6}, Shape: []int{2, 3}},
+		"b": {V: []float32{-1.5}, Shape: []int{1}},
+		"c": {V: make([]float32, 24), Shape: []int{2, 3, 2, 2}},
+	}
+	for i := range in["c"].V {
+		in["c"].V[i] = float32(i) * 0.25
+	}
+
+	var buf bytes.Buffer
+	if err := WriteSafeTensors(&buf, in); err != nil {
+		t.Fatal(err)
+	}
+	out, err := ReadSafeTensors(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != len(in) {
+		t.Fatalf("got %d tensors, want %d", len(out), len(in))
+	}
+	for k, want := range in {
+		got := out[k]
+		if got == nil || !slices.Equal(got.Shape, want.Shape) || !slices.Equal(got.V, want.V) {
+			t.Errorf("%s: got %+v, want %+v", k, got, want)
+		}
+	}
+}
+
+// makeSafeTensors assembles a file from a raw JSON header and data section.
+func makeSafeTensors(header string, data []byte) []byte {
+	var buf bytes.Buffer
+	binary.Write(&buf, binary.LittleEndian, uint64(len(header)))
+	buf.WriteString(header)
+	buf.Write(data)
+	return buf.Bytes()
+}
+
+func TestOpenSafeTensorsErrors(t *testing.T) {
+	testCases := []struct {
+		name    string
+		file    []byte
+		wantErr string
+	}{
+		{
+			name:    "truncated length",
+			file:    []byte{1, 2, 3},
+			wantErr: "header length",
+		},
+		{
+			name:    "header too long",
+			file:    binary.LittleEndian.AppendUint64(nil, 1<<40),
+			wantErr: "exceeds limit",
+		},
+		{
+			name:    "truncated header",
+			file:    makeSafeTensors(`{"a":{}}`, nil)[:12],
+			wantErr: "reading header",
+		},
+		{
+			name:    "bad json",
+			file:    makeSafeTensors(`{"a":`, nil),
+			wantErr: "parsing header",
+		},
+		{
+			name:    "wrong byte length",
+			file:    makeSafeTensors(`{"a":{"dtype":"F16","shape":[3],"data_offsets":[0,8]}}`, make([]byte, 8)),
+			wantErr: "needs 6",
+		},
+		{
+			name:    "backwards offsets",
+			file:    makeSafeTensors(`{"a":{"dtype":"F32","shape":[1],"data_offsets":[4,0]}}`, make([]byte, 4)),
+			wantErr: "bad data_offsets",
+		},
+		{
+			name:    "missing offsets",
+			file:    makeSafeTensors(`{"a":{"dtype":"F32","shape":[1]}}`, make([]byte, 4)),
+			wantErr: "must have 2 elements",
+		},
+		{
+			name:    "negative dim",
+			file:    makeSafeTensors(`{"a":{"dtype":"F32","shape":[-1],"data_offsets":[0,0]}}`, nil),
+			wantErr: "bad shape",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := OpenSafeTensors(bytes.NewReader(tc.file))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("err = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestReadAF32Errors(t *testing.T) {
+	file := makeSafeTensors(
+		`{"i":{"dtype":"I64","shape":[1],"data_offsets":[0,8]},`+
+			`"short":{"dtype":"F32","shape":[2],"data_offsets":[8,16]},`+
+			`"empty":{"dtype":"F32","shape":[0],"data_offsets":[0,0]}}`,
+		make([]byte, 12), // "short" runs past the end of the file.
+	)
+	f, err := OpenSafeTensors(bytes.NewReader(file))
+	if err != nil {
+		t.Fatalf("OpenSafeTensors: %v", err)
+	}
+	for name, wantErr := range map[string]string{
+		"i":     "unsupported dtype I64",
+		"short": "while reading",
+		"empty": "zero elements",
+	} {
+		if _, err := f.ReadAF32(name); err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("ReadAF32(%q): err = %v, want containing %q", name, err, wantErr)
+		}
+	}
+}
+
+// TestRealTextEncoders opens the Flux text encoder checkpoints, if
+// ML_TEXT_ENCODERS_DIR points at a directory containing them.
+func TestRealTextEncoders(t *testing.T) {
+	dir := os.Getenv("ML_TEXT_ENCODERS_DIR")
+	if dir == "" {
+		t.Skip("ML_TEXT_ENCODERS_DIR not set")
+	}
+
+	testCases := []struct {
+		file       string
+		numTensors int
+		numParams  int
+		probe      string
+		probeShape []int
+	}{
+		{"clip_l.safetensors", 196, 123_060_480, "text_model.embeddings.position_embedding.weight", []int{77, 768}},
+		{"t5xxl_fp16.safetensors", 220, 4_893_906_944, "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight", []int{32, 64}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.file, func(t *testing.T) {
+			fh, err := os.Open(filepath.Join(dir, tc.file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fh.Close()
+
+			f, err := OpenSafeTensors(fh)
+			if err != nil {
+				t.Fatalf("OpenSafeTensors: %v", err)
+			}
+			if len(f.Tensors) != tc.numTensors {
+				t.Errorf("%d tensors, want %d", len(f.Tensors), tc.numTensors)
+			}
+			params := 0
+			for _, info := range f.Tensors {
+				params += info.NumElements()
+			}
+			if params != tc.numParams {
+				t.Errorf("%d params, want %d", params, tc.numParams)
+			}
+
+			x, err := f.ReadAF32(tc.probe)
+			if err != nil {
+				t.Fatalf("ReadAF32: %v", err)
+			}
+			if !slices.Equal(x.Shape, tc.probeShape) {
+				t.Errorf("shape %v, want %v", x.Shape, tc.probeShape)
+			}
+			nonzero := 0
+			for _, v := range x.V {
+				if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+					t.Fatalf("non-finite value %v", v)
+				}
+				if v != 0 {
+					nonzero++
+				}
+			}
+			if nonzero == 0 {
+				t.Error("tensor is all zeros")
+			}
+		})
+	}
+}

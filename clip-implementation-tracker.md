@@ -73,14 +73,22 @@ plus `text_model.embeddings.*` and `text_model.final_layer_norm`. 196 tensors,
 ## Phases
 
 ### Phase 0: Infrastructure
-- [ ] safetensors reader in Go (header parse, mmap or streamed read, F16/BF16/F32 → `array.AF32`).
-      Nothing in the repo reads safetensors yet.
-- [ ] fp16 → fp32 conversion (`float16` bits → `float32`), with tests.
+- [x] safetensors reader: `array.OpenSafeTensors` in `toolbox/array/safetensors.go`.
+      Parses only the header; `ReadAF32(name)` loads one tensor on demand
+      (F32/F16/BF16 → fp32, any rank); `ReadBytes` gives raw stored bytes
+      for the later fp16 storage path. Replaced the old F32-only, rank ≤3,
+      read-everything `ReadSafeTensors`, which had no callers and would have
+      failed on both checkpoints.
+- [x] fp16 → fp32 conversion (`F16ToF32` via a 64K lookup table,
+      `BF16ToF32`), with an exhaustive test over all 65536 f16 bit patterns
+      and a fixture written by the Python safetensors library
+      (`python/gen_safetensors_testdata.py` → `toolbox/array/testdata/`).
 - [ ] Golden-output script (`python/`, run with ComfyUI's venv) that dumps
       tokens, intermediate activations and final outputs for a few fixed prompts
       to `.npz`/`.safetensors` under a gitignored testdata dir.
-- [ ] Decide test gating for tests that need the large weight files (skip
-      when files are absent; env var for the path).
+- [x] Test gating for the large weight files: tests needing them read
+      `ML_TEXT_ENCODERS_DIR` and skip when it is unset. Run with
+      `ML_TEXT_ENCODERS_DIR=~/project/ComfyUI/models/text_encoders go test ./...`.
 
 ### Phase 1: Ops needed by both encoders (and Gemma)
 Each op needs: an autograd `OpType`, a forward pass, backprop, a simdops
@@ -157,6 +165,17 @@ of the existing `value_test.go`.
   MatMul/Softmax primitives? Primitives are simpler to gradient-check; a fused
   op is faster. Start with primitives.
 
+## Known unrelated issues
+
+- `TestConv2DConformance` in `toolbox/` fails on the wgpu backend for the
+  `x1x1030x1030x1_w2x3x3` stride-1 pad-1 case (`Conv2D.V[24672] = 42`). This
+  is already broken on `main` (commit 6d906ec). The value 42 looks like an
+  output that was never written; possibly a dispatch-size limit for large
+  inputs. Not caused by this branch.
+
 ## Session log
 
 - 2026-12-05: Created branch and this tracker. No code yet.
+- 2026-12-05: Decided fp32-first / fp16-storage-later. Phase 0: safetensors
+  reader + fp16/bf16 conversion done and tested against both real
+  checkpoints. Next: golden-output script, then Phase 1 ops.
