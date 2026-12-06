@@ -7,8 +7,10 @@ import (
 	"slices"
 
 	"github.com/ahmedtd/ml/toolbox"
+	"github.com/ahmedtd/ml/toolbox/act"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/conv"
+	"github.com/ahmedtd/ml/toolbox/matmul"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
@@ -23,6 +25,12 @@ const (
 	OpConv2D
 	OpReshape
 	OpEmbedding
+	OpMul
+	OpActivation
+	OpMatMul
+	OpPermute
+	OpSoftmax
+	OpNormalize
 )
 
 // Value is a node in a computation graph.
@@ -48,6 +56,21 @@ type Value struct {
 
 	// Conv holds the stride and padding of an OpConv2D node.
 	Conv conv.Params
+
+	// Act is the function of an OpActivation node.
+	Act act.Activation
+
+	// MatMul holds the transposes and scale of an OpMatMul node.  Its
+	// Accumulate is always false.
+	MatMul matmul.Params
+
+	// Perm is the axis permutation of an OpPermute node.
+	Perm []int
+
+	// Eps and Center configure an OpNormalize node; see
+	// toolbox.Accelerator.Normalize.
+	Eps    float32
+	Center bool
 
 	// Trainable marks a parameter: a concrete value that an optimizer should
 	// update using DJDY.  See Parameter.
@@ -91,10 +114,11 @@ func Parameter(y *array.AF32) *Value {
 	return v
 }
 
+// Add constructs an OpAdd node, a + b elementwise.  b may be broadcast: its
+// shape must be a suffix of a's (see toolbox.Accelerator), as for a bias or
+// an attention mask.
 func Add(a, b *Value) *Value {
-	if !slices.Equal(a.Shape, b.Shape) {
-		panic(fmt.Sprintf("Add: shapes %v and %v differ", a.Shape, b.Shape))
-	}
+	checkSuffix("Add", a, b)
 	return &Value{
 		Op:    OpAdd,
 		X:     []*Value{a, b},
@@ -102,16 +126,22 @@ func Add(a, b *Value) *Value {
 	}
 }
 
+func checkSuffix(op string, a, b *Value) {
+	if len(b.Shape) > len(a.Shape) || !slices.Equal(b.Shape, a.Shape[len(a.Shape)-len(b.Shape):]) {
+		panic(fmt.Sprintf("%s: shape %v isn't a suffix of %v", op, b.Shape, a.Shape))
+	}
+}
+
 // DenseLayer is a helper construct an OpDenseLayer node.  It has good
 // initialization for weights.
 //   - w (outputSize, inputSize)
-//   - x (batchSize, inputSize)
+//   - x (batchSize..., inputSize)
 //   - b (outputSize)
 //
-// Result has shape (batchSize, outputSize)
+// Result has shape (batchSize..., outputSize)
 func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/, *Value /*w*/, *Value /*b*/) {
-	if len(x.Shape) != 2 || x.Shape[1] != inputSize {
-		panic(fmt.Sprintf("DenseLayer input has shape %v, want (batchSize, %d)", x.Shape, inputSize))
+	if len(x.Shape) < 2 || x.Shape[len(x.Shape)-1] != inputSize {
+		panic(fmt.Sprintf("DenseLayer input has shape %v, want (batchSize..., %d)", x.Shape, inputSize))
 	}
 
 	wInit := array.MakeAF32(outputSize, inputSize)
@@ -127,12 +157,35 @@ func DenseLayer(inputSize, outputSize int, x *Value, r *rand.Rand) (*Value /*v*/
 	}
 	b := Parameter(bInit)
 
-	v := &Value{
+	return Linear(x, w, b), w, b
+}
+
+// Linear constructs an OpDenseLayer node from existing weights, such as
+// pretrained ones: y = x * transpose(w) + b.
+//   - x (batchSize..., inputSize)
+//   - w (outputSize, inputSize)
+//   - b (outputSize), or nil for no bias (a zero, non-trainable bias is
+//     used)
+//
+// Result has shape (batchSize..., outputSize).
+func Linear(x, w, b *Value) *Value {
+	if len(w.Shape) != 2 {
+		panic(fmt.Sprintf("Linear: weights must be rank 2 (outputSize, inputSize), got shape %v", w.Shape))
+	}
+	outputSize, inputSize := w.Shape[0], w.Shape[1]
+	if len(x.Shape) < 2 || x.Shape[len(x.Shape)-1] != inputSize {
+		panic(fmt.Sprintf("Linear: input has shape %v, want (batchSize..., %d)", x.Shape, inputSize))
+	}
+	if b == nil {
+		b = Concrete(array.MakeAF32(outputSize))
+	} else if !slices.Equal(b.Shape, []int{outputSize}) {
+		panic(fmt.Sprintf("Linear: bias has shape %v, want (%d)", b.Shape, outputSize))
+	}
+	return &Value{
 		Op:    OpDenseLayer,
 		X:     []*Value{w, x, b},
-		Shape: []int{x.Shape[0], outputSize},
+		Shape: append(slices.Clone(x.Shape[:len(x.Shape)-1]), outputSize),
 	}
-	return v, w, b
 }
 
 // Conv2DLayer constructs an OpConv2D node, a 2D convolution plus bias, with
@@ -216,6 +269,115 @@ func Reshape(x *Value, shape ...int) *Value {
 		X:     []*Value{x},
 		Shape: slices.Clone(shape),
 	}
+}
+
+// Mul constructs an OpMul node, a * b elementwise.  b may be broadcast, as
+// for Add.
+func Mul(a, b *Value) *Value {
+	checkSuffix("Mul", a, b)
+	return &Value{
+		Op:    OpMul,
+		X:     []*Value{a, b},
+		Shape: slices.Clone(a.Shape),
+	}
+}
+
+// Activate constructs an OpActivation node, f(x) elementwise.
+func Activate(f act.Activation, x *Value) *Value {
+	if err := f.Check(); err != nil {
+		panic(fmt.Sprintf("Activate: %v", err))
+	}
+	return &Value{
+		Op:    OpActivation,
+		X:     []*Value{x},
+		Shape: slices.Clone(x.Shape),
+		Act:   f,
+	}
+}
+
+// MatMul constructs an OpMatMul node, a batched matrix product of a and b.
+// See package matmul; p.Accumulate must be false.
+func MatMul(a, b *Value, p matmul.Params) *Value {
+	if p.Accumulate {
+		panic("MatMul: Accumulate is not meaningful in a graph")
+	}
+	yShape := append(slices.Clone(a.Shape[:max(len(a.Shape)-2, 0)]), 0, 0)
+	// Find M and N with a provisional geometry; NewGeometry checks the rest.
+	if len(a.Shape) >= 2 && len(b.Shape) >= 2 {
+		m, n := a.Shape[len(a.Shape)-2], b.Shape[len(b.Shape)-1]
+		if p.TransA {
+			m = a.Shape[len(a.Shape)-1]
+		}
+		if p.TransB {
+			n = b.Shape[len(b.Shape)-2]
+		}
+		yShape[len(yShape)-2], yShape[len(yShape)-1] = m, n
+	}
+	if _, err := matmul.NewGeometry("a", a.Shape, "b", b.Shape, "y", yShape, p); err != nil {
+		panic(fmt.Sprintf("MatMul: %v", err))
+	}
+	return &Value{
+		Op:     OpMatMul,
+		X:      []*Value{a, b},
+		Shape:  yShape,
+		MatMul: p,
+	}
+}
+
+// Permute constructs an OpPermute node: axis d of the result is axis perm[d]
+// of x.  For example, Permute(x, 0, 2, 1, 3) turns (B, T, H, D) into
+// (B, H, T, D).
+func Permute(x *Value, perm ...int) *Value {
+	shape, err := tensor.PermuteShape(x.Shape, perm)
+	if err != nil {
+		panic(fmt.Sprintf("Permute: %v", err))
+	}
+	return &Value{
+		Op:    OpPermute,
+		X:     []*Value{x},
+		Shape: shape,
+		Perm:  slices.Clone(perm),
+	}
+}
+
+// Softmax constructs an OpSoftmax node, a softmax over x's last axis.
+func Softmax(x *Value) *Value {
+	if len(x.Shape) == 0 {
+		panic("Softmax: input must have rank at least 1")
+	}
+	return &Value{
+		Op:    OpSoftmax,
+		X:     []*Value{x},
+		Shape: slices.Clone(x.Shape),
+	}
+}
+
+// Normalize constructs an OpNormalize node, which normalizes x over its last
+// axis without an affine transform: LayerNorm if center, else RMSNorm.  See
+// toolbox.Accelerator.Normalize.
+func Normalize(x *Value, eps float32, center bool) *Value {
+	if len(x.Shape) == 0 {
+		panic("Normalize: input must have rank at least 1")
+	}
+	return &Value{
+		Op:     OpNormalize,
+		X:      []*Value{x},
+		Shape:  slices.Clone(x.Shape),
+		Eps:    eps,
+		Center: center,
+	}
+}
+
+// LayerNorm is LayerNorm over x's last axis with weight w and bias b, both
+// of shape (D), as in torch.nn.LayerNorm.
+func LayerNorm(x, w, b *Value, eps float32) *Value {
+	return Add(Mul(Normalize(x, eps, true), w), b)
+}
+
+// RMSNorm is RMSNorm over x's last axis with weight w, of shape (D), as in
+// T5's T5LayerNorm.  (Gemma's RMSNorm scales by 1 + w; pass w + 1.)
+func RMSNorm(x, w *Value, eps float32) *Value {
+	return Mul(Normalize(x, eps, false), w)
 }
 
 func ReLUValue(x *Value) *Value {
@@ -388,6 +550,24 @@ func ForwardEvaluate(acc toolbox.Accelerator, roots []*Value) error {
 			w, ids := cur.X[0], cur.X[1]
 			err = acc.Embedding(w.Y, ids.Y, cur.Y)
 
+		case OpMul:
+			err = acc.Mul(cur.X[0].Y, cur.X[1].Y, cur.Y)
+
+		case OpActivation:
+			err = acc.Activation(cur.Act, cur.X[0].Y, cur.Y)
+
+		case OpMatMul:
+			err = acc.MatMul(cur.X[0].Y, cur.X[1].Y, cur.Y, cur.MatMul)
+
+		case OpPermute:
+			err = acc.Permute(cur.X[0].Y, cur.Y, cur.Perm, false)
+
+		case OpSoftmax:
+			err = acc.Softmax(cur.X[0].Y, cur.Y)
+
+		case OpNormalize:
+			err = acc.Normalize(cur.X[0].Y, cur.Y, cur.Eps, cur.Center)
+
 		default:
 			err = fmt.Errorf("unknown op %v", cur.Op)
 		}
@@ -451,9 +631,17 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 			// Nothing to do --- this node has no inputs.
 
 		case OpAdd:
-			for _, inp := range cur.X {
-				if err == nil && needsGrad[inp] {
-					err = acc.AddInto(inp.DJDY, cur.DJDY)
+			a, b := cur.X[0], cur.X[1]
+			if needsGrad[a] {
+				err = acc.AddInto(a.DJDY, cur.DJDY)
+			}
+			if err == nil && needsGrad[b] {
+				if slices.Equal(a.Shape, b.Shape) {
+					err = acc.AddInto(b.DJDY, cur.DJDY)
+				} else {
+					// b was broadcast, so its gradient sums over the
+					// repetitions.
+					err = acc.BackpropDjdb(cur.DJDY, b.DJDY)
 				}
 			}
 
@@ -494,6 +682,42 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 				err = acc.AddInto(x.DJDY, cur.DJDY)
 			}
 
+		case OpMul:
+			a, b := cur.X[0], cur.X[1]
+			if needsGrad[a] {
+				err = acc.MulAddInto(cur.DJDY, b.Y, a.DJDY)
+			}
+			if err == nil && needsGrad[b] {
+				if slices.Equal(a.Shape, b.Shape) {
+					err = acc.MulAddInto(cur.DJDY, a.Y, b.DJDY)
+				} else {
+					err = acc.MulSumInto(cur.DJDY, a.Y, b.DJDY)
+				}
+			}
+
+		case OpActivation:
+			if x := cur.X[0]; needsGrad[x] {
+				err = acc.ActivationBackprop(cur.Act, x.Y, cur.DJDY, x.DJDY)
+			}
+
+		case OpMatMul:
+			err = matMulBackprop(acc, cur, needsGrad)
+
+		case OpPermute:
+			if x := cur.X[0]; needsGrad[x] {
+				err = acc.Permute(cur.DJDY, x.DJDY, tensor.InversePermutation(cur.Perm), true)
+			}
+
+		case OpSoftmax:
+			if x := cur.X[0]; needsGrad[x] {
+				err = acc.SoftmaxBackprop(cur.Y, cur.DJDY, x.DJDY)
+			}
+
+		case OpNormalize:
+			if x := cur.X[0]; needsGrad[x] {
+				err = acc.NormalizeBackprop(x.Y, cur.DJDY, x.DJDY, cur.Eps, cur.Center)
+			}
+
 		case OpEmbedding:
 			w, ids := cur.X[0], cur.X[1]
 			if needsGrad[ids] {
@@ -514,5 +738,41 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 		}
 	}
 
+	return nil
+}
+
+// matMulBackprop adds the gradients of an OpMatMul node into its inputs'
+// DJDY.  Writing op(A) for A or its transpose (per TransA), and likewise
+// op(B), the forward pass is Y = s op(A) op(B), so
+//
+//	d op(A) = s dY op(B)ᵀ    d op(B) = s op(A)ᵀ dY
+//
+// For a transposed input, the gradient of the stored matrix is the
+// transpose of that.  Each case is one more MatMul, accumulating.
+func matMulBackprop(acc toolbox.Accelerator, cur *Value, needsGrad map[*Value]bool) error {
+	a, b := cur.X[0], cur.X[1]
+	p := cur.MatMul
+	s := p.EffectiveScale()
+	if needsGrad[a] {
+		var err error
+		if !p.TransA {
+			// dA = s dY op(B)ᵀ
+			err = acc.MatMul(cur.DJDY, b.Y, a.DJDY, matmul.Params{TransB: !p.TransB, Scale: s, Accumulate: true})
+		} else {
+			// dA = (s dY op(B)ᵀ)ᵀ = s op(B) dYᵀ
+			err = acc.MatMul(b.Y, cur.DJDY, a.DJDY, matmul.Params{TransA: p.TransB, TransB: true, Scale: s, Accumulate: true})
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if needsGrad[b] {
+		if !p.TransB {
+			// dB = s op(A)ᵀ dY
+			return acc.MatMul(a.Y, cur.DJDY, b.DJDY, matmul.Params{TransA: !p.TransA, Scale: s, Accumulate: true})
+		}
+		// dB = (s op(A)ᵀ dY)ᵀ = s dYᵀ op(A)
+		return acc.MatMul(cur.DJDY, a.Y, b.DJDY, matmul.Params{TransA: true, TransB: p.TransA, Scale: s, Accumulate: true})
+	}
 	return nil
 }

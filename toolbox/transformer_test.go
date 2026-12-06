@@ -48,9 +48,10 @@ func wantErr(t *testing.T, what string, err error, substr string) {
 }
 
 func TestBroadcastOps(t *testing.T) {
-	aShape := []int{2, 3, 4}
+	aShape := []int{1, 2, 3, 4}
 	for accName, acc := range testAccelerators(t) {
-		for _, bShape := range [][]int{{4}, {3, 4}, {2, 3, 4}, {}} {
+		// {2, 3, 4} has as many elements as a, but a shorter shape.
+		for _, bShape := range [][]int{{4}, {3, 4}, {2, 3, 4}, {1, 2, 3, 4}, {}} {
 			t.Run(fmt.Sprintf("%s/b%v", accName, bShape), func(t *testing.T) {
 				r := rand.New(rand.NewSource(1))
 				a, b := randAF32(r, aShape...), randAF32(r, bShape...)
@@ -122,6 +123,7 @@ func TestBroadcastOps(t *testing.T) {
 			a := alloc(t, acc, 2, 3, 4)
 			y := alloc(t, acc, 2, 3, 4)
 			wantErr(t, "Add non-suffix", acc.Add(a, alloc(t, acc, 2, 3), y), "suffix")
+			wantErr(t, "Add same size, not suffix", acc.Add(a, alloc(t, acc, 4, 3, 2), y), "suffix")
 			wantErr(t, "Mul non-suffix", acc.Mul(a, alloc(t, acc, 3), y), "suffix")
 			wantErr(t, "Add bad y", acc.Add(a, alloc(t, acc, 4), alloc(t, acc, 3, 4)), "shape")
 			wantErr(t, "BackpropDjdb non-suffix", acc.BackpropDjdb(a, alloc(t, acc, 2)), "suffix")

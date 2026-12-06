@@ -127,23 +127,35 @@ profiling says so.
 - New shared shape and parameter logic lives in `toolbox/matmul` and `toolbox/act`,
   following the existing `toolbox/conv` pattern.
 
-Each op needs: an autograd `OpType`, a forward pass, backprop, a simdops
-implementation, a wgpuops implementation, and gradient-check tests in the style
-of the existing `value_test.go`.
+Each op has: an `Accelerator` method on simdops and wgpuops, checked
+against a float64 reference on both (`toolbox/transformer_test.go`), and an
+autograd node, gradient-checked against finite differences
+(`toolbox/autograd/transformer_test.go`).
 
-- [ ] Elementwise `Mul` (needed for gated FFN and scaling)
-- [ ] Batched `MatMul` (`[..., M, K] × [..., K, N]`) for QKᵀ and attn·V
-- [ ] `Transpose`/`Permute` for heads: `[B, T, H, D] ↔ [B, H, T, D]`
-- [ ] Dense layer applied over a leading token dim (`[B, T, in] → [B, T, out]`);
-      check whether the existing `DenseLayer` + `Reshape` already covers this
-- [ ] `Softmax` over the last axis, with an additive mask input (causal, padding,
-      relative bias)
-- [ ] `LayerNorm` (weight + bias)
-- [ ] `RMSNorm` (weight only)
-- [ ] `QuickGELU`
-- [ ] `GELU` (tanh approximation)
-- [ ] Gather rows by index (CLIP pooled EOS selection)
-- [ ] Scalar scale (1/√d), or fold it into MatMul
+- [x] Elementwise `Mul` with broadcast, plus `MulAddInto`/`MulSumInto` for its
+      gradients; `Add` now broadcasts; `BackpropDjdb` sums to any suffix
+- [x] Batched `MatMul` with `TransA`/`TransB`/`Scale`/`Accumulate`
+      (`toolbox/matmul`); its backward pass is four more MatMul cases
+- [x] `Permute` (rank ≤ 8)
+- [x] Dense over leading dims; `autograd.Linear(x, w, b)` builds one from
+      existing weights (nil `b` gives no bias)
+- [x] `Softmax` over the last axis
+- [x] `Normalize` (LayerNorm/RMSNorm without affine); `autograd.LayerNorm` and
+      `autograd.RMSNorm` wrappers
+- [x] Activations: `act.GELUTanh`, `act.QuickGELU`, `act.SiLU`
+- [x] Gather rows: no new op, use `Reshape` + `EmbeddingFrom` (see design)
+- [x] Scale: folded into `MatMul`
+- [x] `autograd.Attention(q, k, v, heads, scale, mask)` and
+      `autograd.CausalMask(T)`. A CLIP-style pre-LN causal attention block is
+      checked against a direct float64 implementation
+      (`TestAttentionMatchesReference`).
+
+Not done, deliberately:
+- **Performance.** The wgpu MatMul is a plain 16×16 tiled kernel (one output
+  per thread), and the CPU paths are simple loops. Profile once CLIP-L runs
+  end to end.
+- **Inference-only allocation.** `Allocate` still makes a DJDY for every
+  node (see open questions).
 
 ### Phase 2: CLIP tokenizer
 - [ ] Reuse or generalize `bpe/`. CLIP BPE differs from GPT-2's: it lowercases,
@@ -214,4 +226,8 @@ of the existing `value_test.go`.
 - 2026-12-05: Created branch and this tracker. No code yet.
 - 2026-12-05: Decided fp32-first / fp16-storage-later. Phase 0: safetensors
   reader + fp16/bf16 conversion done and tested against both real
-  checkpoints. Next: golden-output script, then Phase 1 ops.
+  checkpoints.
+- 2026-12-05: Phase 1 done (skipped ahead of the Phase 0 golden-output
+  script; the ops are tested against float64 references instead). Next:
+  the golden-output script (needed to verify Phase 3), then Phase 2, the
+  CLIP tokenizer.

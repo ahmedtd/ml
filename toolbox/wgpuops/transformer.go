@@ -465,9 +465,23 @@ func (acc *Accelerator) broadcast(k *kernel, a, b, out tensor.Tensor, outName st
 
 // Add computes y = a + b elementwise, broadcasting b.
 func (acc *Accelerator) Add(a, b, y tensor.Tensor) error {
+	if err := tensor.CheckSuffix("b", b, "a", a.Shape()); err != nil {
+		return err
+	}
 	if tensor.Size(a.Shape()) == tensor.Size(b.Shape()) {
-		// Same shape (if valid at all): use the simpler kernel.
-		return acc.elementwise(acc.add, []string{"a", "b", "y"}, []tensor.Tensor{a, b, y}, nil, false)
+		// No repetition, though b may lack leading size-1 dimensions: use
+		// the simpler kernel, which needs only the element counts to agree.
+		bufs, err := acc.buffers([]string{"a", "b", "y"}, a, b, y)
+		if err != nil {
+			return err
+		}
+		if err := tensor.CheckShape("y", y, a.Shape()...); err != nil {
+			return err
+		}
+		if bufs[0].n == 0 {
+			return nil
+		}
+		return acc.run(acc.add, elementwiseGrid(bufs[0].n), bufs, []uint32{uint32(bufs[0].n)}, false)
 	}
 	return acc.broadcast(acc.addBroadcast, a, b, y, "y")
 }
