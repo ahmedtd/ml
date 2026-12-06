@@ -83,9 +83,26 @@ plus `text_model.embeddings.*` and `text_model.final_layer_norm`. 196 tensors,
       `BF16ToF32`), with an exhaustive test over all 65536 f16 bit patterns
       and a fixture written by the Python safetensors library
       (`python/gen_safetensors_testdata.py` → `toolbox/array/testdata/`).
-- [ ] Golden-output script (`python/`, run with ComfyUI's venv) that dumps
-      tokens, intermediate activations and final outputs for a few fixed prompts
-      to `.npz`/`.safetensors` under a gitignored testdata dir.
+- [x] Golden-output script: `python/gen_text_encoder_golden.py`
+      `{tokens,clip,t5}`, run with `~/project/ComfyUI/venv/bin/python -I`.
+      - `tokens` writes token ids for 18 tricky prompts (whitespace, NFC/NFD,
+        CJK, emoji, Greek, Turkish İ, special-token text, overlong) from the HF
+        tokenizers ComfyUI uses: `bpe/testdata/clip_tokens.json` and
+        `testdata/t5_tokens.json` (committed; move the latter next to the T5
+        tokenizer in Phase 4).
+      - `clip` writes `testdata/golden/clip_l.safetensors` (gitignored, 10 MB):
+        `input_ids` (I32 `[3,77]`), `hidden_states.{0..12}` (0 = embeddings,
+        i = output of layer i-1, all before the final LN), `last_hidden_state`,
+        `pooled`, for 3 prompts (the third is empty). Built as ComfyUI does for
+        Flux. HF's output was cross-checked against ComfyUI's own
+        `comfy/clip_model.py`: max diff 5e-6.
+      - `t5` writes `testdata/golden/t5xxl.safetensors` (gitignored, 42 MB):
+        `input_ids` (I32 `[2,256]`), `hidden_states.{0,1,2,23}` (input to that
+        block), `last_hidden_state` (after the final norm), for the first 2
+        prompts. 21 s and 30 GB peak RAM on CPU.
+      - Prompts are stored as JSON in the safetensors metadata key `prompts`.
+      - transformers 5 quirk: `CLIPTextModel` keys no longer have the
+        `text_model.` prefix; the script strips it when loading.
 - [x] Test gating for the large weight files: tests needing them read
       `ML_TEXT_ENCODERS_DIR` and skip when it is unset. Run with
       `ML_TEXT_ENCODERS_DIR=~/project/ComfyUI/models/text_encoders go test ./...`.
@@ -158,11 +175,25 @@ Not done, deliberately:
   node (see open questions).
 
 ### Phase 2: CLIP tokenizer
-- [ ] Reuse or generalize `bpe/`. CLIP BPE differs from GPT-2's: it lowercases,
-      cleans whitespace, uses a different pre-tokenize regex, and marks
-      end-of-word with `</w>` instead of byte-level spaces.
-- [ ] BOS/EOS wrapping, truncate to 77, pad with EOS.
-- [ ] Test against HF `CLIPTokenizer` on several prompts.
+- [x] `bpe.CLIPTokenizer` in `bpe/clip.go`, with the vocab and merges
+      embedded (`bpe/clip_{vocab.json,merges.txt}`, copied from ComfyUI). It
+      mirrors the HF tokenizers pipeline (transformers 5 `CLIPTokenizer` is
+      tokenizers-backed; ftfy is not involved): split out literal
+      `<|startoftext|>`/`<|endoftext|>`, then NFC, then whitespace runs → one
+      space, then lowercase (with U+0130 İ → `i̇`, matching Rust's full
+      lowercase mapping), then the split regex, then GPT-2 byte alphabet, then
+      BPE by merge rank with `</w>` on the last symbol. It's a separate
+      implementation from the GPT-2 code in `bpe.go`, whose byte mapping
+      (`+256` per rune) isn't GPT-2's real `bytes_to_unicode`.
+- [x] `EncodeContext`: BOS + ids + EOS, truncate to 77 (keeping EOS), pad
+      with EOS. ComfyUI splits overflow into more 77-token chunks, but Flux
+      only uses the first chunk's pooled output, so truncation is equivalent.
+- [x] Matches HF on all 18 golden prompts (`TestCLIPTokenizerMatchesHF`). I
+      checked that removing NFC or the İ case makes it fail. About 13 µs per
+      prompt.
+- Not supported: ComfyUI's prompt-weighting syntax (`(word:1.2)`) and
+  `embedding:` references. Weights don't affect Flux's pooled CLIP output
+  anyway, but they do change the T5 sequence.
 
 ### Phase 3: CLIP-L text model
 - [ ] Weight loading by tensor name into autograd `Parameter`s.
@@ -231,3 +262,7 @@ Not done, deliberately:
   script; the ops are tested against float64 references instead). Next:
   the golden-output script (needed to verify Phase 3), then Phase 2, the
   CLIP tokenizer.
+- 2026-12-06: Golden-output script done, with goldens for both models.
+  Phase 2 (CLIP tokenizer) done. Next: Phase 3, the CLIP-L model. Before
+  running goldens, regenerate them with
+  `python/gen_text_encoder_golden.py clip` (they're gitignored).

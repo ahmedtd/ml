@@ -10,6 +10,7 @@ require (
 	github.com/google/go-cmp v0.5.8
 	github.com/google/subcommands v1.2.0
 	github.com/sbinet/npyio v0.8.0
+	golang.org/x/text v0.41.0
 )
 
 require (
