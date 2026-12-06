@@ -1,7 +1,6 @@
 package wgpuops
 
 import (
-	"fmt"
 	"math"
 
 	"github.com/ahmedtd/ml/toolbox/tensor"
@@ -59,11 +58,6 @@ func (acc *Accelerator) elementwise(k *kernel, names []string, ts []tensor.Tenso
 		return nil
 	}
 	return acc.run(k, elementwiseGrid(n), bufs, append([]uint32{uint32(n)}, extraParams...), dynamic)
-}
-
-// Add computes y = a + b elementwise.
-func (acc *Accelerator) Add(a, b, y tensor.Tensor) error {
-	return acc.elementwise(acc.add, []string{"a", "b", "y"}, []tensor.Tensor{a, b, y}, nil, false)
 }
 
 // AddInto computes dst += src elementwise.  They must have the same number
@@ -128,23 +122,6 @@ func (acc *Accelerator) SparseCategoricalCrossEntropyLossGradient(y, a, djda ten
 		[]uint32{uint32(batchSize), uint32(numClasses)}, false)
 }
 
-// denseShapes validates the shapes of a dense layer's weights w (outputSize,
-// inputSize) and a batch-major tensor bx (batchSize, inputSize).
-func denseShapes(w, bx tensor.Tensor, bxName string) (batchSize, inputSize, outputSize int, err error) {
-	if err := tensor.CheckRank("w", w, 2); err != nil {
-		return 0, 0, 0, err
-	}
-	if err := tensor.CheckRank(bxName, bx, 2); err != nil {
-		return 0, 0, 0, err
-	}
-	outputSize, inputSize = w.Shape()[0], w.Shape()[1]
-	batchSize = bx.Shape()[0]
-	if err := tensor.CheckShape(bxName, bx, batchSize, inputSize); err != nil {
-		return 0, 0, 0, err
-	}
-	return batchSize, inputSize, outputSize, nil
-}
-
 // runTiled runs one of the tiled matrix-product kernels over a (wgX, wgY)
 // grid of output tiles, unless the output is empty.
 func (acc *Accelerator) runTiled(k *kernel, outSize, wgX, wgY int, bufs []*buffer, params ...uint32) error {
@@ -165,14 +142,14 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	batchSize, inputSize, outputSize, err := denseShapes(w, x, "x")
+	batchSize, inputSize, outputSize, err := tensor.DenseShapes(w, x, "x")
 	if err != nil {
 		return err
 	}
 	if err := tensor.CheckShape("b", b, outputSize); err != nil {
 		return err
 	}
-	if err := tensor.CheckShape("y", y, batchSize, outputSize); err != nil {
+	if err := tensor.CheckBatchShape("y", y, x, outputSize); err != nil {
 		return err
 	}
 	return acc.runTiled(acc.dense, batchSize*outputSize,
@@ -187,11 +164,11 @@ func (acc *Accelerator) BackpropDjdw(x, djdy, djdw tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	batchSize, inputSize, outputSize, err := denseShapes(djdw, x, "x")
+	batchSize, inputSize, outputSize, err := tensor.DenseShapes(djdw, x, "x")
 	if err != nil {
 		return err
 	}
-	if err := tensor.CheckShape("djdy", djdy, batchSize, outputSize); err != nil {
+	if err := tensor.CheckBatchShape("djdy", djdy, x, outputSize); err != nil {
 		return err
 	}
 	return acc.runTiled(acc.djdw, outputSize*inputSize,
@@ -206,11 +183,11 @@ func (acc *Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	batchSize, inputSize, outputSize, err := denseShapes(w, djdx, "djdx")
+	batchSize, inputSize, outputSize, err := tensor.DenseShapes(w, djdx, "djdx")
 	if err != nil {
 		return err
 	}
-	if err := tensor.CheckShape("djdy", djdy, batchSize, outputSize); err != nil {
+	if err := tensor.CheckBatchShape("djdy", djdy, djdx, outputSize); err != nil {
 		return err
 	}
 	return acc.runTiled(acc.djdx, batchSize*inputSize,
@@ -218,33 +195,19 @@ func (acc *Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
 		uint32(batchSize), uint32(inputSize), uint32(outputSize))
 }
 
-// BackpropDjdb adds the gradient of the loss with respect to a layer's
-// biases into djdb, summing djdy over all but its last dimension.  See
-// toolbox.Accelerator.
+// BackpropDjdb adds the gradient of the loss with respect to a broadcast
+// operand into djdb, summing djdy over the leading dimensions that djdb
+// lacks.  See toolbox.Accelerator.
+//
+// A split sum (see split.go), since there may be many more rows than
+// outputs: for a conv layer's bias, a row for every pixel of every image.
 func (acc *Accelerator) BackpropDjdb(djdy, djdb tensor.Tensor) error {
 	bufs, err := acc.buffers([]string{"djdy", "djdb"}, djdy, djdb)
 	if err != nil {
 		return err
 	}
-	shape := djdy.Shape()
-	if len(shape) == 0 {
-		return fmt.Errorf("djdy must have rank at least 1")
-	}
-	outputSize := shape[len(shape)-1]
-	if err := tensor.CheckShape("djdb", djdb, outputSize); err != nil {
+	if err := tensor.CheckSuffix("djdb", djdb, "djdy", djdy.Shape()); err != nil {
 		return err
 	}
-	rows := tensor.Size(shape[:len(shape)-1])
-
-	// A split sum (see split.go), since there may be many more rows than
-	// outputs: for a conv layer's bias, a row for every pixel of every image.
-	tilesX := ceilDiv(outputSize, tileSize)
-	maxWG := int(acc.limits.MaxComputeWorkgroupsPerDimension)
-	if tilesX > maxWG {
-		return fmt.Errorf("djdb dispatch of %d workgroups exceeds device limit of %d per dimension", tilesX, maxWG)
-	}
-	splits, splitRows := sumSplits(rows, tilesX, maxWG)
-	return acc.runSplitSum(acc.colSumPartial, grid{uint32(tilesX), uint32(splits), 1},
-		bufs[:1], splits, bufs[1],
-		uint32(rows), uint32(outputSize), uint32(splitRows))
+	return acc.splitColumnSum(acc.colSumPartial, bufs[:1], bufs[1])
 }

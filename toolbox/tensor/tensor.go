@@ -76,3 +76,83 @@ func EmbeddingShapes(wName string, w, ids Tensor, yName string, y Tensor) (vocab
 	}
 	return vocabSize, dim, Size(ids.Shape()), nil
 }
+
+// CheckSuffix verifies that t's shape equals the trailing dimensions of
+// shape, so that t can be broadcast over a tensor of that shape by repeating
+// it along the leading dimensions.  For example, (3, 4) and (4) are suffixes
+// of (2, 3, 4).  name and ofName are used in the error message.
+func CheckSuffix(name string, t Tensor, ofName string, shape []int) error {
+	ts := t.Shape()
+	if len(ts) > len(shape) || !slices.Equal(ts, shape[len(shape)-len(ts):]) {
+		return fmt.Errorf("%s has shape %v, which isn't a suffix of %s's shape %v", name, ts, ofName, shape)
+	}
+	return nil
+}
+
+// MaxPermuteRank is the highest rank Permute supports.
+const MaxPermuteRank = 8
+
+// PermuteShape validates perm as a permutation of the axes of a tensor of the
+// given shape, and returns the permuted shape: out[i] = shape[perm[i]].
+func PermuteShape(shape, perm []int) ([]int, error) {
+	if len(perm) != len(shape) {
+		return nil, fmt.Errorf("permutation %v has length %d, want the rank of %v", perm, len(perm), shape)
+	}
+	if len(shape) > MaxPermuteRank {
+		return nil, fmt.Errorf("permute of rank %d exceeds maximum %d", len(shape), MaxPermuteRank)
+	}
+	seen := make([]bool, len(perm))
+	out := make([]int, len(perm))
+	for i, p := range perm {
+		if p < 0 || p >= len(perm) || seen[p] {
+			return nil, fmt.Errorf("%v is not a permutation of 0..%d", perm, len(perm)-1)
+		}
+		seen[p] = true
+		out[i] = shape[p]
+	}
+	return out, nil
+}
+
+// InversePermutation returns the permutation that undoes perm.
+func InversePermutation(perm []int) []int {
+	inv := make([]int, len(perm))
+	for i, p := range perm {
+		inv[p] = i
+	}
+	return inv
+}
+
+// Strides returns the row-major strides of a tensor of the given shape.
+func Strides(shape []int) []int {
+	s := make([]int, len(shape))
+	n := 1
+	for i := len(shape) - 1; i >= 0; i-- {
+		s[i] = n
+		n *= shape[i]
+	}
+	return s
+}
+
+// DenseShapes validates the shapes of a dense layer's weights w (outputSize,
+// inputSize) and a batch-major tensor bx (batch..., inputSize), with at least
+// one leading batch dimension.  batchSize is the product of bx's leading
+// dimensions.
+func DenseShapes(w, bx Tensor, bxName string) (batchSize, inputSize, outputSize int, err error) {
+	if err := CheckRank("w", w, 2); err != nil {
+		return 0, 0, 0, err
+	}
+	outputSize, inputSize = w.Shape()[0], w.Shape()[1]
+	s := bx.Shape()
+	if len(s) < 2 || s[len(s)-1] != inputSize {
+		return 0, 0, 0, fmt.Errorf("%s has shape %v, want (batch..., %d)", bxName, s, inputSize)
+	}
+	return Size(s[:len(s)-1]), inputSize, outputSize, nil
+}
+
+// CheckBatchShape verifies that t has the shape of bx with its last
+// dimension replaced by n: the shape of a dense layer's output (or output
+// gradient) given its input bx, or vice versa.
+func CheckBatchShape(name string, t, bx Tensor, n int) error {
+	s := bx.Shape()
+	return CheckShape(name, t, append(slices.Clone(s[:len(s)-1]), n)...)
+}

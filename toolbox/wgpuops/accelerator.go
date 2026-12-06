@@ -65,6 +65,19 @@ type Accelerator struct {
 	embedding        *kernel
 	embeddingDjdw    *kernel
 
+	addBroadcast         *kernel
+	mul                  *kernel
+	mulAddInto           *kernel
+	colSumProductPartial *kernel
+	activation           *kernel
+	activationBackprop   *kernel
+	matmul               *kernel
+	permute              *kernel
+	softmax              *kernel
+	softmaxBackprop      *kernel
+	normalize            *kernel
+	normalizeBackprop    *kernel
+
 	// nextID numbers buffers, for cache keys.  IDs are never reused.
 	nextID uint64
 
@@ -180,6 +193,18 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		{&acc.adam, "adam", adamWGSL, []gputypes.BufferBindingType{ro, rw, rw, rw, uni}},
 		{&acc.embedding, "embedding", embeddingWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.embeddingDjdw, "embedding-djdw", embeddingDjdwWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.addBroadcast, "add-broadcast", addBroadcastWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.mul, "mul", mulWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.mulAddInto, "mul-add-into", mulAddIntoWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.colSumProductPartial, "col-sum-product-partial", colSumProductPartialWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.activation, "activation", activationWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
+		{&acc.activationBackprop, "activation-backprop", activationBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.matmul, "matmul", matmulWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.permute, "permute", permuteWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
+		{&acc.softmax, "softmax", softmaxWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
+		{&acc.softmaxBackprop, "softmax-backprop", softmaxBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.normalize, "normalize", normalizeWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
+		{&acc.normalizeBackprop, "normalize-backprop", normalizeBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 	} {
 		*k.dst, err = newKernel(acc.device, k.label, k.wgsl, k.bindings...)
 		if err != nil {
@@ -196,6 +221,9 @@ func (acc *Accelerator) kernels() []*kernel {
 		acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx, acc.add, acc.addInto,
 		acc.relu, acc.reluBackprop, acc.crossEntropyGrad, acc.adam,
 		acc.embedding, acc.embeddingDjdw,
+		acc.addBroadcast, acc.mul, acc.mulAddInto, acc.colSumProductPartial,
+		acc.activation, acc.activationBackprop, acc.matmul, acc.permute,
+		acc.softmax, acc.softmaxBackprop, acc.normalize, acc.normalizeBackprop,
 	}
 }
 

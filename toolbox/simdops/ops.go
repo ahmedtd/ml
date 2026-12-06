@@ -111,13 +111,16 @@ func (Accelerator) Add(a, b, y tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	if err := checkSameShapes([]string{"a", "b", "y"}, a, b, y); err != nil {
+	if err := checkBroadcast(a, b, y); err != nil {
 		return err
 	}
 	av, bv, yv := h[0].V, h[1].V, h[2].V
-	for i := range yv {
-		yv[i] = av[i] + bv[i]
-	}
+	forBroadcastRows(len(av), len(bv), func(off int) {
+		ar, yr := av[off:off+len(bv)], yv[off:off+len(bv)]
+		for i, v := range bv {
+			yr[i] = ar[i] + v
+		}
+	})
 	return nil
 }
 
@@ -163,6 +166,26 @@ func (Accelerator) ReLUBackprop(x, djdy, djdx tensor.Tensor) error {
 	return nil
 }
 
+// checkBroadcast validates the shapes for an elementwise op y = a op b with
+// b broadcast: b's shape must be a suffix of a's, and y must have a's shape.
+func checkBroadcast(a, b, y tensor.Tensor) error {
+	if err := tensor.CheckSuffix("b", b, "a", a.Shape()); err != nil {
+		return err
+	}
+	return tensor.CheckShape("y", y, a.Shape()...)
+}
+
+// forBroadcastRows calls f with the offset of each repetition of a broadcast
+// operand of size nb within a tensor of size n.
+func forBroadcastRows(n, nb int, f func(off int)) {
+	if nb == 0 {
+		return
+	}
+	for off := 0; off < n; off += nb {
+		f(off)
+	}
+}
+
 func checkSameShapes(names []string, ts ...tensor.Tensor) error {
 	for i := 1; i < len(ts); i++ {
 		if err := tensor.CheckShape(names[i], ts[i], ts[0].Shape()...); err != nil {
@@ -189,36 +212,19 @@ func DenseDot3(x, y, z []float32) float32 {
 	return denseDot3SIMD(x, y, z)
 }
 
-// denseShapes validates the shapes of a dense layer's weights w (outputSize,
-// inputSize) and a batch-major tensor bx (batchSize, inputSize).
-func denseShapes(w, bx tensor.Tensor, bxName string) (batchSize, inputSize, outputSize int, err error) {
-	if err := tensor.CheckRank("w", w, 2); err != nil {
-		return 0, 0, 0, err
-	}
-	if err := tensor.CheckRank(bxName, bx, 2); err != nil {
-		return 0, 0, 0, err
-	}
-	outputSize, inputSize = w.Shape()[0], w.Shape()[1]
-	batchSize = bx.Shape()[0]
-	if err := tensor.CheckShape(bxName, bx, batchSize, inputSize); err != nil {
-		return 0, 0, 0, err
-	}
-	return batchSize, inputSize, outputSize, nil
-}
-
 func (Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	h, err := hosts([]string{"w", "x", "b", "y"}, w, x, b, y)
 	if err != nil {
 		return err
 	}
-	batchSize, inputSize, outputSize, err := denseShapes(w, x, "x")
+	batchSize, inputSize, outputSize, err := tensor.DenseShapes(w, x, "x")
 	if err != nil {
 		return err
 	}
 	if err := tensor.CheckShape("b", b, outputSize); err != nil {
 		return err
 	}
-	if err := tensor.CheckShape("y", y, batchSize, outputSize); err != nil {
+	if err := tensor.CheckBatchShape("y", y, x, outputSize); err != nil {
 		return err
 	}
 	wv, xv, bv, yv := h[0].V, h[1].V, h[2].V, h[3].V
@@ -238,11 +244,11 @@ func (Accelerator) BackpropDjdw(x, djdy, djdw tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	batchSize, inputSize, outputSize, err := denseShapes(djdw, x, "x")
+	batchSize, inputSize, outputSize, err := tensor.DenseShapes(djdw, x, "x")
 	if err != nil {
 		return err
 	}
-	if err := tensor.CheckShape("djdy", djdy, batchSize, outputSize); err != nil {
+	if err := tensor.CheckBatchShape("djdy", djdy, x, outputSize); err != nil {
 		return err
 	}
 	xv, gv, dv := h[0].V, h[1].V, h[2].V
@@ -289,17 +295,16 @@ func (Accelerator) BackpropDjdb(djdy, djdb tensor.Tensor) error {
 }
 
 // biasShapes validates the shapes for BackpropDjdb, returning djdy's shape
-// as a (rows, outputSize) matrix.
+// as a (rows, outputSize) matrix, where outputSize is djdb's size.
 func biasShapes(djdy, djdb tensor.Tensor) (rows, outputSize int, err error) {
-	shape := djdy.Shape()
-	if len(shape) == 0 {
-		return 0, 0, fmt.Errorf("djdy must have rank at least 1")
-	}
-	outputSize = shape[len(shape)-1]
-	if err := tensor.CheckShape("djdb", djdb, outputSize); err != nil {
+	if err := tensor.CheckSuffix("djdb", djdb, "djdy", djdy.Shape()); err != nil {
 		return 0, 0, err
 	}
-	return tensor.Size(shape[:len(shape)-1]), outputSize, nil
+	outputSize = tensor.Size(djdb.Shape())
+	if outputSize == 0 {
+		return 0, 0, nil
+	}
+	return tensor.Size(djdy.Shape()) / outputSize, outputSize, nil
 }
 
 func (Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
@@ -307,11 +312,11 @@ func (Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	batchSize, inputSize, outputSize, err := denseShapes(w, djdx, "djdx")
+	batchSize, inputSize, outputSize, err := tensor.DenseShapes(w, djdx, "djdx")
 	if err != nil {
 		return err
 	}
-	if err := tensor.CheckShape("djdy", djdy, batchSize, outputSize); err != nil {
+	if err := tensor.CheckBatchShape("djdy", djdy, djdx, outputSize); err != nil {
 		return err
 	}
 	gv, wv, dv := h[0].V, h[1].V, h[2].V

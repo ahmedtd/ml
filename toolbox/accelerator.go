@@ -1,8 +1,10 @@
 package toolbox
 
 import (
+	"github.com/ahmedtd/ml/toolbox/act"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/conv"
+	"github.com/ahmedtd/ml/toolbox/matmul"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
@@ -30,6 +32,12 @@ type Tensor = tensor.Tensor
 // Gradient methods (BackpropDjdw, ReLUBackprop, ...) add their result into
 // their output rather than overwriting it, since a value that feeds several
 // operations receives the sum of their gradient contributions.
+//
+// Broadcasting: where a method says an operand is broadcast, its shape must
+// be a suffix of the other operand's shape (see tensor.CheckSuffix), and it
+// is repeated along the leading dimensions.  For example, a bias (D) over
+// activations (B, T, D), or an attention mask (T, T) over scores
+// (B, H, T, T).
 type Accelerator interface {
 	// Alloc allocates a zero-filled tensor of the given shape.
 	Alloc(shape ...int) (Tensor, error)
@@ -52,9 +60,88 @@ type Accelerator interface {
 	// but may differ in shape (making Copy a reshape).
 	Copy(dst, src Tensor) error
 
-	// Add computes y = a + b elementwise.  All three must have the same
-	// shape.
+	// Add computes y = a + b elementwise, broadcasting b.  y must have a's
+	// shape.  The gradient with respect to b, if broadcast, is BackpropDjdb.
 	Add(a, b, y Tensor) error
+
+	// Mul computes y = a * b elementwise, broadcasting b.  y must have a's
+	// shape.
+	Mul(a, b, y Tensor) error
+
+	// MulAddInto computes dst += a * b elementwise, broadcasting b.  dst must
+	// have a's shape.  This is the gradient of Mul with respect to a, given
+	// the output gradient as a.
+	MulAddInto(a, b, dst Tensor) error
+
+	// MulSumInto adds the products a * b, summed over the leading dimensions
+	// that dst lacks, into dst:
+	//
+	//	dst[j...] += sum_{k...} a[k..., j...] * b[k..., j...]
+	//
+	// a and b must have the same shape, and dst a suffix of it.  This is the
+	// gradient of Mul with respect to a broadcast b.
+	MulSumInto(a, b, dst Tensor) error
+
+	// Activation computes y = f(x) elementwise.  See package act.  x and y
+	// must have the same shape.
+	Activation(f act.Activation, x, y Tensor) error
+
+	// ActivationBackprop computes djdx += djdy * f'(x) elementwise.  x, djdy,
+	// and djdx must have the same shape.
+	ActivationBackprop(f act.Activation, x, djdy, djdx Tensor) error
+
+	// MatMul computes a batched matrix product.  See package matmul for the
+	// definition and shapes.  y must not be a or b.
+	MatMul(a, b, y Tensor, p matmul.Params) error
+
+	// Permute rearranges the axes of x into y, which must have the permuted
+	// shape (see tensor.PermuteShape):
+	//
+	//	y[i_0, ..., i_{r-1}] = x[j...] where j[perm[d]] = i_d
+	//
+	// That is, axis d of y is axis perm[d] of x.  If accumulate, it adds into
+	// y instead of overwriting it; permuting a gradient by
+	// tensor.InversePermutation(perm) with accumulate set is Permute's
+	// backward pass.  The rank must be at most tensor.MaxPermuteRank.
+	Permute(x, y Tensor, perm []int, accumulate bool) error
+
+	// Softmax computes y = softmax(x) over the last axis:
+	//
+	//	y[k..., i] = exp(x[k..., i]) / sum_j exp(x[k..., j])
+	//
+	// x and y must have the same shape, of rank at least 1.
+	Softmax(x, y Tensor) error
+
+	// SoftmaxBackprop adds the gradient of the loss with respect to the
+	// input of a Softmax into djdx, given its output y:
+	//
+	//	djdx[k..., i] += y[k..., i] * (djdy[k..., i] - sum_j djdy[k..., j] * y[k..., j])
+	//
+	// y, djdy, and djdx must have the same shape.
+	SoftmaxBackprop(y, djdy, djdx Tensor) error
+
+	// Normalize normalizes x over its last axis, without any affine
+	// transform.  If center, it is LayerNorm:
+	//
+	//	y = (x - mean(x)) / sqrt(mean((x - mean(x))^2) + eps)
+	//
+	// and otherwise RMSNorm:
+	//
+	//	y = x / sqrt(mean(x^2) + eps)
+	//
+	// x and y must have the same shape, of rank at least 1.
+	Normalize(x, y Tensor, eps float32, center bool) error
+
+	// NormalizeBackprop adds the gradient of the loss with respect to the
+	// input of a Normalize into djdx, recomputing the statistics from x.
+	// With n the length of the last axis, xhat the Normalize output, and
+	// rstd its scale factor:
+	//
+	//	djdx += rstd * (djdy - mean(djdy) - xhat * mean(djdy * xhat))   if center
+	//	djdx += rstd * (djdy - xhat * mean(djdy * xhat))                otherwise
+	//
+	// x, djdy, and djdx must have the same shape.
+	NormalizeBackprop(x, djdy, djdx Tensor, eps float32, center bool) error
 
 	// AddInto computes dst += src elementwise.  They must have the same
 	// number of elements, but may differ in shape (as for Copy).
@@ -76,11 +163,16 @@ type Accelerator interface {
 	//
 	//	y[k, i] = sum_j w[i, j] * x[k, j] + b[i]
 	//
+	// x and y may have any number of leading dimensions (at least one),
+	// which are flattened into the batch; for example, x (B, T, InputSize)
+	// for a sequence model.  The same goes for BackpropDjdw and
+	// BackpropDjdx.
+	//
 	// Shapes:
 	//   - w: (OutputSize, InputSize)
-	//   - x: (BatchSize, InputSize)
+	//   - x: (BatchSize..., InputSize)
 	//   - b: (OutputSize)
-	//   - y: (BatchSize, OutputSize), output
+	//   - y: (BatchSize..., OutputSize), output
 	Dense(w, x, b, y Tensor) error
 
 	// BackpropDjdw adds the gradient of the loss with respect to a dense
@@ -89,23 +181,23 @@ type Accelerator interface {
 	//	djdw[i, j] += sum_k djdy[k, i] * x[k, j]
 	//
 	// Shapes:
-	//   - x: (BatchSize, InputSize), the layer input
-	//   - djdy: (BatchSize, OutputSize), the gradient of the loss wrt y
+	//   - x: (BatchSize..., InputSize), the layer input
+	//   - djdy: (BatchSize..., OutputSize), the gradient of the loss wrt y
 	//   - djdw: (OutputSize, InputSize), output
 	BackpropDjdw(x, djdy, djdw Tensor) error
 
-	// BackpropDjdb adds the gradient of the loss with respect to a layer's
-	// biases into djdb.  djdy may have any rank; the bias is broadcast over
-	// all but its last dimension, which are summed over:
+	// BackpropDjdb adds the gradient of the loss with respect to a
+	// broadcast operand, such as a layer's biases, into djdb, summing djdy
+	// over the leading dimensions that djdb lacks:
 	//
-	//	djdb[i] += sum_{k...} djdy[k..., i]
+	//	djdb[i...] += sum_{k...} djdy[k..., i...]
 	//
-	// This serves both dense layers, with djdy (BatchSize, OutputSize), and
-	// conv layers, with djdy (N, OH, OW, Cout).
+	// This serves dense layers, with djdy (BatchSize, OutputSize), conv
+	// layers, with djdy (N, OH, OW, Cout), and Add's broadcast operand.
 	//
 	// Shapes:
-	//   - djdy: (..., OutputSize), the gradient of the loss wrt y
-	//   - djdb: (OutputSize), output
+	//   - djdy: (..., OutputShape...), the gradient of the loss wrt y
+	//   - djdb: (OutputShape...), a suffix of djdy's shape; output
 	BackpropDjdb(djdy, djdb Tensor) error
 
 	// BackpropDjdx adds the gradient of the loss with respect to a dense
@@ -114,9 +206,9 @@ type Accelerator interface {
 	//	djdx[k, j] += sum_i djdy[k, i] * w[i, j]
 	//
 	// Shapes:
-	//   - djdy: (BatchSize, OutputSize), the gradient of the loss wrt y
+	//   - djdy: (BatchSize..., OutputSize), the gradient of the loss wrt y
 	//   - w: (OutputSize, InputSize), the layer weights
-	//   - djdx: (BatchSize, InputSize), output
+	//   - djdx: (BatchSize..., InputSize), output
 	BackpropDjdx(djdy, w, djdx Tensor) error
 
 	// Conv2D computes a 2D convolution (strictly, a cross-correlation, as is

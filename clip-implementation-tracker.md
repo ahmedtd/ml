@@ -91,6 +91,42 @@ plus `text_model.embeddings.*` and `text_model.final_layer_norm`. 196 tensors,
       `ML_TEXT_ENCODERS_DIR=~/project/ComfyUI/models/text_encoders go test ./...`.
 
 ### Phase 1: Ops needed by both encoders (and Gemma)
+
+**Design (2026-12-05).** Keep the op set small and generic; fuse later only if
+profiling says so.
+
+- **Broadcasting is trailing-suffix only.** For `Add`/`Mul`, operand `b` must
+  have a shape equal to a trailing part of `a`'s shape (numpy rules, minus
+  size-1 dims). That covers biases `[D]` over `[B,T,D]`, CLIP's causal mask
+  `[T,T]` and T5's relative bias `[H,T,T]` over scores `[B,H,T,T]`. Flux runs
+  both encoders with **no padding mask** (ComfyUI: `sd3_clip.py` T5
+  `attention_mask=False`; CLIP `enable_attention_masks=False`), so no
+  `[B,1,1,T]` broadcast is needed. The gradient for a broadcast operand
+  sums over the leading dims: that's `BackpropDjdb`, generalized from
+  "last dim" to "any suffix".
+- **Masks** are finite large negatives (-1e30), not -inf, since WGSL may
+  assume no infinities.
+- **Norms without affine.** `Normalize(x, y, eps, center)` does LayerNorm
+  (`center`) or RMSNorm (`!center`) over the last axis. The weight and bias
+  are applied with broadcast `Mul`/`Add`. The backward pass recomputes the
+  statistics from x, so nothing extra is stored. Gemma's `(1+w)` RMSNorm is
+  handled by adjusting the weights at load time.
+- **Dense** accepts x of shape `(..., in)` (leading dims flattened into batch).
+  T5's bias-less linears pass a zero, non-trainable bias.
+- **MatMul** is batched `[..., M, K] x [..., K, N]` with `TransA`/`TransB`,
+  an `Alpha` scale (folds in 1/√d) and `Accumulate`. Batch dims must match
+  exactly (no broadcasting). The backward pass is expressed as more MatMuls.
+- **Permute** of arbitrary axes (rank ≤ 8), with `accumulate` for the
+  backward pass (inverse permutation).
+- **Gather** (CLIP EOS pooling) is not a new op: reshape hidden states to
+  `[B*T, D]` and use `EmbeddingFrom` with host-computed row indices
+  `b*T + eosPos`.
+- **Activations** go behind an enum (`act.GELUTanh`, `act.QuickGELU`, `act.SiLU`)
+  with one forward and one backward op. SiLU is included now because Flux
+  needs it, and it costs three lines.
+- New shared shape and parameter logic lives in `toolbox/matmul` and `toolbox/act`,
+  following the existing `toolbox/conv` pattern.
+
 Each op needs: an autograd `OpType`, a forward pass, backprop, a simdops
 implementation, a wgpuops implementation, and gradient-check tests in the style
 of the existing `value_test.go`.
