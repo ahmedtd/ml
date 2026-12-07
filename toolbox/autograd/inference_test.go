@@ -390,3 +390,61 @@ func TestHeadAttentionChunksSaveMemory(t *testing.T) {
 		t.Errorf("chunked attention allocated %d elements, unchunked %d: chunks don't seem to be recycled", chunked, whole)
 	}
 }
+
+// liveAcc tracks the elements allocated and not yet freed, and their peak.
+type liveAcc struct {
+	toolbox.Accelerator
+	live, peak int
+}
+
+func (c *liveAcc) Alloc(shape ...int) (toolbox.Tensor, error) {
+	c.live += tensor.Size(shape)
+	c.peak = max(c.peak, c.live)
+	return c.Accelerator.Alloc(shape...)
+}
+
+func (c *liveAcc) Free(t toolbox.Tensor) {
+	c.live -= tensor.Size(t.Shape())
+	c.Accelerator.Free(t)
+}
+
+// TestInferFreesSizesNoLongerNeeded checks that a graph whose activations
+// grow, as an image decoder's do, doesn't keep tensors of every size it has
+// passed through, and that running it again still allocates nothing.
+func TestInferFreesSizesNoLongerNeeded(t *testing.T) {
+	r := rand.New(rand.NewSource(6))
+	x := randParam(r, 1, 8)
+	x.Trainable = false
+	h, total := x, 0
+	for range 6 {
+		// Two nodes of each size, so that the size is reused within it.
+		h = Activate(1, Concat(0, h, h))
+		total += 2 * tensor.Size(h.Shape)
+	}
+	roots := []*Value{h}
+	defer Free(roots)
+	acc := &liveAcc{Accelerator: simdops.Accelerator{}}
+	inf := NewInferrer(acc)
+	defer inf.Close()
+	if err := inf.Infer(roots); err != nil {
+		t.Fatal(err)
+	}
+	// At the last step, the input (256 elements), its concatenation and the
+	// output (512 each) are live, besides x.  Without freeing, everything
+	// (2032 elements) would be.
+	final := tensor.Size(h.Shape)
+	t.Logf("peak %d elements, final size %d, all intermediates %d", acc.peak, final, total)
+	if limit := 3*final + 8; acc.peak > limit {
+		t.Errorf("peak %d elements, want at most %d", acc.peak, limit)
+	}
+	// Running it again starts with the last step's tensors pooled, so the
+	// early steps run alongside them, but it's still bounded.
+	acc.peak = acc.live
+	if err := inf.Infer(roots); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("second Infer: peak %d elements", acc.peak)
+	if limit := 3*final + 8; acc.peak > limit {
+		t.Errorf("second Infer: peak %d elements, want at most %d", acc.peak, limit)
+	}
+}

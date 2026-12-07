@@ -254,18 +254,32 @@ func Conv2DLayer(x *Value, kh, kw, outChannels int, p conv.Params, r *rand.Rand)
 	}
 	w := Parameter(wInit)
 	b := Parameter(array.MakeAF32(outChannels))
+	return Conv2D(x, w, b, p), w, b
+}
 
-	g, err := conv.NewGeometry("x", x.Shape, "w", wInit.Shape, p)
+// Conv2D constructs an OpConv2D node from existing weights, such as
+// pretrained ones (PyTorch's (out, in, kh, kw) weights must be permuted to
+// (out, kh, kw, in) first).
+//   - x (N, H, W, Cin)
+//   - w (Cout, kh, kw, Cin)
+//   - b (Cout)
+//
+// Result has shape (N, OH, OW, Cout).  It panics if the shapes and params are
+// inconsistent.
+func Conv2D(x, w, b *Value, p conv.Params) *Value {
+	g, err := conv.NewGeometry("x", x.Shape, "w", w.Shape, p)
 	if err != nil {
-		panic(fmt.Sprintf("Conv2DLayer: %v", err))
+		panic(fmt.Sprintf("Conv2D: %v", err))
 	}
-	v := &Value{
+	if !slices.Equal(b.Shape, []int{w.Shape[0]}) {
+		panic(fmt.Sprintf("Conv2D: bias has shape %v, want (%d)", b.Shape, w.Shape[0]))
+	}
+	return &Value{
 		Op:    OpConv2D,
 		X:     []*Value{w, x, b},
 		Conv:  p,
 		Shape: g.OutputShape(),
 	}
-	return v, w, b
 }
 
 // Embedding constructs an OpEmbedding node that looks up a vector for each
@@ -694,12 +708,12 @@ func Infer(acc toolbox.Accelerator, roots []*Value) error {
 // shapes) again allocates nothing.  Close frees the pool.
 type Inferrer struct {
 	acc  toolbox.Accelerator
-	pool map[string][]toolbox.Tensor
+	pool map[int][]toolbox.Tensor // by size
 }
 
 // NewInferrer makes an Inferrer for acc.
 func NewInferrer(acc toolbox.Accelerator) *Inferrer {
-	return &Inferrer{acc: acc, pool: map[string][]toolbox.Tensor{}}
+	return &Inferrer{acc: acc, pool: map[int][]toolbox.Tensor{}}
 }
 
 // Close frees the pooled tensors.
@@ -728,20 +742,61 @@ func (in *Inferrer) Infer(roots []*Value) error {
 	}
 
 	// recycled marks the nodes whose tensors Infer took from the pool or
-	// allocated, and so may return to the pool.  Tensors are pooled by shape:
-	// every forward operation overwrites its whole output, so stale contents
-	// don't matter.  Reusing a tensor right after its last reader was queued is
-	// safe, since an accelerator runs operations in order.
+	// allocated, and so may return to the pool.  Tensors are pooled by size,
+	// and reshaped to fit: every forward operation overwrites its whole
+	// output, so stale contents don't matter.  Reusing a tensor right after
+	// its last reader was queued is safe, since an accelerator runs
+	// operations in order.
 	recycled := map[*Value]bool{}
 	pool := in.pool
-	key := func(shape []int) string { return fmt.Sprint(shape) }
+	key := func(shape []int) int { return tensor.Size(shape) }
+	// demand counts the nodes of each size still to be given a tensor.  A
+	// tensor of a size that no later node needs is idle: idle tensors are
+	// freed before anything new is allocated, so that a graph whose sizes
+	// change as it goes (an image decoder, say) doesn't hold tensors of
+	// every size at once.  If nothing new is allocated, as when the same
+	// graph runs again, they go back to the pool at the end.
+	demand := map[int]int{}
+	needsTensor := func(v *Value) bool {
+		return v.acc == nil && v.Op != OpConcrete && !slices.Contains(roots, v)
+	}
+	for _, cur := range order {
+		if needsTensor(cur) {
+			demand[key(cur.Shape)]++
+		}
+	}
+	var idle []toolbox.Tensor
+	for k, ts := range pool {
+		if demand[k] == 0 {
+			idle = append(idle, ts...)
+			delete(pool, k)
+		}
+	}
+	defer func() {
+		for _, t := range idle {
+			k := key(t.Shape())
+			pool[k] = append(pool[k], t)
+		}
+	}()
 
 	for _, cur := range order {
 		var y toolbox.Tensor
-		if cur.acc == nil && cur.Op != OpConcrete && !slices.Contains(roots, cur) {
+		if needsTensor(cur) {
 			k := key(cur.Shape)
+			demand[k]--
 			if ts := pool[k]; len(ts) > 0 {
 				y, pool[k] = ts[len(ts)-1], ts[:len(ts)-1]
+				if !slices.Equal(y.Shape(), cur.Shape) {
+					var err error
+					if y, err = acc.Reshape(y, cur.Shape...); err != nil {
+						return err
+					}
+				}
+			} else {
+				for _, t := range idle {
+					acc.Free(t)
+				}
+				idle = nil
 			}
 			recycled[cur] = true
 		}
@@ -757,8 +812,11 @@ func (in *Inferrer) Infer(roots []*Value) error {
 		for _, inp := range distinct(cur.X) {
 			pending[inp]--
 			if pending[inp] == 0 && recycled[inp] {
-				k := key(inp.Shape)
-				pool[k] = append(pool[k], inp.Y)
+				if k := key(inp.Shape); demand[k] > 0 {
+					pool[k] = append(pool[k], inp.Y)
+				} else {
+					idle = append(idle, inp.Y)
+				}
 				inp.acc, inp.Y = nil, nil
 			}
 		}
