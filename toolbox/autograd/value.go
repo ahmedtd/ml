@@ -555,6 +555,21 @@ func (v *Value) Set(acc toolbox.Accelerator, a *array.AF32) error {
 	return acc.Upload(v.Y, a)
 }
 
+// Set16 uploads raw 16-bit values into a 16-bit node (see Concrete16),
+// allocating it on acc if needed.  Like Set, it takes effect after the
+// operations already queued, so a graph's weights can be swapped between
+// evaluations: for example, to run each block of a large model with one set
+// of weight tensors, streaming each block's weights in turn.
+func (v *Value) Set16(acc toolbox.Accelerator, bits []uint16) error {
+	if v.Init16 == nil && !v.Init16Type.Is16() {
+		return fmt.Errorf("value %d isn't 16-bit", v.ID)
+	}
+	if err := allocateValue(acc, v, nil); err != nil {
+		return err
+	}
+	return acc.Upload16(v.Y, bits)
+}
+
 // DropInit releases the host copy of the node's initial value (Init or
 // Init16), which is no longer needed once it has been uploaded: for a large
 // model on a GPU, that halves the process's memory.  The node must be
@@ -662,6 +677,38 @@ func ForwardEvaluate(acc toolbox.Accelerator, roots []*Value) error {
 // other intermediate nodes are left unallocated.  Infer may be called again,
 // for example after Set on an input.
 func Infer(acc toolbox.Accelerator, roots []*Value) error {
+	in := NewInferrer(acc)
+	defer in.Close()
+	return in.Infer(roots)
+}
+
+// Inferrer runs Infer repeatedly, keeping its pool of recycled tensors
+// between calls, so that evaluating the same graph (or graphs with the same
+// shapes) again allocates nothing.  Close frees the pool.
+type Inferrer struct {
+	acc  toolbox.Accelerator
+	pool map[string][]toolbox.Tensor
+}
+
+// NewInferrer makes an Inferrer for acc.
+func NewInferrer(acc toolbox.Accelerator) *Inferrer {
+	return &Inferrer{acc: acc, pool: map[string][]toolbox.Tensor{}}
+}
+
+// Close frees the pooled tensors.
+func (in *Inferrer) Close() {
+	for _, ts := range in.pool {
+		for _, t := range ts {
+			in.acc.Free(t)
+		}
+	}
+	clear(in.pool)
+}
+
+// Infer is Infer(acc, roots), taking intermediate tensors from the pool and
+// returning them to it.
+func (in *Inferrer) Infer(roots []*Value) error {
+	acc := in.acc
 	order := TopologicalSort(roots)
 	slices.Reverse(order)
 
@@ -679,15 +726,8 @@ func Infer(acc toolbox.Accelerator, roots []*Value) error {
 	// don't matter.  Reusing a tensor right after its last reader was queued is
 	// safe, since an accelerator runs operations in order.
 	recycled := map[*Value]bool{}
-	pool := map[string][]toolbox.Tensor{}
+	pool := in.pool
 	key := func(shape []int) string { return fmt.Sprint(shape) }
-	defer func() {
-		for _, ts := range pool {
-			for _, t := range ts {
-				acc.Free(t)
-			}
-		}
-	}()
 
 	for _, cur := range order {
 		var y toolbox.Tensor

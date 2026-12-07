@@ -258,3 +258,70 @@ func TestDropInit(t *testing.T) {
 		t.Error("ForwardEvaluate succeeded after Free of a dropped value")
 	}
 }
+
+// TestInferrerReusesTensors checks that an Inferrer allocates nothing when
+// it evaluates a graph again, and that Set16 swaps 16-bit weights between
+// evaluations, as streaming a large model's blocks does.
+func TestInferrerReusesTensors(t *testing.T) {
+	for name, acc := range testAccelerators(t) {
+		t.Run(name, func(t *testing.T) {
+			r := rand.New(rand.NewSource(3))
+			const in, out = 6, 5
+			wA, wideA := bf16Bits(randParam(r, out, in).Init.V)
+			wB, wideB := bf16Bits(randParam(r, out, in).Init.V)
+			x := randParam(r, 2, in)
+			x.Trainable = false
+			b := randParam(r, out)
+			b.Trainable = false
+			w1 := randParam(r, in, in)
+			w1.Trainable = false
+			w := Concrete16(tensor.BF16, wA, out, in)
+			y := Linear(Activate(1, Linear(x, w1, nil)), w, b)
+			roots := []*Value{y}
+			defer Free(roots)
+
+			// The expected results, with F32 weights.
+			want := func(wide []float32) []float32 {
+				y32 := Linear(Activate(1, Linear(x, w1, nil)), Concrete(&array.AF32{V: wide, Shape: []int{out, in}}), b)
+				r := []*Value{y32}
+				defer Free(r)
+				if err := Infer(acc, r); err != nil {
+					t.Fatal(err)
+				}
+				return get(t, y32).V
+			}
+			wantA, wantB := want(wideA), want(wideB)
+			if wantA[0] == wantB[0] {
+				t.Fatal("the test weights don't affect y")
+			}
+
+			counter := &countingAcc{Accelerator: acc}
+			inf := NewInferrer(counter)
+			defer inf.Close()
+			check := func(label string, want []float32) {
+				t.Helper()
+				if err := inf.Infer(roots); err != nil {
+					t.Fatal(err)
+				}
+				got := get(t, y).V
+				for i := range want {
+					if got[i] != want[i] {
+						t.Fatalf("%s: y[%d] = %v, want %v", label, i, got[i], want[i])
+					}
+				}
+			}
+			check("first", wantA)
+			first := counter.allocs
+			if err := w.Set16(counter, wB); err != nil {
+				t.Fatal(err)
+			}
+			check("after Set16", wantB)
+			if counter.allocs != first {
+				t.Errorf("second Infer made %d allocations, want 0", counter.allocs-first)
+			}
+			if err := y.Set16(counter, wB); err == nil {
+				t.Error("Set16 on an F32 value succeeded")
+			}
+		})
+	}
+}
