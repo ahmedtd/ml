@@ -210,3 +210,33 @@ func TestF16CantBeTrainable(t *testing.T) {
 	}
 	t.Log(err)
 }
+
+func TestDropInit(t *testing.T) {
+	acc := simdops.Accelerator{}
+	w := Concrete(&array.AF32{V: []float32{1, 2, 3}, Shape: []int{3}})
+	if err := w.DropInit(); err == nil {
+		t.Error("DropInit succeeded on an unallocated value")
+	}
+	if err := AllocateValues(acc, []*Value{w}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.DropInit(); err != nil {
+		t.Fatal(err)
+	}
+	if w.Init != nil {
+		t.Error("Init still set after DropInit")
+	}
+	// The uploaded value survives, and is usable.
+	y := Add(w, w)
+	if err := ForwardEvaluate(acc, []*Value{y}); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(t, y).V; got[2] != 6 {
+		t.Errorf("w + w = %v, want [2 4 6]", got)
+	}
+	// But once freed, it's gone.
+	Free([]*Value{y})
+	if err := ForwardEvaluate(acc, []*Value{y}); err == nil {
+		t.Error("ForwardEvaluate succeeded after Free of a dropped value")
+	}
+}

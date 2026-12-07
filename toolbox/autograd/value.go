@@ -86,6 +86,10 @@ type Value struct {
 	// to get the gradient of the loss with respect to the graph's input).
 	RequiresGrad bool
 
+	// initDropped records a DropInit, after which the node can't be
+	// allocated again.
+	initDropped bool
+
 	// acc is the accelerator the tensors below were allocated on, or nil.
 	acc toolbox.Accelerator
 
@@ -441,8 +445,14 @@ func Allocate(acc toolbox.Accelerator, roots []*Value) error {
 	return nil
 }
 
-// allocateValues allocates Y for every node reachable from roots that
-// doesn't have it, uploading each node's Init.
+// AllocateValues allocates Y for every node reachable from roots that
+// doesn't have it, uploading each node's Init, but no gradients.  It's for
+// uploading weights ahead of time, for example to then DropInit them.
+func AllocateValues(acc toolbox.Accelerator, roots []*Value) error {
+	return allocateValues(acc, roots)
+}
+
+// allocateValues is AllocateValues.
 func allocateValues(acc toolbox.Accelerator, roots []*Value) error {
 	for _, v := range TopologicalSort(roots) {
 		if err := allocateValue(acc, v, nil); err != nil {
@@ -460,6 +470,9 @@ func allocateValue(acc toolbox.Accelerator, v *Value, y toolbox.Tensor) error {
 	}
 	if v.acc != nil {
 		return fmt.Errorf("value %d is allocated on a different accelerator", v.ID)
+	}
+	if v.initDropped {
+		return fmt.Errorf("value %d was freed after DropInit, so its value is gone", v.ID)
 	}
 	var err error
 	switch {
@@ -529,6 +542,20 @@ func (v *Value) Set(acc toolbox.Accelerator, a *array.AF32) error {
 		return err
 	}
 	return acc.Upload(v.Y, a)
+}
+
+// DropInit releases the host copy of the node's initial value (Init or
+// InitF16), which is no longer needed once it has been uploaded: for a large
+// model on a GPU, that halves the process's memory.  The node must be
+// allocated.  Afterwards, Free loses the value for good: the node can't be
+// allocated again.
+func (v *Value) DropInit() error {
+	if v.acc == nil {
+		return fmt.Errorf("value %d is not allocated", v.ID)
+	}
+	v.Init, v.InitF16 = nil, nil
+	v.initDropped = true
+	return nil
 }
 
 // Get downloads the node's value into dst, waiting for any queued
