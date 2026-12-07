@@ -424,21 +424,50 @@ typically use 4–7 GiB) and 60 GB RAM:
   model block by block, loading each block's weights from the safetensors
   file just before it runs.
 
-## Phase 7: Large-model infrastructure
-- [ ] Request the adapter's limits (max buffer size, storage binding size)
-      in `RequestDevice`, instead of WebGPU's defaults. Record what the
-      RTX 5080 reports.
-- [ ] BF16 storage: `tensor.BF16`, generalizing the F16 path. Widening is
-      `bits << 16`, a variant of `f16Variant`'s kernel rewrite. flux1-dev is
-      BF16. Converting BF16 → F16 at load would lose range, so don't.
-- [ ] Weight streaming: keep the DiT's 16-bit weights in host RAM (24 GB),
-      and upload each block's weights just before it runs, into reused device
-      buffers. Overlap the next block's upload with the current block's
-      compute if wgpu allows. Expect about 24 GB of transfer per step, about
-      1–2 s. Measure it, and keep as many blocks resident as fit.
-- [ ] Optional: F8_E4M3 scaled storage (dequantize as `f8 × scale_weight`).
-      This halves memory and transfer, and might let most of the model stay
-      resident.
+## Phase 7: Large-model infrastructure — DONE (2026-12-06)
+Branch `flux-impl`.
+- [x] **Buffer limits.** `wgpuops` now requests the adapter's limits, but
+      that alone did nothing: gogpu/wgpu's Vulkan backend never set
+      `MaxBufferSize` from the hardware, so every Vulkan adapter reported
+      WebGPU's 256 MiB default (still true in v0.35.6). Fixed in a local
+      branch of the library, `vulkan-max-buffer-size` in `../go-wgpu`
+      (commit c1f988d, based on v0.35.5). It reports `maxMemoryAllocationSize`,
+      capped by maintenance4's `maxBufferSize`, as Rust wgpu-hal does. This
+      repo uses it through a `go.work` (`use . ../go-wgpu`), which is
+      gitignored because it names a local checkout. Without it, everything
+      still works, but tensors are limited to 256 MiB and the error says so.
+      The RTX 5080 now reports 1 TiB, and a 2.5 GiB buffer round-trips
+      correctly.
+- [x] **BF16 storage**, generalizing F16: `tensor.BF16`,
+      `Accelerator.Alloc16(dtype, …)`/`Upload16` (replacing
+      `AllocF16`/`UploadF16`), `autograd.Concrete16`, `Read16`. wgpuops
+      kernels for both formats come from `w16Variant`. Results are
+      bit-identical to F32 on the widened weights (`Test16BitWeights` in
+      `toolbox` and `toolbox/autograd`). A mutation of the BF16 unpacking is
+      caught.
+- [x] **Upload bandwidth.** `Queue.WriteBuffer` allocates a dedicated staging
+      buffer per large write, and `UploadF16` repacked on the CPU: 1.1 GB/s
+      for 16-bit uploads. Uploads of 1 MiB or more now go through two
+      reused 128 MiB mapped staging buffers (`wgpuops/upload.go`), and
+      `Upload16` writes its input's bytes directly: about 7 GB/s. That's
+      about 3.4 s per step to stream all of Flux's 23.8 GB.
+- [x] **Streaming mechanism.** `autograd.Inferrer` keeps its tensor pool
+      between `Infer` calls, so re-running a graph allocates nothing.
+      `Value.Set16` re-uploads a 16-bit leaf in place. A model can build one
+      double-block and one single-block graph and, for each block, `Set16`
+      its weights and `Infer`. The Flux loop itself is Phase 9.
+- [ ] Optional, not done: F8_E4M3 scaled storage. Only worth it if
+      streaming becomes the bottleneck.
+- Sequencing T5 and the DiT (they can't share VRAM) is Phase 12's command.
+
+Follow-ups:
+- File the max buffer size fix upstream (gogpu/wgpu) and drop the `go.work`
+  once a release has it. That's for you to do: it's an outward-facing PR.
+- Staged uploads are limited by the CPU copy into mapped memory, about
+  11 GB/s, and splitting it across goroutines didn't help. Ways to cut
+  streaming time if it matters: keep as many blocks resident as fit, and
+  overlap the next block's upload with the current block's compute (the
+  two staging buffers already allow some).
 
 ## Phase 8: New ops
 Each with simdops and wgpuops implementations, float64 reference tests, and
