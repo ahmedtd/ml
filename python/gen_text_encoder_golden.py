@@ -10,7 +10,7 @@ Subcommands:
 
   tokens  Token ids for a set of tricky prompts, from the same HF tokenizers
           that ComfyUI uses. Small JSON files that are committed to the repo:
-          bpe/testdata/clip_tokens.json and testdata/t5_tokens.json.
+          bpe/testdata/clip_tokens.json and sentencepiece/testdata/t5_tokens.json.
 
   clip    CLIP-L activations (fp32, CPU) for a few prompts, written to
           testdata/golden/clip_l.safetensors (gitignored).
@@ -76,6 +76,17 @@ TOKENIZER_PROMPTS = [
     "x" * 300,
     " ".join(["word%d" % i for i in range(100)]),
     "ⅠⅡ ①② ½ ² ﬁ ＡＢＣ ™",
+    # T5 special tokens, which are split out before normalization.
+    "hello</s>world <extra_id_0> x <pad>",
+    "</s> starts with a special token <unk>",
+    # Runs of spaces, which T5's normalizer turns into a single ▁.
+    "multiple   spaces  inside\t\t and   ",
+    # Grapheme clusters: a fullwidth letter plus a combining mark (T5's
+    # charsmap is applied per cluster), clusters of 6+ bytes, CR LF, and
+    # Hangul jamo.
+    "Ａ́ x́́́ ẹ̈ \r\n 각",
+    "\uff21\u0301\u0301 \uff21\u0301 \u00bd\u0301\u0301 \u2460\u0301",
+    "control\u0000chars\u0007and​zero‍width﻿",
 ]
 
 MODEL_PROMPTS = [
@@ -114,7 +125,7 @@ def cmd_tokens(args):
         [{"text": p, "ids": clip(p)["input_ids"]} for p in TOKENIZER_PROMPTS],
     )
     write_json(
-        os.path.join(REPO, "testdata/t5_tokens.json"),
+        os.path.join(REPO, "sentencepiece/testdata/t5_tokens.json"),
         [{"text": p, "ids": t5(p)["input_ids"]} for p in TOKENIZER_PROMPTS],
     )
 

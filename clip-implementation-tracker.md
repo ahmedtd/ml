@@ -88,8 +88,7 @@ plus `text_model.embeddings.*` and `text_model.final_layer_norm`. 196 tensors,
       - `tokens` writes token ids for 18 tricky prompts (whitespace, NFC/NFD,
         CJK, emoji, Greek, Turkish İ, special-token text, overlong) from the HF
         tokenizers ComfyUI uses: `bpe/testdata/clip_tokens.json` and
-        `testdata/t5_tokens.json` (committed; move the latter next to the T5
-        tokenizer in Phase 4).
+        `sentencepiece/testdata/t5_tokens.json` (committed).
       - `clip` writes `testdata/golden/clip_l.safetensors` (gitignored, 10 MB):
         `input_ids` (I32 `[3,77]`), `hidden_states.{0..12}` (0 = embeddings,
         i = output of layer i-1, all before the final LN), `last_hidden_state`,
@@ -222,10 +221,37 @@ Package `models/clip` (`clip.Load`, `clip.CLIPL`, `Model.Build`,
   size. That's fine for CLIP-L (about 1 GB) but not for T5.
 
 ### Phase 4: T5 tokenizer
-- [ ] SentencePiece Unigram from `tokenizer.json` (Viterbi over vocab scores,
-      `▁` whitespace marker, NFKC-ish normalization as specified in the file).
-- [ ] Append EOS, pad to ≥256 with pad id 0.
-- [ ] Test against HF `T5TokenizerFast`.
+Package `sentencepiece` (`NewT5Tokenizer`, `LoadHFJSON`, `Encode`,
+`EncodeFlux`), with ComfyUI's `t5_tokenizer/tokenizer.json` embedded.
+- [x] SentencePiece Unigram from `tokenizer.json`, reproducing HF
+      tokenizers (Rust) behavior, quirks included:
+      - Added tokens (`<pad>`, `</s>`, `<unk>`, `<extra_id_N>`) are split out
+        of the raw text first; each text segment between them is normalized
+        and gets its own leading `▁` (so `hello</s>world` → `▁hello </s>
+        ▁world`). An empty segment gives no tokens.
+      - Normalizer: the precompiled charsmap (a Darts double-array trie,
+        parsed in `charsmap.go`), then strip right, then ` {2,}` → `▁`.
+        tokenizers looks up each grapheme cluster shorter than 6 bytes whole,
+        takes the *shortest* matching prefix, and replaces the *whole*
+        cluster with it (so `Ａ́` → `A`, dropping the accent). Longer
+        clusters go code point by code point. Grapheme segmentation uses
+        `github.com/rivo/uniseg`.
+      - Metaspace: spaces → `▁`, prepend `▁`, split before each `▁`.
+      - Viterbi over byte offsets with f64 scores. A character no piece
+        covers is `<unk>` with score min − 10, and runs of `<unk>` are
+        fused. Ties go to the earliest-starting last piece.
+      - `LoadHFJSON` rejects any tokenizer.json whose pipeline differs from
+        this one, so a different model can't silently tokenize wrong.
+- [x] `EncodeFlux`: ids + EOS (1), padded with 0 to at least 256 and never
+      truncated, as ComfyUI's Flux `T5XXLTokenizer` does.
+- [x] Matches HF `T5TokenizerFast` on all 24 golden prompts
+      (`sentencepiece/testdata/t5_tokens.json`; I added T5-specific cases:
+      special tokens, runs of spaces, grapheme clusters, control and
+      zero-width characters). Removing each quirk makes the test fail
+      (per-cluster lookup, the 6-byte limit, shortest vs longest prefix, unk
+      fusing, the prefix `▁`, the right strip). Not covered: Viterbi tie
+      order, since exact score ties seem not to occur. About 26 µs per
+      prompt.
 
 ### Phase 5: T5-XXL encoder
 - [ ] Relative position bucket computation and bias tensor `[H, T, T]`.
@@ -297,3 +323,7 @@ Package `models/clip` (`clip.Load`, `clip.CLIPL`, `Model.Build`,
   backends. Added the TODO about self-provisioning test inputs. Next:
   Phase 4 (T5 tokenizer). Before Phase 5, do fp16 weight storage and
   inference-only allocation (no DJDY for frozen graphs).
+- 2026-12-06: Phase 4 (T5 tokenizer) done. Next: fp16 weight storage and
+  inference-only allocation, then Phase 5 (T5-XXL encoder). The model test
+  should also check `EncodeFlux` against the golden `input_ids`, as
+  `models/clip` does.
