@@ -469,24 +469,35 @@ Follow-ups:
   overlap the next block's upload with the current block's compute (the
   two staging buffers already allow some).
 
-## Phase 8: New ops
-Each with simdops and wgpuops implementations, float64 reference tests, and
-autograd nodes with gradient checks, as in Phase 1.
-- [ ] Slice and concat along an axis: QKV split, modulation chunks,
-      txt‖img concat and split, and the single block's concat(attn, mlp).
-- [ ] RoPE: rotate pairs of features by host-precomputed cos/sin per position
-      (`[T, 64]`). Backward is the rotation by −θ. Check `math.py`'s pair
-      layout (adjacent pairs, not halves) before writing it.
-- [ ] Memory-efficient attention: never materialize `[H, T, T]` scores at
-      T = 4608. Either chunk the queries in autograd or write a fused
-      flash-style kernel. The VAE's mid attention needs it too.
-- [ ] GroupNorm (32 groups, affine). Probably a dedicated op over NHWC:
-      Reshape + Permute + Normalize would copy 0.5 GB per permute at 1024².
-- [ ] Nearest-neighbor 2× upsample.
-- [ ] Fix the wgpu Conv2D bug on large images (see Known issues). The VAE
-      runs 3×3 convs at 1024×1024.
-- Not needed: modulation works with today's suffix broadcast at batch 1
-  (Flux-dev doesn't need CFG). Timestep embeddings are computed on the host.
+## Phase 8: New ops — DONE (2026-12-06)
+Each op is checked against a float64 reference on both backends, and its
+autograd node by finite differences, as in Phase 1.
+- [x] `Accelerator.Slice`/`SliceInto` (one kernel; each is the other's
+      backward pass), and autograd `Slice`, `Split`, `Concat` (an input may
+      repeat).
+- [x] `Accelerator.Rope` and autograd `Rope`/`RopeAngles`: x is
+      `(batch..., T, H, D)`, cos/sin are `(T, D/2)`, and pairs are adjacent
+      (`x[2j], x[2j+1]`), as in ComfyUI's `apply_rope1`. Backward is the
+      inverse rotation. Angles are computed in float64 on the host, as
+      ComfyUI's `rope` does.
+- [x] `autograd.HeadAttention(q, k, v, scale, chunk)` on `(B, H, T, Dh)`,
+      processing queries in chunks. Under `Infer`, only one chunk's scores
+      exist at a time (checked by counting allocations). No mask: Flux and
+      the VAE don't need one. Not a fused kernel; see Later.
+- [x] `autograd.GroupNorm` (NHWC) and `autograd.Upsample2x`, both composed
+      from existing ops (Permute/Normalize, and Concat), so no new kernels
+      and free gradients. GroupNorm costs four copies of its input. That's
+      fine for the VAE (about 0.1 s in total at 1024²), but worth fusing if
+      it ever matters.
+- [x] **The Conv2D bug is fixed.** Root cause: gogpu's Vulkan backend
+      reports only the x dimension's workgroup limit (2³¹−1 on NVIDIA, whose
+      y and z limits are 65535), so `tiledGrid` never folded the grid, and
+      the dispatch silently ran only part of it. wgpuops now clamps the
+      limit to 65535, and the go-wgpu branch reports the minimum over the
+      three dimensions (commit caad815). Every test in the repo now passes.
+- Not needed: modulation works with suffix broadcast at batch 1. Flux's
+  `(1 + scale)` can be folded into the modulation Linear's bias at load
+  time. Timestep embeddings are computed on the host.
 
 ## Phase 9: Flux DiT (`models/flux`)
 - [ ] Load by checkpoint tensor name. Large weights go 16-bit and stream;
@@ -583,12 +594,7 @@ autograd nodes with gradient checks, as in Phase 1.
 
 ## Known unrelated issues
 
-- `TestConv2DConformance` in `toolbox/` fails on the wgpu backend for the
-  `x1x1030x1030x1_w2x3x3` stride-1 pad-1 case (`Conv2D.V[24672] = 42`). This
-  is already broken on `main` (commit 6d906ec). The value 42 looks like an
-  output that was never written; possibly a dispatch-size limit for large
-  inputs. Not caused by this branch, but the VAE needs large convs, so it's
-  in Phase 8.
+- None. (The wgpu Conv2D failure on large images was fixed in Phase 8.)
 
 ## Session log
 
