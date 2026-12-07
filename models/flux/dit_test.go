@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,12 +76,25 @@ func TestRopeTablesMatchComfyUI(t *testing.T) {
 // latent, and compares the activations with ComfyUI's, run in fp32 by
 // python/gen_flux_golden.py dit.
 func TestDiTMatchesComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_dit.safetensors", "dit (python/gen_flux_golden.py)")
-	dir := fluxDir(t)
+	testDiT(t, "flux1-dev.safetensors", "flux_dit.safetensors")
+}
+
+// TestFP8DiTMatchesComfyUI is TestDiTMatchesComfyUI for a finetune whose
+// weights are all F8_E4M3, with prefixed names.
+func TestFP8DiTMatchesComfyUI(t *testing.T) {
+	testDiT(t, "cyberrealisticFlux_v25.safetensors", "flux_dit_fp8.safetensors")
+}
+
+func testDiT(t *testing.T, checkpoint, goldenFile string) {
+	ref := golden.OpenGolden(t, goldenFile, "dit (python/gen_flux_golden.py, with --checkpoint "+checkpoint+" --out "+goldenFile+")")
+	path := filepath.Join(fluxDir(t), "diffusion_models", checkpoint)
+	if _, err := os.Stat(path); err != nil {
+		t.Skip(err)
+	}
 	acc := gpu(t)
 
 	start := time.Now()
-	d, err := LoadDiT(acc, filepath.Join(dir, "diffusion_models", "flux1-dev.safetensors"), Dev)
+	d, err := LoadDiT(acc, path, Dev)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,4 +160,54 @@ func TestDiTMatchesComfyUI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("second forward pass took %v", time.Since(start))
+}
+
+// TestCheckTensors checks which checkpoints LoadDiT accepts, on made-up
+// headers.
+func TestCheckTensors(t *testing.T) {
+	cfg := DiTConfig{Depth: 2, DepthSingle: 2, Guidance: true}
+	info := func(dtype string, shape ...int) array.SafeTensorInfo {
+		return array.SafeTensorInfo{DType: dtype, Shape: shape}
+	}
+	for _, c := range []struct {
+		name, prefix, dtype string
+		change              func(m map[string]array.SafeTensorInfo)
+		wantErr             string // "" if it should load
+	}{
+		{name: "BF16", dtype: "BF16"},
+		{name: "prefixed fp8", prefix: checkpointPrefix, dtype: "F8_E4M3"},
+		{name: "F32", dtype: "F32", wantErr: "only BF16, F16 and F8_E4M3"},
+		{name: "unknown prefix", prefix: "x.", dtype: "BF16", wantErr: "not a Flux diffusion model"},
+		{name: "schnell", dtype: "BF16", wantErr: "guidance", change: func(m map[string]array.SafeTensorInfo) {
+			delete(m, "guidance_in.in_layer.weight")
+		}},
+		{name: "scaled fp8", dtype: "F8_E4M3", wantErr: "scaled", change: func(m map[string]array.SafeTensorInfo) {
+			m["scaled_fp8"] = info("F8_E4M3", 2)
+		}},
+		{name: "mixed blocks", dtype: "BF16", wantErr: "double_blocks.1.img_attn.qkv.weight is F16", change: func(m map[string]array.SafeTensorInfo) {
+			m["double_blocks.1.img_attn.qkv.weight"] = info("F16", 4, 4)
+		}},
+		{name: "missing block", dtype: "BF16", wantErr: "exactly 2 single_blocks", change: func(m map[string]array.SafeTensorInfo) {
+			delete(m, "single_blocks.1.linear1.weight")
+		}},
+		{name: "missing tensor", dtype: "BF16", wantErr: "no tensor double_blocks.1.img_attn.qkv.bias", change: func(m map[string]array.SafeTensorInfo) {
+			delete(m, "double_blocks.1.img_attn.qkv.bias")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := map[string]array.SafeTensorInfo{}
+			for _, name := range []string{"img_in", "guidance_in.in_layer", "double_blocks.0.img_attn.qkv", "double_blocks.1.img_attn.qkv", "single_blocks.0.linear1", "single_blocks.1.linear1"} {
+				m[c.prefix+name+".weight"] = info(c.dtype, 4, 4)
+				m[c.prefix+name+".bias"] = info(c.dtype, 4)
+			}
+			if c.change != nil {
+				c.change(m)
+			}
+			d := &DiT{Config: cfg, file: &array.MappedSafeTensors{SafeTensorsFile: &array.SafeTensorsFile{Tensors: m}}}
+			err := d.checkTensors()
+			if c.wantErr == "" && err != nil || c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)) {
+				t.Errorf("error %v, want %q", err, c.wantErr)
+			}
+		})
+	}
 }

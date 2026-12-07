@@ -6,8 +6,8 @@
 //	go run ./cmd/flux-generate -model .../flux1-dev.safetensors \
 //		-prompt "a red fox in the snow" -o fox.jpg
 //
-// -model is the diffusion model: a Flux-dev checkpoint with BF16 or F16
-// weights, named as BFL's flux1-dev.safetensors names them. The text
+// -model is the diffusion model: a Flux-dev checkpoint, or a finetune
+// of it, with BF16, F16 or unscaled fp8 (F8_E4M3) weights. The text
 // encoders and the VAE are -clip, -t5 and -vae; by default they're found as
 // ComfyUI lays them out, next to the model's directory:
 // ../text_encoders/clip_l.safetensors, ../text_encoders/t5xxl_fp16.safetensors

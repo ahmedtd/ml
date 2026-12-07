@@ -15,7 +15,10 @@ Subcommands:
           gen_text_encoder_golden.py flux), timestep 0.7 and guidance 3.5.
           Writes testdata/golden/flux_dit.safetensors (gitignored) with the
           inputs, the RoPE tables, the embedder outputs, the activations
-          after a few blocks, and the output.
+          after a few blocks, and the output. For another checkpoint, pass
+          --checkpoint and --out; the fp8 test uses
+              dit --checkpoint cyberrealisticFlux_v25.safetensors \\
+                  --out flux_dit_fp8.safetensors
 
   vae     The Flux VAE decoder, in fp32 on the CPU, using ComfyUI's Decoder,
           on a random 64x64 latent (a 512x512 image). Writes
@@ -87,11 +90,14 @@ class BlockLoader:
     def __init__(self, path):
         self.f = safe_open(path, "pt")
         self.keys = set(self.f.keys())
+        # Some checkpoints prefix every name, as ComfyUI saves them.
+        p = "model.diffusion_model."
+        self.prefix = p if p + "img_in.weight" in self.keys else ""
 
     def load(self, module, prefix):
         sd = {}
         for k in module.state_dict():
-            ck = prefix + k
+            ck = self.prefix + prefix + k
             if ck not in self.keys and ck.endswith("_norm.weight"):
                 # ComfyUI renames the checkpoint's *_norm.scale on load.
                 ck = ck[: -len("weight")] + "scale"
@@ -190,7 +196,7 @@ def cmd_dit(args):
     out = {"x": x, "context": context, "y": y, "timestep": timestep, "guidance": guidance}
     save = lambda name, t: out.__setitem__(name, t.detach().clone())
     save("out", dit_forward(model, loader, x, context, y, timestep, guidance, save))
-    write_golden("flux_dit.safetensors", out, {"checkpoint": args.checkpoint, "config": json.dumps(FLUX_DEV)})
+    write_golden(args.out, out, {"checkpoint": args.checkpoint, "config": json.dumps(FLUX_DEV)})
 
 
 @torch.no_grad()
@@ -357,6 +363,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     d = sub.add_parser("dit")
     d.add_argument("--checkpoint", default="flux1-dev.safetensors")
+    d.add_argument("--out", default="flux_dit.safetensors")
     d.set_defaults(fn=cmd_dit)
     v = sub.add_parser("vae")
     v.add_argument("--checkpoint", default="ae.safetensors")

@@ -3,6 +3,8 @@ package flux
 import (
 	"fmt"
 	"math"
+	"slices"
+	"strings"
 
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/act"
@@ -69,7 +71,8 @@ const (
 // checkpoint on the host. The embedders and final layer are uploaded once;
 // the blocks' weights are streamed to the accelerator, one block at a time,
 // on every forward pass, so the accelerator holds only one block of each
-// kind. Flux-dev's 23.8 GB of BF16 weights don't fit on a 16 GB GPU.
+// kind. Flux-dev's 23.8 GB of BF16 weights don't fit on a 16 GB GPU, and
+// its 11.9 GB in fp8 barely would.
 type DiT struct {
 	Config DiTConfig
 
@@ -83,6 +86,8 @@ type DiT struct {
 	file *array.MappedSafeTensors
 	inf  *autograd.Inferrer
 
+	prefix string // before every tensor name in file
+
 	resident map[string]*autograd.Value // embedder and final layer weights
 	double   map[string]*autograd.Value // one double block's weights, by suffix
 	single   map[string]*autograd.Value // one single block's weights, by suffix
@@ -92,7 +97,10 @@ type DiT struct {
 }
 
 // LoadDiT maps the checkpoint at path and prepares the model on acc. The
-// file stays mapped until Close.
+// file stays mapped until Close. Its weights may be BF16, F16 or (unscaled)
+// F8_E4M3, and are stored that way on acc too; the computation is in
+// float32. Tensor names are Black Forest Labs', optionally prefixed with
+// "model.diffusion_model.".
 func LoadDiT(acc toolbox.Accelerator, path string, cfg DiTConfig) (*DiT, error) {
 	file, err := array.MapSafeTensors(path)
 	if err != nil {
@@ -108,7 +116,7 @@ func LoadDiT(acc toolbox.Accelerator, path string, cfg DiTConfig) (*DiT, error) 
 		single:   map[string]*autograd.Value{},
 		graphs:   map[[2]int]*ditGraphs{},
 	}
-	if err := d.checkBlocks(); err != nil {
+	if err := d.checkTensors(); err != nil {
 		d.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -120,18 +128,64 @@ func LoadDiT(acc toolbox.Accelerator, path string, cfg DiTConfig) (*DiT, error) 
 	return d, nil
 }
 
-// checkBlocks verifies that the checkpoint has the configured number of
-// blocks.
-func (d *DiT) checkBlocks() error {
+// checkpointPrefix is put before every tensor name by some checkpoints, such
+// as those saved by ComfyUI.
+const checkpointPrefix = "model.diffusion_model."
+
+// checkTensors finds the checkpoint's tensor name prefix, and verifies that
+// it has the configured blocks, in formats that can be loaded.
+func (d *DiT) checkTensors() error {
+	has := func(name string) bool { _, ok := d.file.Tensors[d.prefix+name]; return ok }
+	if !has("img_in.weight") {
+		d.prefix = checkpointPrefix
+		if !has("img_in.weight") {
+			return fmt.Errorf("not a Flux diffusion model: no tensor img_in.weight or %simg_in.weight", checkpointPrefix)
+		}
+	}
+	if has("guidance_in.in_layer.weight") != d.Config.Guidance {
+		return fmt.Errorf("the checkpoint and the configuration differ on guidance (Flux-dev has guidance_in, Flux-schnell doesn't)")
+	}
+	for name := range d.file.Tensors {
+		// Weights in these files are to be multiplied by a scale stored
+		// beside them, so loading them as they are would be wrong.
+		if strings.HasSuffix(name, "scaled_fp8") || strings.HasSuffix(name, ".scale_weight") || strings.HasSuffix(name, ".comfy_quant") {
+			return fmt.Errorf("scaled or quantized checkpoints aren't supported (it has a tensor %s)", name)
+		}
+	}
 	for _, c := range []struct {
-		prefix string
-		n      int
-	}{{"double_blocks.", d.Config.Depth}, {"single_blocks.", d.Config.DepthSingle}} {
-		for _, i := range []int{c.n - 1, c.n} {
-			_, ok := d.file.Tensors[fmt.Sprintf("%s%d.%s", c.prefix, i, map[string]string{"double_blocks.": "img_attn.qkv.weight", "single_blocks.": "linear1.weight"}[c.prefix])]
-			if want := i < c.n; ok != want {
-				return fmt.Errorf("checkpoint doesn't have exactly %d %s", c.n, c.prefix)
+		kind, last string
+		n          int
+	}{{"double_blocks", "img_attn.qkv.weight", d.Config.Depth}, {"single_blocks", "linear1.weight", d.Config.DepthSingle}} {
+		if !has(fmt.Sprintf("%s.%d.%s", c.kind, c.n-1, c.last)) || has(fmt.Sprintf("%s.%d.%s", c.kind, c.n, c.last)) {
+			return fmt.Errorf("checkpoint doesn't have exactly %d %s", c.n, c.kind)
+		}
+		// All blocks of a kind are loaded into the first one's tensors.
+		first := fmt.Sprintf("%s%s.0.", d.prefix, c.kind)
+		for name, info := range d.file.Tensors {
+			suffix, ok := strings.CutPrefix(name, first)
+			if !ok {
+				continue
 			}
+			for i := range c.n {
+				other := fmt.Sprintf("%s%s.%d.%s", d.prefix, c.kind, i, suffix)
+				o, ok := d.file.Tensors[other]
+				if !ok {
+					return fmt.Errorf("no tensor %s", other)
+				}
+				if !slices.Equal(o.Shape, info.Shape) || len(o.Shape) == 2 && o.DType != info.DType {
+					return fmt.Errorf("%s is %s%v, but %s is %s%v", other, o.DType, o.Shape, name, info.DType, info.Shape)
+				}
+			}
+		}
+	}
+	for name, info := range d.file.Tensors {
+		if !strings.HasPrefix(name, d.prefix) || len(info.Shape) != 2 {
+			continue
+		}
+		switch info.DType {
+		case "BF16", "F16", "F8_E4M3":
+		default:
+			return fmt.Errorf("%s is %s; only BF16, F16 and F8_E4M3 weights are supported", name, info.DType)
 		}
 	}
 	return nil
@@ -148,21 +202,27 @@ func (d *DiT) Close() {
 	d.file.Close()
 }
 
-// weight returns the leaf for a checkpoint tensor: 16-bit for matrices,
-// which are the bulk of the weights, and F32 for vectors (biases and norm
+// weight returns the leaf for a checkpoint tensor: as stored (16-bit or
+// 8-bit) for matrices, which are the bulk of the weights, and F32 for vectors (biases and norm
 // scales). Its initial value is the tensor named prefix+suffix; for a
 // streamed block, other blocks' values are loaded into it with loadBlock.
 func (d *DiT) weight(leaves map[string]*autograd.Value, prefix, suffix string) *autograd.Value {
 	if v, ok := leaves[suffix]; ok {
 		return v
 	}
-	name := prefix + suffix
+	name := d.prefix + prefix + suffix
 	info, ok := d.file.Tensors[name]
 	if !ok {
 		panic(fmt.Sprintf("flux: checkpoint has no tensor %q", name))
 	}
 	var v *autograd.Value
-	if len(info.Shape) == 2 {
+	if len(info.Shape) == 2 && info.DType == "F8_E4M3" {
+		bits, err := d.file.View8(name)
+		if err != nil {
+			panic(fmt.Sprintf("flux: %v", err))
+		}
+		v = autograd.Concrete8(bits, info.Shape...)
+	} else if len(info.Shape) == 2 {
 		bits, dtype, err := d.file.View16(name)
 		if err != nil {
 			panic(fmt.Sprintf("flux: %v", err))
@@ -190,8 +250,16 @@ func dtypeOf(safetensorsDType string) tensor.DType {
 // into leaves.
 func (d *DiT) loadBlock(leaves map[string]*autograd.Value, prefix string) error {
 	for suffix, v := range leaves {
-		name := prefix + suffix
-		if v.Init16Type.Is16() {
+		name := d.prefix + prefix + suffix
+		if v.Init8 != nil {
+			bits, err := d.file.View8(name)
+			if err != nil {
+				return err
+			}
+			if err := v.Set8(d.acc, bits); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		} else if v.Init16Type.Is16() {
 			bits, _, err := d.file.View16(name)
 			if err != nil {
 				return err

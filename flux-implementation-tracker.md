@@ -456,8 +456,12 @@ Branch `flux-impl`.
       `Value.Set16` re-uploads a 16-bit leaf in place. A model can build one
       double-block and one single-block graph and, for each block, `Set16`
       its weights and `Infer`. The Flux loop itself is Phase 9.
-- [ ] Optional, not done: F8_E4M3 scaled storage. Only worth it if
-      streaming becomes the bottleneck.
+- [x] F8_E4M3 storage (2026-12-07; `tensor.F8E4M3`, `Alloc8`/`Upload8`,
+      `autograd.Concrete8`/`Set8`, `View8`), computing in float32. The
+      kernel decodes through `unpack2x16float`, so subnormals (31% of
+      cyberrealisticFlux_v25) are exact.
+- [ ] Not done: *scaled* fp8 (a `scale_weight` per matrix, as in
+      `flux1-krea-dev_fp8_scaled`). `LoadDiT` rejects it.
 - Sequencing T5 and the DiT (they can't share VRAM) is Phase 12's command.
 
 Follow-ups:
@@ -519,6 +523,11 @@ autograd node by finite differences, as in Phase 1.
 - Note: the QK RMSNorm epsilon is fp32 machine epsilon (2⁻²³), because
   ComfyUI uses `torch.nn.RMSNorm` without an eps; BFL's reference uses 1e-6.
   We follow ComfyUI.
+- Other checkpoints (2026-12-07): BF16, F16 or unscaled F8_E4M3, with or
+  without the `model.diffusion_model.` prefix. `LoadDiT` checks names,
+  shapes and dtypes up front. `TestFP8DiTMatchesComfyUI` checks
+  cyberrealisticFlux_v25 (all fp8): output within 1.5e-4 relative. It takes
+  3.6 s per step at 256² and 24 s at 1024².
 - Speed at 256² (512 tokens): about 5.2 s per step, mostly streaming the
   23.8 GB of block weights (see the Phase 7 follow-ups). Not optimized yet.
 
@@ -693,3 +702,5 @@ autograd node by finite differences, as in Phase 1.
   filing upstream is yours to do), BF16 storage, weight streaming, and an
   `Inferrer` pool by size. Next, if wanted: performance (see Later), seed
   reproduction for image-level comparison with ComfyUI, then LoRA.
+- 2026-12-07: fp8 storage and prefixed checkpoints, for
+  cyberrealisticFlux_v25; `flux-generate` takes `-model` and writes JPEG.
