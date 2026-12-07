@@ -1,13 +1,35 @@
-# Flux text encoders (CLIP-L + T5-XXL): implementation tracker
+# Flux in Go: implementation tracker
 
-Branch: `clip-impl`. This is a multi-session effort. Update the checkboxes and
-the session log at the end of each session.
+Branch: `clip-impl` (text encoders); start a new branch for Part 2. This is
+a multi-session effort. Update the checkboxes and the session log at the end
+of each session.
 
 ## Goal
 
-Run the two text encoders that Flux conditions on, in Go, on top of
-`toolbox/autograd`. The outputs should match the PyTorch reference
-numerically:
+Generate images with Flux-dev end to end in Go, on top of `toolbox/autograd`,
+matching ComfyUI's default Flux workflow numerically. Then, later, finetune
+it (LoRA). Every stage is checked against a PyTorch/ComfyUI reference.
+
+The pipeline, and where each piece stands:
+
+| Stage | What it does | Status |
+|---|---|---|
+| Text conditioning | prompt → CLIP-L pooled `vec [768]` + T5-XXL `txt [T≥256, 4096]` | **Done** (Part 1, `flux.TextEncoders`) |
+| Noise + packing | seed → latent noise `[16, H/8, W/8]` → 2×2 patches `[(H/16)(W/16), 64]`, plus position ids | Phase 11 |
+| Sampler | ~20 Euler steps over a shifted flow-matching schedule, one DiT forward per step | Phase 11 |
+| DiT | Flux transformer: 19 double-stream + 38 single-stream blocks, 11.9B params | Phases 7–9 |
+| VAE decode | unpacked latent → RGB `[3, H, W]` | Phase 10 |
+| Output | RGB → PNG, and a `go run` command tying it together | Phase 12 |
+
+What makes Part 2 harder than Part 1 is size: the DiT doesn't fit in VRAM at
+16 bits, and at 1024×1024 several activations exceed the device's buffer
+limits (see "Constraints" in Part 2).
+
+Ops stay generic where possible, since Gemma is the other long-term target.
+
+# Part 1: Text encoders (CLIP-L + T5-XXL) — DONE
+
+Run the two text encoders that Flux conditions on, matching PyTorch:
 
 - **CLIP-L** (`clip_l.safetensors`) → pooled vector `[B, 768]`. This is the
   EOS-token hidden state after the final LayerNorm, with no `text_projection`.
@@ -15,12 +37,9 @@ numerically:
 - **T5-XXL encoder** (`t5xxl_fp16.safetensors`) → token sequence
   `[B, ≥256, 4096]`. It feeds Flux's `txt_in`.
 
-Non-goals for now: training or finetuning the encoders. Flux keeps both frozen,
-and finetuning can cache their outputs. We still want the ops to have backprop,
-because Gemma will need it.
-
-Most of these ops (attention, softmax, LayerNorm/RMSNorm, GELU variants,
-gated FFN) are also building blocks for Gemma. Write them generically.
+Non-goals: training or finetuning the encoders. Flux keeps both frozen, and
+finetuning can cache their outputs. The ops still have backprop, for Gemma
+and for LoRA.
 
 ## Reference material
 
@@ -70,9 +89,7 @@ plus `text_model.embeddings.*` and `text_model.final_layer_norm`. 196 tensors,
 
 220 tensors, 4.9B params, about 9.8 GB in F16 and about 19.6 GB as F32.
 
-## Phases
-
-### Phase 0: Infrastructure
+## Phase 0: Infrastructure
 - [x] safetensors reader: `array.OpenSafeTensors` in `toolbox/array/safetensors.go`.
       Parses only the header; `ReadAF32(name)` loads one tensor on demand
       (F32/F16/BF16 → fp32, any rank); `ReadBytes` gives raw stored bytes
@@ -106,7 +123,7 @@ plus `text_model.embeddings.*` and `text_model.final_layer_norm`. 196 tensors,
       `ML_TEXT_ENCODERS_DIR` and skip when it is unset. Run with
       `ML_TEXT_ENCODERS_DIR=~/project/ComfyUI/models/text_encoders go test ./...`.
 
-### Phase 1: Ops needed by both encoders (and Gemma)
+## Phase 1: Ops needed by both encoders (and Gemma)
 
 **Design (2026-12-05).** Keep the op set small and generic; fuse later only if
 profiling says so.
@@ -172,7 +189,7 @@ Not done, deliberately:
   end to end.
 - **Inference-only allocation.** Done later; see open questions.
 
-### Phase 2: CLIP tokenizer
+## Phase 2: CLIP tokenizer
 - [x] `bpe.CLIPTokenizer` in `bpe/clip.go`, with the vocab and merges
       embedded (`bpe/clip_{vocab.json,merges.txt}`, copied from ComfyUI). It
       mirrors the HF tokenizers pipeline (transformers 5 `CLIPTokenizer` is
@@ -196,7 +213,7 @@ Not done, deliberately:
   `embedding:` references. Weights don't affect Flux's pooled CLIP output
   anyway, but they do change the T5 sequence.
 
-### Phase 3: CLIP-L text model
+## Phase 3: CLIP-L text model
 Package `models/clip` (`clip.Load`, `clip.CLIPL`, `Model.Build`,
 `Graph.SetTokens`).
 - [x] Weight loading by HF tensor name into frozen `autograd.Concrete`
@@ -222,7 +239,7 @@ Package `models/clip` (`clip.Load`, `clip.CLIPL`, `Model.Build`,
 - Memory: fixed since. A frozen graph now gets no DJDY buffers, and
   `autograd.Infer` recycles activation buffers.
 
-### Phase 4: T5 tokenizer
+## Phase 4: T5 tokenizer
 Package `sentencepiece` (`NewT5Tokenizer`, `LoadHFJSON`, `Encode`,
 `EncodeFlux`), with ComfyUI's `t5_tokenizer/tokenizer.json` embedded.
 - [x] SentencePiece Unigram from `tokenizer.json`, reproducing HF
@@ -255,7 +272,7 @@ Package `sentencepiece` (`NewT5Tokenizer`, `LoadHFJSON`, `Encode`,
       order, since exact score ties seem not to occur. About 26 µs per
       prompt.
 
-### Phase 5: T5-XXL encoder
+## Phase 5: T5-XXL encoder
 Package `models/t5` (`t5.Load`, `t5.XXL`, `Model.Build`, `Graph.SetTokens`,
 `RelativePositionBucket`). Test helpers shared with `models/clip` are in
 `models/internal/golden`.
@@ -292,7 +309,7 @@ Follow-ups:
 - simdops is single-threaded. Parallelize Dense and MatMul over rows if
   CPU inference matters.
 
-### Phase 6: Flux conditioning glue — DONE (2026-12-06)
+## Phase 6: Flux conditioning glue — DONE (2026-12-06)
 - [x] `models/comfy`: ComfyUI's prompt weighting (`(x)`, `(x:w)`, `\(`),
       per-segment tokenization, chunking (max_word_length 8), empty-prompt
       tokens, and `ApplyWeights` (`z=(z-e)*w+e`). Matches ComfyUI's own
@@ -309,6 +326,189 @@ Follow-ups:
       relative, txt ≤3.2e-4 relative (5e-4 tolerance, as in Phase 5). The
       test takes about 30 s with loading, needs about 9.5 GiB free VRAM.
 - [ ] Optional: a cmd to cache encodings for a caption dataset (for finetuning).
+
+# Part 2: Flux image generation
+
+## Reference material
+
+- ComfyUI sources (`~/project/ComfyUI/`):
+  - `comfy/ldm/flux/model.py`: the DiT forward, patch packing
+    (`b c (h ph) (w pw) -> b (h w) (c ph pw)`, patch 2), img/txt ids.
+  - `comfy/ldm/flux/layers.py`: `timestep_embedding`, `MLPEmbedder`,
+    `Modulation`, `DoubleStreamBlock`, `SingleStreamBlock`, `LastLayer`.
+  - `comfy/ldm/flux/math.py`: `rope`, `apply_rope`, `attention`.
+  - `comfy/ldm/modules/diffusionmodules/model.py`: the VAE `Decoder`.
+  - `comfy/latent_formats.py` (`Flux`: scale 0.3611, shift 0.1159),
+    `comfy/model_sampling.py` (`ModelSamplingFlux`, `flux_time_shift`),
+    `comfy/samplers.py` (`simple` scheduler), `comfy/k_diffusion/sampling.py`
+    (`sample_euler`), `comfy_extras/nodes_model_advanced.py`
+    (`ModelSamplingFlux` node).
+  - `comfy/supported_models.py` `Flux`: renames `*_norm.scale` to
+    `*_norm.weight` on load. The checkpoints use `.scale`.
+- Checkpoints in `~/project/ComfyUI/models/`:
+  - `diffusion_models/flux1-dev.safetensors`: BF16, 780 tensors, 23.8 GB.
+  - Several finetunes at 23.8 GB (16-bit). Check each one's dtype (BF16 or
+    F16) before relying on it.
+  - fp8 "scaled" variants at 11.9 GB (`flux1-krea-dev_fp8_scaled`): F8_E4M3
+    weights with per-tensor `scale_weight` and `scale_input`, the rest F16/F32.
+  - A GGUF Q6_K variant (not planned).
+  - `vae/ae.safetensors`: F32, 244 tensors (encoder and decoder).
+
+### Flux-dev DiT
+
+| | |
+|---|---|
+| width / heads | 3072 / 24 (head dim 128) |
+| blocks | 19 double-stream (separate txt and img weights, joint attention), then 38 single-stream (on txt‖img) |
+| inputs | `img_in` 64 → 3072 (packed latent), `txt_in` 4096 → 3072 (T5) |
+| vec | `time_in(emb(t)) + guidance_in(emb(g)) + vector_in(clip_pooled)`. Each is an MLPEmbedder (Linear, SiLU, Linear); `emb` is the 256-dim sinusoidal `timestep_embedding` of the value × 1000 |
+| modulation | `Linear(SiLU(vec))` chunked into shift/scale/gate triples: 6 per stream in double blocks, 3 in single blocks |
+| norms | LayerNorm without affine, eps 1e-6, then `(1 + scale) ⊙ x + shift`; QK norm is RMSNorm with a learned `scale` |
+| attention | over txt‖img (txt first), RoPE on q and k, scale 1/√128 |
+| RoPE | 3 axes with dims (16, 56, 56), θ = 10000. img ids are (0, row, col) per 2×2 patch; txt ids are 0 |
+| MLP | 3072 → 12288 → 3072, GELU-tanh. Single blocks fuse it: `linear1` 3072 → 3·3072 + 12288, `linear2` on concat(attn, gelu(mlp)) |
+| output | `final_layer`: adaLN (shift, scale), LN, Linear → 64, img tokens only |
+
+11.9B params. Tokens at 1024×1024: 4096 img + 512 txt (T5 pads to 256, and
+long prompts go past 512).
+
+### VAE (decoder)
+
+16 latent channels, 8× downsampling. The decoder: `conv_in` 16 → 512; mid
+block (ResNet, single-head attention at 512 channels, ResNet); four up levels
+(channel multipliers 1, 2, 4, 4 × 128; 3 ResNet blocks each; nearest 2×
+upsample + conv between levels); GroupNorm(32, eps 1e-6) + SiLU + `conv_out`
+→ 3. Input latent is `z / 0.3611 + 0.1159`. Check this against the source
+when implementing.
+
+### Sampling (ComfyUI's default Flux-dev workflow)
+
+FluxGuidance 3.5, KSampler `euler` / `simple`, 20 steps, cfg 1.0, so one DiT
+forward per step and no negative prompt.
+
+- Schedule: `sigma(t) = flux_time_shift(mu, 1, t)`, with mu = 1.15 by default
+  or, with the `ModelSamplingFlux` node, interpolated from 0.5 at 256 tokens
+  to 1.15 at 4096 tokens. The `simple` scheduler picks `steps` entries from
+  the 10000-entry sigma table, then appends 0.
+- The model's timestep is sigma. Euler: `x ← x + (σ_next − σ) · v`.
+- Confirm the details (noise scaling at σ = 1, empty-latent handling) against
+  the source in Phase 11.
+
+## Constraints that shape the plan
+
+Measured or computed for the RTX 5080 (16 GiB VRAM, of which other apps
+typically use 4–7 GiB) and 60 GB RAM:
+
+- **Weights don't fit.** The DiT is 23.8 GB at 16 bits and 11.9 GB at fp8.
+  T5-XXL (9.2 GiB) and the DiT can never be resident together, so encode
+  the text, close the encoders, then load the DiT.
+- **Buffer limits.** `wgpuops` calls `RequestDevice(nil)` and gets WebGPU's
+  default limits (256 MiB max buffer). At 1024² several tensors are bigger
+  than that:
+
+  | Tensor | Size |
+  |---|---|
+  | single block `linear1` output, 4608 × 21504 f32 | 396 MB |
+  | attention scores, 24 × 4608² f32 | 2.04 GB |
+  | VAE activations at full resolution, 128 ch × 1024² f32 | 537 MB |
+  | VAE mid attention, 16384² f32 | 1.07 GB |
+
+  The adapter probably allows much larger buffers, so request its limits.
+  Attention needs a memory-efficient formulation regardless.
+- **Compute.** One step at 1024² is about 125 TFLOP: 2 × 11.9B × 4608 for
+  the linears, plus about 15 TFLOP of attention. The wgpu MatMul is a plain
+  16×16 kernel, so expect tens of seconds per step until it's optimized.
+  Do correctness work at 256² and 512².
+- **References.** The whole DiT at fp32 on the CPU needs 48 GB, too much
+  next to everything else in 60 GB. The golden generator should run the
+  model block by block, loading each block's weights from the safetensors
+  file just before it runs.
+
+## Phase 7: Large-model infrastructure
+- [ ] Request the adapter's limits (max buffer size, storage binding size)
+      in `RequestDevice`, instead of WebGPU's defaults. Record what the
+      RTX 5080 reports.
+- [ ] BF16 storage: `tensor.BF16`, generalizing the F16 path. Widening is
+      `bits << 16`, a variant of `f16Variant`'s kernel rewrite. flux1-dev is
+      BF16. Converting BF16 → F16 at load would lose range, so don't.
+- [ ] Weight streaming: keep the DiT's 16-bit weights in host RAM (24 GB),
+      and upload each block's weights just before it runs, into reused device
+      buffers. Overlap the next block's upload with the current block's
+      compute if wgpu allows. Expect about 24 GB of transfer per step, about
+      1–2 s. Measure it, and keep as many blocks resident as fit.
+- [ ] Optional: F8_E4M3 scaled storage (dequantize as `f8 × scale_weight`).
+      This halves memory and transfer, and might let most of the model stay
+      resident.
+
+## Phase 8: New ops
+Each with simdops and wgpuops implementations, float64 reference tests, and
+autograd nodes with gradient checks, as in Phase 1.
+- [ ] Slice and concat along an axis: QKV split, modulation chunks,
+      txt‖img concat and split, and the single block's concat(attn, mlp).
+- [ ] RoPE: rotate pairs of features by host-precomputed cos/sin per position
+      (`[T, 64]`). Backward is the rotation by −θ. Check `math.py`'s pair
+      layout (adjacent pairs, not halves) before writing it.
+- [ ] Memory-efficient attention: never materialize `[H, T, T]` scores at
+      T = 4608. Either chunk the queries in autograd or write a fused
+      flash-style kernel. The VAE's mid attention needs it too.
+- [ ] GroupNorm (32 groups, affine). Probably a dedicated op over NHWC:
+      Reshape + Permute + Normalize would copy 0.5 GB per permute at 1024².
+- [ ] Nearest-neighbor 2× upsample.
+- [ ] Fix the wgpu Conv2D bug on large images (see Known issues). The VAE
+      runs 3×3 convs at 1024×1024.
+- Not needed: modulation works with today's suffix broadcast at batch 1
+  (Flux-dev doesn't need CFG). Timestep embeddings are computed on the host.
+
+## Phase 9: Flux DiT (`models/flux`)
+- [ ] Load by checkpoint tensor name. Large weights go 16-bit and stream;
+      norm scales and biases go F32.
+- [ ] Embedders, `vec`, and the RoPE tables for a given image size.
+- [ ] DoubleStreamBlock and SingleStreamBlock as in the table above.
+- [ ] Final layer.
+- [ ] Golden (`python/gen_text_encoder_golden.py`, or a new
+      `gen_flux_golden.py`): a block-by-block fp32 CPU reference using
+      ComfyUI's own modules. Inputs are a fixed latent at 256² (256 img
+      tokens) and the Phase 6 conditioning. Outputs: the embedders, each
+      kind of block's output, and the final output. Compare on the GPU.
+
+## Phase 10: VAE decoder
+- [ ] Load the decoder from `ae.safetensors` (F32, 84M params; no streaming
+      needed).
+- [ ] Decoder as above, with latent un-scaling and the output mapped from
+      [−1, 1] to [0, 1].
+- [ ] Fit 1024² decoding: raised buffer limits, or tiled decoding (as ComfyUI
+      falls back to).
+- [ ] Golden: ComfyUI's VAE in fp32 on a fixed latent at 512².
+
+## Phase 11: Sampling
+- [ ] Packing, unpacking, and img/txt ids.
+- [ ] The sigma schedule (`ModelSamplingFlux` + `simple`), checked against
+      ComfyUI's sigmas for several sizes and step counts.
+- [ ] Euler loop, taking the noise as an input.
+- [ ] Optional: reproduce ComfyUI's seeds. That needs PyTorch's CPU `randn`
+      (mt19937 + its normal transform).
+- [ ] Golden: a few steps at 256² from the Python reference, with fixed
+      noise.
+
+## Phase 12: End to end
+- [ ] `go run ./cmd/flux-generate -prompt … -seed … -steps 20 -guidance 3.5
+      -size 1024x1024 -o out.png`: text encoders, then close them, then
+      DiT + sampler, then VAE, then PNG.
+- [ ] Compare against ComfyUI's output for the same noise. Expect close but
+      not exact: 20 steps amplify small differences, and ComfyUI runs in
+      bf16.
+
+## Later
+- **Performance:** a register-blocked MatMul, a fused attention kernel, and
+  maybe `shader-f16` or subgroup matrix ops. simdops multithreading.
+- Batch > 1 (modulation needs `[B, 1, D]` broadcast), Flux-schnell (no
+  `guidance_in`, 4 steps), img2img (needs the VAE encoder).
+- **LoRA finetuning:** the VAE encoder; a conditioning cache for captions
+  (Phase 6's optional item); LoRA adapters on Dense; gradients through
+  streamed frozen weights (`BackpropDjdx` already takes 16-bit `w`);
+  activation checkpointing.
+
+# Decisions, issues, and log
 
 ## Open questions / decisions
 
@@ -329,9 +529,9 @@ Follow-ups:
   - The device reports a 256 MiB max buffer size (bindings can be 4 GB).
     T5's token embedding is 263,192,576 bytes in F16, which just fits;
     it would not in F32. Allocation now checks this limit.
-  - Later: Flux-dev is 24 GB even at fp16, so it will need fp8 storage or
-    layer-by-layer offloading. `f16Variant`'s approach (rewrite the weight
-    reads) extends to other packed formats.
+  - Flux-dev is 24 GB even at 16 bits, so it needs weight streaming and/or
+    fp8 storage: Phase 7. `f16Variant`'s approach (rewrite the weight
+    reads) extends to BF16 and other packed formats.
 - **Inference-only allocation: DONE (2026-12-06).** `ForwardEvaluate`
   allocates only outputs; `Allocate`/`Backpropagate` give DJDY only to
   roots and nodes on a path to something trainable, so a frozen graph has
@@ -358,7 +558,8 @@ Follow-ups:
   `x1x1030x1030x1_w2x3x3` stride-1 pad-1 case (`Conv2D.V[24672] = 42`). This
   is already broken on `main` (commit 6d906ec). The value 42 looks like an
   output that was never written; possibly a dispatch-size limit for large
-  inputs. Not caused by this branch.
+  inputs. Not caused by this branch, but the VAE needs large convs, so it's
+  in Phase 8.
 
 ## Session log
 
@@ -390,3 +591,7 @@ Follow-ups:
   `clip.Encoder`, `t5.Encoder`, `flux.TextEncoders`, matching ComfyUI's
   `CLIPTextEncodeFlux` on all 6 golden cases. Remaining: the optional
   caption-cache command, and the self-provisioning test inputs TODO.
+- 2026-12-06: Text encoders (Part 1) complete. Tracker renamed from
+  `clip-implementation-tracker.md` and extended with Part 2, the plan for
+  end-to-end Flux image generation (Phases 7–12). Next: Phase 7, starting
+  with the device limits and BF16 storage.
