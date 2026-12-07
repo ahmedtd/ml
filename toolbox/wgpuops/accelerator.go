@@ -93,6 +93,11 @@ type Accelerator struct {
 	// enc is the pending command encoder, or nil if nothing is pending.
 	enc *wgpu.CommandEncoder
 
+	// stages are the staging buffers for large uploads, created when first
+	// needed, and nextStage is the one to use next.  See write.
+	stages    [2]*wgpu.Buffer
+	nextStage int
+
 	// cache holds per-operation GPU objects, by a key naming the kernel,
 	// buffer IDs, and params they were made for.  idKeys indexes the keys
 	// by the buffer IDs they mention, so that freeing a buffer can evict
@@ -272,6 +277,12 @@ func (acc *Accelerator) Close() {
 		t.b = nil
 		delete(acc.tensors, id)
 	}
+	for i, s := range acc.stages {
+		if s != nil {
+			s.Release()
+			acc.stages[i] = nil
+		}
+	}
 	for _, k := range acc.kernels() {
 		if k != nil {
 			k.release()
@@ -363,15 +374,7 @@ func (acc *Accelerator) Upload(dst tensor.Tensor, src *array.AF32) error {
 	if len(src.V) == 0 {
 		return nil
 	}
-	// Queue writes take effect before any commands submitted after them, so
-	// submit the pending commands first: they must see dst's old contents.
-	if err := acc.flush(); err != nil {
-		return err
-	}
-	if err := acc.queue.WriteBuffer(d.buf, 0, f32Bytes(src.V)); err != nil {
-		return fmt.Errorf("while writing dst buffer: %w", err)
-	}
-	return nil
+	return acc.write(d, 0, f32Bytes(src.V))
 }
 
 // Download copies src into dst, waiting for queued operations to finish.

@@ -3,6 +3,7 @@ package wgpuops
 import (
 	"fmt"
 	"strings"
+	"unsafe"
 
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/tensor"
@@ -121,18 +122,14 @@ func (acc *Accelerator) Upload16(dst tensor.Tensor, src []uint16) error {
 	if len(src) == 0 {
 		return nil
 	}
-	if err := acc.flush(); err != nil {
-		return err
-	}
-	// Queue writes must be a multiple of 4 bytes.
-	words := make([]uint32, f16Words(len(src)))
-	for i, h := range src {
-		words[i/2] |= uint32(h) << (16 * (i % 2))
-	}
-	if err := acc.queue.WriteBuffer(d.buf, 0, u32Bytes(words)); err != nil {
-		return fmt.Errorf("while writing dst buffer: %w", err)
-	}
-	return nil
+	// The packed layout is a little-endian 16-bit array's memory, so src's
+	// bytes can be written as they are.
+	return acc.write(d, 0, u16Bytes(src))
+}
+
+// u16Bytes reinterprets s as bytes.
+func u16Bytes(s []uint16) []byte {
+	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(s))), len(s)*2)
 }
 
 // weightKernels are the variants of a kernel for each format of its w
