@@ -1,0 +1,266 @@
+package flux
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/ahmedtd/ml/toolbox"
+	"github.com/ahmedtd/ml/toolbox/act"
+	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/conv"
+)
+
+// VAEConfig describes the decoder of a Flux VAE (ComfyUI's
+// comfy/ldm/modules/diffusionmodules/model.py Decoder).
+type VAEConfig struct {
+	LatentChannels int
+	Channels       int   // base channel count
+	ChannelMult    []int // per resolution level, from full resolution down
+	ResBlocks      int   // the decoder has ResBlocks+1 per level
+	Groups         int   // GroupNorm groups
+
+	// The latent format: the decoder's input is latent/Scale + Shift, for
+	// a latent from the sampler (comfy/latent_formats.py, Flux.process_out).
+	Scale, Shift float32
+}
+
+// FluxVAE is the Flux.1 VAE (ae.safetensors).
+var FluxVAE = VAEConfig{
+	LatentChannels: 16,
+	Channels:       128,
+	ChannelMult:    []int{1, 2, 4, 4},
+	ResBlocks:      2,
+	Groups:         32,
+	Scale:          0.3611,
+	Shift:          0.1159,
+}
+
+// Downscale is the ratio of image pixels to latent pixels along each axis.
+func (c VAEConfig) Downscale() int { return 1 << (len(c.ChannelMult) - 1) }
+
+const (
+	vaeNormEps        = 1e-6
+	vaeAttentionChunk = 1024
+)
+
+// VAE decodes Flux latents to images on an accelerator.
+type VAE struct {
+	Config VAEConfig
+
+	// Trace, if set, is called during Decode with the activations (N, H, W,
+	// C) after conv_in ("conv_in"), the mid block's parts ("mid.block_1",
+	// "mid.attn_1", "mid"), each up level ("up.3" ... "up.0"), and the
+	// decoder's output before mapping to [0, 1] ("decoded"). Once traced,
+	// those activations stay allocated until Close.
+	Trace func(name string, v *autograd.Value) error
+
+	acc     toolbox.Accelerator
+	inf     *autograd.Inferrer
+	weights map[string]*autograd.Value
+	graphs  map[[2]int]*vaeGraph
+}
+
+type vaeGraph struct {
+	z, out *autograd.Value
+	traced []tracePoint
+}
+
+type tracePoint struct {
+	name string
+	v    *autograd.Value
+}
+
+// LoadVAE reads a VAE's decoder weights (all of them F32, about 200 MB).
+// Convolution weights are reordered from PyTorch's (out, in, kh, kw) to
+// (out, kh, kw, in).
+func LoadVAE(acc toolbox.Accelerator, path string, cfg VAEConfig) (*VAE, error) {
+	f, err := array.MapSafeTensors(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	v := &VAE{
+		Config:  cfg,
+		acc:     acc,
+		inf:     autograd.NewInferrer(acc),
+		weights: map[string]*autograd.Value{},
+		graphs:  map[[2]int]*vaeGraph{},
+	}
+	for name := range f.Tensors {
+		key, ok := strings.CutPrefix(name, "decoder.")
+		if !ok {
+			continue
+		}
+		a, err := f.ReadAF32(name)
+		if err != nil {
+			return nil, err
+		}
+		if len(a.Shape) == 4 {
+			a = convWeight(a)
+		}
+		v.weights[key] = autograd.Concrete(a)
+	}
+	if _, ok := v.weights["conv_in.weight"]; !ok {
+		return nil, fmt.Errorf("%s: no decoder weights", path)
+	}
+	return v, nil
+}
+
+// convWeight reorders w (out, in, kh, kw) to (out, kh, kw, in).
+func convWeight(w *array.AF32) *array.AF32 {
+	o, in, kh, kw := w.Shape[0], w.Shape[1], w.Shape[2], w.Shape[3]
+	out := array.MakeAF32(o, kh, kw, in)
+	for a := range o {
+		for b := range in {
+			for y := range kh {
+				for x := range kw {
+					out.V[((a*kh+y)*kw+x)*in+b] = w.V[((a*in+b)*kh+y)*kw+x]
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Close frees the accelerator memory.
+func (v *VAE) Close() {
+	var roots []*autograd.Value
+	for _, g := range v.graphs {
+		roots = append(roots, g.out, g.z)
+		for _, t := range g.traced {
+			roots = append(roots, t.v)
+		}
+	}
+	for _, w := range v.weights {
+		roots = append(roots, w)
+	}
+	autograd.Free(roots)
+	v.inf.Close()
+}
+
+func (v *VAE) w(name string) *autograd.Value {
+	w, ok := v.weights[name]
+	if !ok {
+		panic(fmt.Sprintf("flux: VAE checkpoint has no tensor decoder.%s", name))
+	}
+	return w
+}
+
+func (v *VAE) conv(x *autograd.Value, name string) *autograd.Value {
+	w := v.w(name + ".weight")
+	return autograd.Conv2D(x, w, v.w(name+".bias"), conv.Same(w.Shape[1], w.Shape[2]))
+}
+
+func (v *VAE) norm(x *autograd.Value, name string) *autograd.Value {
+	return autograd.GroupNorm(x, v.Config.Groups, v.w(name+".weight"), v.w(name+".bias"), vaeNormEps)
+}
+
+func (v *VAE) normSiLU(x *autograd.Value, name string) *autograd.Value {
+	return autograd.Activate(act.SiLU, v.norm(x, name))
+}
+
+func (v *VAE) resBlock(x *autograd.Value, name string) *autograd.Value {
+	h := v.conv(v.normSiLU(x, name+".norm1"), name+".conv1")
+	h = v.conv(v.normSiLU(h, name+".norm2"), name+".conv2")
+	if _, ok := v.weights[name+".nin_shortcut.weight"]; ok {
+		x = v.conv(x, name+".nin_shortcut")
+	}
+	return autograd.Add(x, h)
+}
+
+// attnBlock is single-head self-attention over the pixels.
+func (v *VAE) attnBlock(x *autograd.Value, name string) *autograd.Value {
+	n, h, w, c := x.Shape[0], x.Shape[1], x.Shape[2], x.Shape[3]
+	hn := autograd.Reshape(v.norm(x, name+".norm"), n, 1, h*w, c)
+	// The 1x1 convolutions, as linears over the channels.
+	proj := func(x *autograd.Value, p string) *autograd.Value {
+		return autograd.Linear(x, autograd.Reshape(v.w(p+".weight"), c, c), v.w(p+".bias"))
+	}
+	a := autograd.HeadAttention(proj(hn, name+".q"), proj(hn, name+".k"), proj(hn, name+".v"),
+		float32(1/math.Sqrt(float64(c))), vaeAttentionChunk)
+	return autograd.Add(x, autograd.Reshape(proj(a, name+".proj_out"), n, h, w, c))
+}
+
+func (v *VAE) graph(h, w int) *vaeGraph {
+	if g, ok := v.graphs[[2]int{h, w}]; ok {
+		return g
+	}
+	c := v.Config
+	g := &vaeGraph{z: autograd.Concrete(array.MakeAF32(1, h, w, c.LatentChannels))}
+	trace := func(name string, x *autograd.Value) {
+		g.traced = append(g.traced, tracePoint{name, x})
+	}
+	x := v.conv(g.z, "conv_in")
+	trace("conv_in", x)
+	x = v.resBlock(x, "mid.block_1")
+	trace("mid.block_1", x)
+	x = v.attnBlock(x, "mid.attn_1")
+	trace("mid.attn_1", x)
+	x = v.resBlock(x, "mid.block_2")
+	trace("mid", x)
+	for i := len(c.ChannelMult) - 1; i >= 0; i-- {
+		for j := range c.ResBlocks + 1 {
+			x = v.resBlock(x, fmt.Sprintf("up.%d.block.%d", i, j))
+		}
+		if i != 0 {
+			x = v.conv(autograd.Upsample2x(x), fmt.Sprintf("up.%d.upsample.conv", i))
+		}
+		trace(fmt.Sprintf("up.%d", i), x)
+	}
+	g.out = v.conv(v.normSiLU(x, "norm_out"), "conv_out")
+	v.graphs[[2]int{h, w}] = g
+	return g
+}
+
+// Decode decodes a latent (C, h, w), in the sampler's space (as
+// DiT.Forward's output, unpacked), to an image (8h, 8w, 3) with values in
+// [0, 1].
+func (v *VAE) Decode(latent *array.AF32) (*array.AF32, error) {
+	c := v.Config
+	if len(latent.Shape) != 3 || latent.Shape[0] != c.LatentChannels {
+		return nil, fmt.Errorf("latent has shape %v, want (%d, h, w)", latent.Shape, c.LatentChannels)
+	}
+	h, w := latent.Shape[1], latent.Shape[2]
+	g := v.graph(h, w)
+
+	// (C, h, w) to (1, h, w, C), with the latent format undone.
+	z := array.MakeAF32(1, h, w, c.LatentChannels)
+	for ch := range c.LatentChannels {
+		for p := range h * w {
+			z.V[p*c.LatentChannels+ch] = latent.V[ch*h*w+p]/c.Scale + c.Shift
+		}
+	}
+	if err := g.z.Set(v.acc, z); err != nil {
+		return nil, err
+	}
+	roots := []*autograd.Value{g.out}
+	if v.Trace != nil {
+		for _, t := range g.traced {
+			roots = append(roots, t.v)
+		}
+	}
+	if err := v.inf.Infer(roots); err != nil {
+		return nil, err
+	}
+	if v.Trace != nil {
+		for _, t := range g.traced {
+			if err := v.Trace(t.name, t.v); err != nil {
+				return nil, err
+			}
+		}
+		if err := v.Trace("decoded", g.out); err != nil {
+			return nil, err
+		}
+	}
+	img := array.MakeAF32(g.out.Shape...)
+	if err := g.out.Get(img); err != nil {
+		return nil, err
+	}
+	img.Shape = img.Shape[1:]
+	for i, x := range img.V {
+		img.V[i] = min(max((x+1)/2, 0), 1)
+	}
+	return img, nil
+}

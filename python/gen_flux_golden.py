@@ -17,8 +17,15 @@ Subcommands:
           inputs, the RoPE tables, the embedder outputs, the activations
           after a few blocks, and the output.
 
+  vae     The Flux VAE decoder, in fp32 on the CPU, using ComfyUI's Decoder,
+          on a random 64x64 latent (a 512x512 image). Writes
+          testdata/golden/flux_vae.safetensors with the latent, the
+          decoder's input (after the Flux latent format's process_out), the
+          activations after conv_in, the mid block and each up level, the
+          decoder's output, and the image in [0, 1] (process_output).
+
 Checkpoints are read from $ML_FLUX_DIR (default ~/project/ComfyUI/models):
-diffusion_models/flux1-dev.safetensors.
+diffusion_models/flux1-dev.safetensors and vae/ae.safetensors.
 """
 
 import argparse
@@ -158,12 +165,73 @@ def cmd_dit(args):
         print("  %-16s %s max |v| %.4g" % (k, tuple(v.shape), v.abs().max().item()))
 
 
+# The Flux VAE, as comfy/sd.py configures it for ae.safetensors.
+FLUX_VAE = dict(
+    double_z=True,
+    z_channels=16,
+    resolution=256,
+    in_channels=3,
+    out_ch=3,
+    ch=128,
+    ch_mult=[1, 2, 4, 4],
+    num_res_blocks=2,
+    attn_resolutions=[],
+    dropout=0.0,
+)
+
+
+@torch.no_grad()
+def cmd_vae(args):
+    import_comfy()
+    import comfy.latent_formats
+    from comfy.ldm.modules.diffusionmodules.model import Decoder
+
+    sd = load_file(os.path.join(MODELS, "vae", args.checkpoint))
+    dec = Decoder(**FLUX_VAE)
+    dec.load_state_dict({k[len("decoder.") :]: v.float() for k, v in sd.items() if k.startswith("decoder.")}, strict=True)
+    dec.eval()
+
+    latent = torch.randn((1, 16, 64, 64), generator=torch.Generator().manual_seed(1))
+    z = comfy.latent_formats.Flux().process_out(latent.clone())
+    out = {"latent": latent, "z": z}
+    save = lambda name, t: out.__setitem__(name, t.detach().clone().contiguous())
+
+    # Decoder.forward, unrolled to save activations.
+    h = dec.conv_in(z)
+    save("conv_in", h)
+    h = dec.mid.block_1(h)
+    save("mid.block_1", h)
+    h = dec.mid.attn_1(h)
+    save("mid.attn_1", h)
+    h = dec.mid.block_2(h)
+    save("mid", h)
+    for i in reversed(range(dec.num_resolutions)):
+        for j in range(dec.num_res_blocks + 1):
+            h = dec.up[i].block[j](h)
+        if i != 0:
+            h = dec.up[i].upsample(h)
+        save("up.%d" % i, h)
+    h = dec.conv_out(torch.nn.functional.silu(dec.norm_out(h)))
+    save("decoded", h)
+    save("image", torch.clamp((h + 1.0) / 2.0, 0.0, 1.0))
+
+    os.makedirs(GOLDEN, exist_ok=True)
+    dst = os.path.join(GOLDEN, "flux_vae.safetensors")
+    save_file(out, dst, metadata={"checkpoint": args.checkpoint, "config": json.dumps(FLUX_VAE)})
+    print("wrote", dst)
+    for k, v in out.items():
+        print("  %-16s %s max |v| %.4g" % (k, tuple(v.shape), v.abs().max().item()))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     d = sub.add_parser("dit")
     d.add_argument("--checkpoint", default="flux1-dev.safetensors")
     d.set_defaults(fn=cmd_dit)
+    v = sub.add_parser("vae")
+    v.add_argument("--checkpoint", default="ae.safetensors")
+    v.set_defaults(fn=cmd_vae)
     args = p.parse_args()
     args.fn(args)
 

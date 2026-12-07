@@ -522,14 +522,29 @@ autograd node by finite differences, as in Phase 1.
 - Speed at 256² (512 tokens): about 5.2 s per step, mostly streaming the
   23.8 GB of block weights (see the Phase 7 follow-ups). Not optimized yet.
 
-## Phase 10: VAE decoder
-- [ ] Load the decoder from `ae.safetensors` (F32, 84M params; no streaming
-      needed).
-- [ ] Decoder as above, with latent un-scaling and the output mapped from
-      [−1, 1] to [0, 1].
-- [ ] Fit 1024² decoding: raised buffer limits, or tiled decoding (as ComfyUI
-      falls back to).
-- [ ] Golden: ComfyUI's VAE in fp32 on a fixed latent at 512².
+## Phase 10: VAE decoder — DONE (2026-12-06)
+- [x] `LoadVAE(acc, path, FluxVAE)` reads the decoder from `ae.safetensors`
+      (all F32, resident), reordering conv weights to (out, kh, kw, in).
+      New `autograd.Conv2D` builds a convolution from given weights.
+- [x] `VAE.Decode(latent (16, h, w))` → image `(8h, 8w, 3)` in [0, 1]:
+      un-scaling (`z / 0.3611 + 0.1159`), conv_in, mid block (ResNet,
+      single-head attention over the pixels via `HeadAttention` with
+      1024-query chunks, ResNet), four up levels, GroupNorm + SiLU +
+      conv_out, then `(x + 1) / 2` clamped. Checked against the source: the
+      architecture notes above were right.
+- [x] Golden: `python/gen_flux_golden.py vae` (ComfyUI's `Decoder`, fp32
+      CPU, random 64×64 latent → 512²). `TestVAEMatchesComfyUI`: relative
+      error ≤ 8e-6 at every level, and 7e-6 on the image. 1 s per decode at
+      512² (steady state).
+- [x] 1024² fits: `TestVAEDecodes1024` peaks at about 4 GB of VRAM and takes
+      4.4 s. It first ran out of memory: the `Inferrer` pooled tensors by
+      shape and never freed them, which would have needed 19.6 GB (the
+      composed GroupNorm makes many distinct shapes). Fixed in the
+      `Inferrer`: tensors are pooled by size and reshaped to fit (new
+      `Accelerator.Reshape`, which relabels storage), and a tensor of a size
+      no later node needs is freed before anything new is allocated. A
+      repeated graph (the DiT's blocks) still allocates nothing on later
+      calls; the DiT step time didn't change. No tiled decoding needed.
 
 ## Phase 11: Sampling
 - [ ] Packing, unpacking, and img/txt ids.
