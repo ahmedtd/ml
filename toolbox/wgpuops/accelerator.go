@@ -49,6 +49,9 @@ type Accelerator struct {
 	limits   gputypes.Limits
 
 	dense            *kernel
+	denseF16         *kernel
+	djdxF16          *kernel
+	embeddingF16     *kernel
 	djdw             *kernel
 	djdx             *kernel
 	colSumAccumulate *kernel
@@ -99,17 +102,19 @@ type Accelerator struct {
 type buffer struct {
 	id  uint64
 	buf *wgpu.Buffer
-	n   int // number of float32s
+	n   int // number of 32-bit words: float32s, or pairs of F16s
 }
 
 // gpuTensor is the tensor.Tensor implementation for Accelerator.
 type gpuTensor struct {
 	acc   *Accelerator
 	shape []int
+	dtype tensor.DType
 	b     *buffer // nil once freed
 }
 
-func (t *gpuTensor) Shape() []int { return t.shape }
+func (t *gpuTensor) Shape() []int        { return t.shape }
+func (t *gpuTensor) DType() tensor.DType { return t.dtype }
 
 // cacheEntry holds GPU objects cached for one operation.
 type cacheEntry struct {
@@ -178,6 +183,9 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		bindings []gputypes.BufferBindingType
 	}{
 		{&acc.dense, "dense", denseWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.denseF16, "dense-f16", denseF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.djdxF16, "djdx-f16", djdxF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.embeddingF16, "embedding-f16", embeddingF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.djdw, "djdw", djdwWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.djdx, "djdx", djdxWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.colSumAccumulate, "col-sum-accumulate", colSumAccumulateWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
@@ -224,6 +232,7 @@ func (acc *Accelerator) kernels() []*kernel {
 		acc.addBroadcast, acc.mul, acc.mulAddInto, acc.colSumProductPartial,
 		acc.activation, acc.activationBackprop, acc.matmul, acc.permute,
 		acc.softmax, acc.softmaxBackprop, acc.normalize, acc.normalizeBackprop,
+		acc.denseF16, acc.djdxF16, acc.embeddingF16,
 	}
 }
 
@@ -309,7 +318,7 @@ func (acc *Accelerator) Alloc(shape ...int) (tensor.Tensor, error) {
 	}
 	enc.ClearBuffer(b.buf, 0, b.buf.Size())
 
-	t := &gpuTensor{acc: acc, shape: append([]int(nil), shape...), b: b}
+	t := &gpuTensor{acc: acc, shape: append([]int(nil), shape...), dtype: tensor.F32, b: b}
 	acc.tensors[b.id] = t
 	return t, nil
 }
@@ -354,7 +363,7 @@ func (acc *Accelerator) Upload(dst tensor.Tensor, src *array.AF32) error {
 
 // Download copies src into dst, waiting for queued operations to finish.
 func (acc *Accelerator) Download(dst *array.AF32, src tensor.Tensor) error {
-	s, err := acc.buffer("src", src)
+	s, err := acc.anyBuffer("src", src)
 	if err != nil {
 		return err
 	}
@@ -364,7 +373,16 @@ func (acc *Accelerator) Download(dst *array.AF32, src tensor.Tensor) error {
 	if len(dst.V) == 0 {
 		return nil
 	}
-	size := uint64(len(dst.V)) * 4
+	if src.DType() == tensor.F16 {
+		return acc.downloadF16(dst, s)
+	}
+	return acc.copyOut(dst.V, s)
+}
+
+// copyOut copies the first len(dst) words of s into dst, waiting for queued
+// operations to finish.
+func (acc *Accelerator) copyOut(dst []float32, s *buffer) error {
+	size := uint64(len(dst)) * 4
 	staging, err := acc.device.CreateBuffer(&wgpu.BufferDescriptor{
 		Label: "download staging",
 		Size:  size,
@@ -383,11 +401,24 @@ func (acc *Accelerator) Download(dst *array.AF32, src tensor.Tensor) error {
 	if err := acc.flush(); err != nil {
 		return err
 	}
-	return readback(staging, dst.V)
+	return readback(staging, dst)
 }
 
-// buffer returns the buffer of t, which must be a live tensor of acc.
+// buffer returns the buffer of t, which must be a live F32 tensor of acc.
 func (acc *Accelerator) buffer(name string, t tensor.Tensor) (*buffer, error) {
+	b, err := acc.anyBuffer(name, t)
+	if err != nil {
+		return nil, err
+	}
+	if t.DType() != tensor.F32 {
+		return nil, fmt.Errorf("%s is %v, but this operand must be F32", name, t.DType())
+	}
+	return b, nil
+}
+
+// anyBuffer returns the buffer of t, which must be a live tensor of acc of
+// any dtype.
+func (acc *Accelerator) anyBuffer(name string, t tensor.Tensor) (*buffer, error) {
 	gt, ok := t.(*gpuTensor)
 	if !ok || gt == nil {
 		return nil, fmt.Errorf("%s (%T) was not allocated by a wgpuops.Accelerator", name, t)
@@ -804,6 +835,15 @@ func (acc *Accelerator) checkBindingSize(name string, n int) error {
 	if uint64(n)*4 > acc.limits.MaxStorageBufferBindingSize {
 		return fmt.Errorf("%s is %d bytes, exceeding device max storage buffer binding size of %d", name, uint64(n)*4, acc.limits.MaxStorageBufferBindingSize)
 	}
+	if uint64(n)*4 > acc.limits.MaxBufferSize {
+		return fmt.Errorf("%s is %d bytes, exceeding device max buffer size of %d", name, uint64(n)*4, acc.limits.MaxBufferSize)
+	}
+	return acc.checkElementCount(name, n)
+}
+
+// checkElementCount verifies that a tensor of n elements can be indexed with
+// u32 in the shaders.
+func (acc *Accelerator) checkElementCount(name string, n int) error {
 	// Leave headroom for the grid-stride loops' i + stride.
 	if uint64(n) > math.MaxUint32-elementwiseMaxWorkgroups*elementwiseWorkgroupSize {
 		return fmt.Errorf("%s has %d elements, too many to index with u32", name, n)
@@ -819,6 +859,11 @@ func ceilDiv(a, b int) int {
 // all platforms we support.
 func f32Bytes(s []float32) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(s))), len(s)*4)
+}
+
+// u32View reinterprets float32 storage as the u32 words it holds.
+func u32View(s []float32) []uint32 {
+	return unsafe.Slice((*uint32)(unsafe.Pointer(unsafe.SliceData(s))), len(s))
 }
 
 func u32Bytes(s []uint32) []byte {

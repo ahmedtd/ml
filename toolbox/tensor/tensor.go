@@ -8,13 +8,39 @@ import (
 	"slices"
 )
 
-// Tensor is a dense float32 tensor stored by an accelerator, for example in
-// GPU memory.  Its contents are only reachable through the accelerator that
+// Tensor is a dense tensor stored by an accelerator, for example in GPU
+// memory.  Its contents are only reachable through the accelerator that
 // allocated it, and it may only be passed to that accelerator.
 type Tensor interface {
 	// Shape returns the tensor's dimensions.  The caller must not modify
 	// the returned slice.
 	Shape() []int
+
+	// DType returns how the tensor's elements are stored.
+	DType() DType
+}
+
+// DType is the storage type of a tensor's elements.
+type DType int
+
+const (
+	// F32 is IEEE single precision.  All operations accept it.
+	F32 DType = iota
+
+	// F16 is IEEE half precision.  It is a storage format for large frozen
+	// weights: only the operands documented to accept it do, and the
+	// computation is still done in float32.
+	F16
+)
+
+func (d DType) String() string {
+	switch d {
+	case F32:
+		return "F32"
+	case F16:
+		return "F16"
+	}
+	return fmt.Sprintf("DType(%d)", int(d))
 }
 
 // Size returns the number of elements in a tensor of the given shape.

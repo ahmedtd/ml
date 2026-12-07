@@ -138,10 +138,15 @@ func (acc *Accelerator) runTiled(k *kernel, outSize, wgX, wgY int, bufs []*buffe
 // Dense computes the linear part of a dense layer, y = x * transpose(w) + b.
 // See toolbox.Accelerator.
 func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
-	bufs, err := acc.buffers([]string{"x", "w", "b", "y"}, x, w, b, y)
+	bufs, err := acc.buffers([]string{"x", "b", "y"}, x, b, y)
 	if err != nil {
 		return err
 	}
+	wb, k, err := acc.weightBuffer("w", w, acc.dense, acc.denseF16)
+	if err != nil {
+		return err
+	}
+	bufs = []*buffer{bufs[0], wb, bufs[1], bufs[2]}
 	batchSize, inputSize, outputSize, err := tensor.DenseShapes(w, x, "x")
 	if err != nil {
 		return err
@@ -152,7 +157,7 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	if err := tensor.CheckBatchShape("y", y, x, outputSize); err != nil {
 		return err
 	}
-	return acc.runTiled(acc.dense, batchSize*outputSize,
+	return acc.runTiled(k, batchSize*outputSize,
 		ceilDiv(outputSize, tileSize), ceilDiv(batchSize, tileSize), bufs,
 		uint32(batchSize), uint32(inputSize), uint32(outputSize))
 }
@@ -179,10 +184,15 @@ func (acc *Accelerator) BackpropDjdw(x, djdy, djdw tensor.Tensor) error {
 // BackpropDjdx adds the gradient of the loss with respect to a dense layer's
 // input into djdx.  See toolbox.Accelerator.
 func (acc *Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
-	bufs, err := acc.buffers([]string{"djdy", "w", "djdx"}, djdy, w, djdx)
+	bufs, err := acc.buffers([]string{"djdy", "djdx"}, djdy, djdx)
 	if err != nil {
 		return err
 	}
+	wb, k, err := acc.weightBuffer("w", w, acc.djdx, acc.djdxF16)
+	if err != nil {
+		return err
+	}
+	bufs = []*buffer{bufs[0], wb, bufs[1]}
 	batchSize, inputSize, outputSize, err := tensor.DenseShapes(w, djdx, "djdx")
 	if err != nil {
 		return err
@@ -190,7 +200,7 @@ func (acc *Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
 	if err := tensor.CheckBatchShape("djdy", djdy, djdx, outputSize); err != nil {
 		return err
 	}
-	return acc.runTiled(acc.djdx, batchSize*inputSize,
+	return acc.runTiled(k, batchSize*inputSize,
 		ceilDiv(inputSize, tileSize), ceilDiv(batchSize, tileSize), bufs,
 		uint32(batchSize), uint32(inputSize), uint32(outputSize))
 }

@@ -15,21 +15,53 @@ import (
 // operations run synchronously.
 type Accelerator struct{}
 
-// cpuTensor is the tensor.Tensor implementation for Accelerator.
+// cpuTensor is the tensor.Tensor implementation for Accelerator.  Exactly
+// one of a (for F32) and h (for F16) is set, until the tensor is freed.
 type cpuTensor struct {
-	a *array.AF32
+	shape []int
+	dtype tensor.DType
+	a     *array.AF32
+	h     []uint16
 }
 
-func (t *cpuTensor) Shape() []int { return t.a.Shape }
+func (t *cpuTensor) Shape() []int        { return t.shape }
+func (t *cpuTensor) DType() tensor.DType { return t.dtype }
 
-// host returns the storage of t, which must have been allocated by an
-// Accelerator.
-func host(name string, t tensor.Tensor) (*array.AF32, error) {
+// live returns t as a live cpuTensor.
+func live(name string, t tensor.Tensor) (*cpuTensor, error) {
 	ct, ok := t.(*cpuTensor)
-	if !ok || ct == nil || ct.a == nil {
+	if !ok || ct == nil || (ct.a == nil && ct.h == nil) {
 		return nil, fmt.Errorf("%s (%T) was not allocated by simdops.Accelerator, or has been freed", name, t)
 	}
+	return ct, nil
+}
+
+// host returns the storage of t, which must be a live F32 tensor allocated
+// by an Accelerator.
+func host(name string, t tensor.Tensor) (*array.AF32, error) {
+	ct, err := live(name, t)
+	if err != nil {
+		return nil, err
+	}
+	if ct.a == nil {
+		return nil, fmt.Errorf("%s is %v, but this operand must be F32", name, ct.dtype)
+	}
 	return ct.a, nil
+}
+
+// weights returns the values of a weight operand that may be F16, widening
+// an F16 tensor into scratch memory.  Call release when done with them.
+func weights(name string, t tensor.Tensor) (vals []float32, release func(), err error) {
+	ct, err := live(name, t)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ct.a != nil {
+		return ct.a.V, func() {}, nil
+	}
+	buf := getScratch(len(ct.h))
+	array.F16ToF32(*buf, ct.h)
+	return *buf, func() { putScratch(buf) }, nil
 }
 
 // hosts is host for several tensors at once; names and ts are parallel.
@@ -49,16 +81,43 @@ func (Accelerator) Alloc(shape ...int) (tensor.Tensor, error) {
 	if err := tensor.CheckValidShape(shape); err != nil {
 		return nil, err
 	}
-	return &cpuTensor{a: &array.AF32{
+	shape = append([]int(nil), shape...)
+	return &cpuTensor{shape: shape, dtype: tensor.F32, a: &array.AF32{
 		V:     make([]float32, tensor.Size(shape)),
-		Shape: append([]int(nil), shape...),
+		Shape: shape,
 	}}, nil
+}
+
+func (Accelerator) AllocF16(shape ...int) (tensor.Tensor, error) {
+	if err := tensor.CheckValidShape(shape); err != nil {
+		return nil, err
+	}
+	return &cpuTensor{
+		shape: append([]int(nil), shape...),
+		dtype: tensor.F16,
+		h:     make([]uint16, tensor.Size(shape)),
+	}, nil
 }
 
 func (Accelerator) Free(t tensor.Tensor) {
 	if ct, ok := t.(*cpuTensor); ok {
-		ct.a = nil
+		ct.a, ct.h = nil, nil
 	}
+}
+
+func (Accelerator) UploadF16(dst tensor.Tensor, src []uint16) error {
+	d, err := live("dst", dst)
+	if err != nil {
+		return err
+	}
+	if d.h == nil {
+		return fmt.Errorf("dst is %v, want F16", d.dtype)
+	}
+	if len(src) != len(d.h) {
+		return fmt.Errorf("src has %d elements, but dst has shape %v", len(src), d.shape)
+	}
+	copy(d.h, src)
+	return nil
 }
 
 func (Accelerator) Upload(dst tensor.Tensor, src *array.AF32) error {
@@ -74,14 +133,18 @@ func (Accelerator) Upload(dst tensor.Tensor, src *array.AF32) error {
 }
 
 func (Accelerator) Download(dst *array.AF32, src tensor.Tensor) error {
-	s, err := host("src", src)
+	s, err := live("src", src)
 	if err != nil {
 		return err
 	}
-	if err := array.CheckShape("dst", dst, s.Shape...); err != nil {
+	if err := array.CheckShape("dst", dst, s.shape...); err != nil {
 		return err
 	}
-	copy(dst.V, s.V)
+	if s.h != nil {
+		array.F16ToF32(dst.V, s.h)
+	} else {
+		copy(dst.V, s.a.V)
+	}
 	return nil
 }
 
@@ -213,10 +276,15 @@ func DenseDot3(x, y, z []float32) float32 {
 }
 
 func (Accelerator) Dense(w, x, b, y tensor.Tensor) error {
-	h, err := hosts([]string{"w", "x", "b", "y"}, w, x, b, y)
+	h, err := hosts([]string{"x", "b", "y"}, x, b, y)
 	if err != nil {
 		return err
 	}
+	wv, release, err := weights("w", w)
+	if err != nil {
+		return err
+	}
+	defer release()
 	batchSize, inputSize, outputSize, err := tensor.DenseShapes(w, x, "x")
 	if err != nil {
 		return err
@@ -227,7 +295,7 @@ func (Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	if err := tensor.CheckBatchShape("y", y, x, outputSize); err != nil {
 		return err
 	}
-	wv, xv, bv, yv := h[0].V, h[1].V, h[2].V, h[3].V
+	xv, bv, yv := h[0].V, h[1].V, h[2].V
 
 	for k := 0; k < batchSize; k++ {
 		xRow := xv[k*inputSize : k*inputSize+inputSize]
@@ -308,10 +376,15 @@ func biasShapes(djdy, djdb tensor.Tensor) (rows, outputSize int, err error) {
 }
 
 func (Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
-	h, err := hosts([]string{"djdy", "w", "djdx"}, djdy, w, djdx)
+	h, err := hosts([]string{"djdy", "djdx"}, djdy, djdx)
 	if err != nil {
 		return err
 	}
+	wv, release, err := weights("w", w)
+	if err != nil {
+		return err
+	}
+	defer release()
 	batchSize, inputSize, outputSize, err := tensor.DenseShapes(w, djdx, "djdx")
 	if err != nil {
 		return err
@@ -319,7 +392,7 @@ func (Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
 	if err := tensor.CheckBatchShape("djdy", djdy, djdx, outputSize); err != nil {
 		return err
 	}
-	gv, wv, dv := h[0].V, h[1].V, h[2].V
+	gv, dv := h[0].V, h[1].V
 
 	// Each djdx[k, j] is a dot product over the outputs, so transpose w to
 	// make the output index the contiguous one.

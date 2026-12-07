@@ -42,8 +42,20 @@ type Accelerator interface {
 	// Alloc allocates a zero-filled tensor of the given shape.
 	Alloc(shape ...int) (Tensor, error)
 
+	// AllocF16 allocates a zero-filled tensor that stores its elements as
+	// IEEE half-precision floats (tensor.F16), taking half the memory.  F16
+	// tensors are meant for large frozen weights: they are accepted only as
+	// the w operand of Dense, BackpropDjdx, and Embedding, which compute in
+	// float32.  Every other operand of every operation must be F32.
+	AllocF16(shape ...int) (Tensor, error)
+
 	// Free releases t's memory.  t must not be used afterward.
 	Free(t Tensor)
+
+	// UploadF16 copies src, the raw bits of IEEE half-precision floats (as
+	// stored in an F16 safetensors file), into dst, an F16 tensor with
+	// len(src) elements.  src may be reused as soon as UploadF16 returns.
+	UploadF16(dst Tensor, src []uint16) error
 
 	// Upload copies src from the host into dst, which must have the same
 	// shape.  src may be reused as soon as Upload returns.
@@ -51,6 +63,7 @@ type Accelerator interface {
 
 	// Download copies src to the host, into dst, which must have the same
 	// shape.  It waits for all previously requested operations to finish.
+	// An F16 src is converted to float32 (exactly).
 	Download(dst *array.AF32, src Tensor) error
 
 	// Zero sets every element of t to 0.
@@ -173,6 +186,8 @@ type Accelerator interface {
 	//   - x: (BatchSize..., InputSize)
 	//   - b: (OutputSize)
 	//   - y: (BatchSize..., OutputSize), output
+	//
+	// w may be F16.
 	Dense(w, x, b, y Tensor) error
 
 	// BackpropDjdw adds the gradient of the loss with respect to a dense
@@ -209,6 +224,9 @@ type Accelerator interface {
 	//   - djdy: (BatchSize..., OutputSize), the gradient of the loss wrt y
 	//   - w: (OutputSize, InputSize), the layer weights
 	//   - djdx: (BatchSize..., InputSize), output
+	//
+	// w may be F16, so that gradients can flow through frozen F16 weights to
+	// trainable values before them.
 	BackpropDjdx(djdy, w, djdx Tensor) error
 
 	// Conv2D computes a 2D convolution (strictly, a cross-correlation, as is
@@ -263,6 +281,8 @@ type Accelerator interface {
 	//   - w: (VocabSize, Dim)
 	//   - ids: any shape
 	//   - y: ids.Shape ++ (Dim), output
+	//
+	// w may be F16.
 	Embedding(w, ids, y Tensor) error
 
 	// EmbeddingBackpropDjdw adds the gradient of the loss with respect to an

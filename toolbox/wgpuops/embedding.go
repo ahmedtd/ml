@@ -64,10 +64,15 @@ fn main(
 
 // Embedding looks up a row of w for each token ID.  See toolbox.Accelerator.
 func (acc *Accelerator) Embedding(w, ids, y tensor.Tensor) error {
-	bufs, err := acc.buffers([]string{"w", "ids", "y"}, w, ids, y)
+	bufs, err := acc.buffers([]string{"ids", "y"}, ids, y)
 	if err != nil {
 		return err
 	}
+	wb, k, err := acc.weightBuffer("w", w, acc.embedding, acc.embeddingF16)
+	if err != nil {
+		return err
+	}
+	bufs = []*buffer{wb, bufs[0], bufs[1]}
 	vocabSize, dim, n, err := tensor.EmbeddingShapes("w", w, ids, "y", y)
 	if err != nil {
 		return err
@@ -75,7 +80,7 @@ func (acc *Accelerator) Embedding(w, ids, y tensor.Tensor) error {
 	if n*dim == 0 {
 		return nil
 	}
-	return acc.run(acc.embedding, elementwiseGrid(n*dim), bufs,
+	return acc.run(k, elementwiseGrid(n*dim), bufs,
 		[]uint32{uint32(n * dim), uint32(vocabSize), uint32(dim)}, false)
 }
 

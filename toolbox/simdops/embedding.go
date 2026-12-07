@@ -1,6 +1,7 @@
 package simdops
 
 import (
+	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
@@ -16,7 +17,11 @@ func embeddingRow(id float32, vocabSize int) int {
 
 // Embedding looks up a row of w for each token ID.  See toolbox.Accelerator.
 func (Accelerator) Embedding(w, ids, y tensor.Tensor) error {
-	h, err := hosts([]string{"w", "ids", "y"}, w, ids, y)
+	h, err := hosts([]string{"ids", "y"}, ids, y)
+	if err != nil {
+		return err
+	}
+	wt, err := live("w", w)
 	if err != nil {
 		return err
 	}
@@ -24,11 +29,16 @@ func (Accelerator) Embedding(w, ids, y tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	wv, iv, yv := h[0].V, h[1].V, h[2].V
+	iv, yv := h[0].V, h[1].V
 	for k := 0; k < n; k++ {
 		out := yv[k*dim : k*dim+dim]
 		if r := embeddingRow(iv[k], vocabSize); r >= 0 {
-			copy(out, wv[r*dim:r*dim+dim])
+			// Only the looked-up rows of an F16 table are widened.
+			if wt.h != nil {
+				array.F16ToF32(out, wt.h[r*dim:r*dim+dim])
+			} else {
+				copy(out, wt.a.V[r*dim:r*dim+dim])
+			}
 		} else {
 			clear(out)
 		}
