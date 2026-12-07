@@ -795,3 +795,20 @@ autograd node by finite differences, as in Phase 1.
     but cost 1.5 s warm, and `MADV_SEQUENTIAL` was slower, so neither is used.
   - Next, if wanted: text encoding (15 s), then Dense (PyTorch's bf16 kernel
     is about twice as fast), then splitting q, k and v without copies.
+- 2026-12-07: Faster text encoding and Dense. The same 20-step 1024² image now
+  takes 55 s: 4 s of text encoding, 47 s of sampling, 4 s for the VAE.
+  - T5-XXL's weights are uploaded straight from the mapped file
+    (`t5.LoadMapped`). Decoding them had taken 12 of the 15 s. Encoding itself
+    takes 0.8 s in fp32; bf16 would take 0.14 s, but is less exact, so it isn't
+    used.
+  - The bf16 kernels were limited by loads from the GPU's L2 cache. With loads
+    that hit L1, the old one reached 96 TFLOPS rather than 55. Now 4 subgroups
+    share their loads through workgroup memory: 86 TFLOPS for a large Dense
+    (PyTorch: 110), and 2.2 s per step. Larger tiles per subgroup ran out of
+    registers, and 8 or 16 subgroups were slower.
+  - What's left in a step, timing each kernel alone: Dense 0.75 s, attention
+    0.69 s (softmax 0.22), slices 0.17 s, everything else about 0.4 s. Streaming
+    17 of the 57 blocks overlaps with some of that.
+  - Next, if wanted: splitting q, k and v without copies, softmax, and
+    streaming. The first two steps also take 3 s more than the rest, while
+    blocks are loaded and kept.
