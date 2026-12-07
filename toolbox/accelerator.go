@@ -140,6 +140,22 @@ type Accelerator interface {
 	// except along axis.  Concatenation is a SliceInto per input.
 	SliceInto(x, y Tensor, axis, start int, accumulate bool) error
 
+	// Rope applies rotary position embeddings: it rotates each pair of
+	// adjacent features (x[2j], x[2j+1]) of each head by an angle θ[t, j]
+	// that depends on the position t, given as cos θ and sin θ:
+	//
+	//	y[t, h, 2j]   = cos θ[t, j] x[t, h, 2j] - sin θ[t, j] x[t, h, 2j+1]
+	//	y[t, h, 2j+1] = sin θ[t, j] x[t, h, 2j] + cos θ[t, j] x[t, h, 2j+1]
+	//
+	// This is Flux's (and many LLMs') RoPE, with interleaved pairs.  With
+	// inverse, it rotates by -θ instead, which is the backward pass, and with
+	// accumulate, it adds into y.
+	//
+	// Shapes:
+	//   - x, y: (Batch..., T, H, D), with D even
+	//   - cos, sin: (T, D/2)
+	Rope(x, cos, sin, y Tensor, inverse, accumulate bool) error
+
 	// Softmax computes y = softmax(x) over the last axis:
 	//
 	//	y[k..., i] = exp(x[k..., i]) / sum_j exp(x[k..., j])

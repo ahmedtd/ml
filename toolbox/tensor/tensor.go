@@ -215,3 +215,24 @@ func SliceShapes(bigName string, big Tensor, smallName string, small Tensor, axi
 	}
 	return Size(bs[:axis]), bs[axis], ss[axis], Size(bs[axis+1:]), nil
 }
+
+// RopeShapes validates the shapes of a rotary embedding: x (Batch..., T, H,
+// D) with D even, an output y of the same shape, and cos and sin tables
+// (T, D/2).  It returns T, H, and D/2.
+func RopeShapes(x, cos, sin, y Tensor) (t, h, half int, err error) {
+	s := x.Shape()
+	if len(s) < 3 || s[len(s)-1]%2 != 0 {
+		return 0, 0, 0, fmt.Errorf("x has shape %v, want (batch..., T, H, D) with D even", s)
+	}
+	t, h, half = s[len(s)-3], s[len(s)-2], s[len(s)-1]/2
+	if err := CheckShape("y", y, s...); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := CheckShape("cos", cos, t, half); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := CheckShape("sin", sin, t, half); err != nil {
+		return 0, 0, 0, err
+	}
+	return t, h, half, nil
+}

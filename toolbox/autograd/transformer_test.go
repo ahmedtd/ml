@@ -110,6 +110,15 @@ func TestTransformerOpGradients(t *testing.T) {
 			x := randParam(r, 2, 3)
 			return graph{Mul(Concat(0, x, x), randParam(r, 4, 3)), map[string]*Value{"x": x}}
 		},
+		"Rope": func(r *rand.Rand) graph {
+			x := randParam(r, 2, 3, 2, 4)
+			angles := make([]float64, 3*2)
+			for i := range angles {
+				angles[i] = r.Float64() * 7
+			}
+			cos, sin := RopeAngles(angles, 3, 2)
+			return graph{Rope(x, cos, sin), map[string]*Value{"x": x}}
+		},
 		"Permute": func(r *rand.Rand) graph {
 			x := randParam(r, 2, 3, 4)
 			// Mul by a fixed tensor so the loss isn't symmetric in positions.

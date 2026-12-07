@@ -33,6 +33,7 @@ const (
 	OpNormalize
 	OpSlice
 	OpConcat
+	OpRope
 )
 
 // Value is a node in a computation graph.
@@ -825,6 +826,9 @@ func evaluate(acc toolbox.Accelerator, cur *Value) error {
 	case OpSlice:
 		err = acc.Slice(cur.X[0].Y, cur.Y, cur.Axis, cur.Start, false)
 
+	case OpRope:
+		err = acc.Rope(cur.X[0].Y, cur.X[1].Y, cur.X[2].Y, cur.Y, false, false)
+
 	case OpConcat:
 		start := 0
 		for _, x := range cur.X {
@@ -974,6 +978,16 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 		case OpSlice:
 			if x := cur.X[0]; needsGrad[x] {
 				err = acc.SliceInto(cur.DJDY, x.DJDY, cur.Axis, cur.Start, true)
+			}
+
+		case OpRope:
+			x, cos, sin := cur.X[0], cur.X[1], cur.X[2]
+			if needsGrad[cos] || needsGrad[sin] {
+				err = fmt.Errorf("RoPE angles (values %d, %d) can't have a gradient", cos.ID, sin.ID)
+			}
+			if err == nil && needsGrad[x] {
+				// A rotation's transpose is the rotation the other way.
+				err = acc.Rope(cur.DJDY, cos.Y, sin.Y, x.DJDY, true, true)
 			}
 
 		case OpConcat:
