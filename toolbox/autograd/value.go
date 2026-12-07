@@ -54,6 +54,11 @@ type Value struct {
 	// holds the initial value of a Concrete or Parameter.
 	Init *array.AF32
 
+	// InitF16, if non-nil, makes Y an F16 tensor (see
+	// toolbox.Accelerator.AllocF16), into which these raw half-precision
+	// bits are uploaded when the node is allocated.  See ConcreteF16.
+	InitF16 []uint16
+
 	// Conv holds the stride and padding of an OpConv2D node.
 	Conv conv.Params
 
@@ -88,7 +93,8 @@ type Value struct {
 	Y toolbox.Tensor
 
 	// Gradient of loss with respect to output, filled out during
-	// backpropagation.
+	// backpropagation.  It is only allocated for nodes that need it: see
+	// Allocate.
 	DJDY toolbox.Tensor
 
 	// Adam's first and second moment estimates for a trainable value, with
@@ -103,6 +109,22 @@ func Concrete(y *array.AF32) *Value {
 		Op:    OpConcrete,
 		Shape: slices.Clone(y.Shape),
 		Init:  y,
+	}
+}
+
+// ConcreteF16 makes a leaf node holding half-precision values, given as raw
+// IEEE bits (as stored in an F16 safetensors file).  It's for large frozen
+// weights: its tensor takes half the memory of a float32 one, and it can only
+// be used as the weight table of Linear, DenseLayer, or EmbeddingFrom.  It
+// can't be trainable, but gradients flow through Linear to its input.
+func ConcreteF16(bits []uint16, shape ...int) *Value {
+	if tensor.Size(shape) != len(bits) {
+		panic(fmt.Sprintf("ConcreteF16: %d values for shape %v", len(bits), shape))
+	}
+	return &Value{
+		Op:      OpConcrete,
+		Shape:   slices.Clone(shape),
+		InitF16: bits,
 	}
 }
 
@@ -388,36 +410,98 @@ func ReLUValue(x *Value) *Value {
 	}
 }
 
-// Allocate allocates Y and DJDY on acc for every node reachable from roots
-// that doesn't have them yet, uploading each node's Init.  It is an error for
-// a node to already be allocated on a different accelerator.
+// Allocate allocates on acc, for every node reachable from roots: Y, if the
+// node doesn't have it yet, uploading the node's Init; and DJDY, for the roots
+// and for the nodes whose gradient Backpropagate computes (see
+// Backpropagate).  Other nodes get no DJDY, so a frozen graph takes no
+// gradient memory.  It is an error for a node to already be allocated on a
+// different accelerator.
+//
+// ForwardEvaluate and Backpropagate allocate what they need, so Allocate is
+// only needed to get at the roots' DJDY before the first Backpropagate.
 func Allocate(acc toolbox.Accelerator, roots []*Value) error {
-	for _, v := range TopologicalSort(roots) {
-		if v.acc == acc {
+	if err := allocateValues(acc, roots); err != nil {
+		return err
+	}
+	order := TopologicalSort(roots)
+	needsGrad := gradientNeeds(order)
+	for _, v := range order {
+		if v.DJDY != nil || !(needsGrad[v] || slices.Contains(roots, v)) {
 			continue
 		}
-		if v.acc != nil {
-			return fmt.Errorf("value %d is allocated on a different accelerator", v.ID)
-		}
-		y, err := acc.Alloc(v.Shape...)
-		if err != nil {
-			return fmt.Errorf("while allocating value %d: %w", v.ID, err)
+		if v.InitF16 != nil {
+			return fmt.Errorf("value %d is F16, which can't have a gradient; is it Trainable or RequiresGrad?", v.ID)
 		}
 		djdy, err := acc.Alloc(v.Shape...)
 		if err != nil {
-			acc.Free(y)
 			return fmt.Errorf("while allocating gradient of value %d: %w", v.ID, err)
 		}
-		if v.Init != nil {
-			if err := acc.Upload(y, v.Init); err != nil {
-				acc.Free(y)
-				acc.Free(djdy)
-				return fmt.Errorf("while uploading value %d: %w", v.ID, err)
-			}
-		}
-		v.acc, v.Y, v.DJDY = acc, y, djdy
+		v.DJDY = djdy
 	}
 	return nil
+}
+
+// allocateValues allocates Y for every node reachable from roots that
+// doesn't have it, uploading each node's Init.
+func allocateValues(acc toolbox.Accelerator, roots []*Value) error {
+	for _, v := range TopologicalSort(roots) {
+		if err := allocateValue(acc, v, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// allocateValue allocates v's Y if it doesn't have one, taking it from
+// y if that's non-nil.
+func allocateValue(acc toolbox.Accelerator, v *Value, y toolbox.Tensor) error {
+	if v.acc == acc {
+		return nil
+	}
+	if v.acc != nil {
+		return fmt.Errorf("value %d is allocated on a different accelerator", v.ID)
+	}
+	var err error
+	switch {
+	case y != nil:
+	case v.InitF16 != nil:
+		y, err = acc.AllocF16(v.Shape...)
+	default:
+		y, err = acc.Alloc(v.Shape...)
+	}
+	if err != nil {
+		return fmt.Errorf("while allocating value %d: %w", v.ID, err)
+	}
+	switch {
+	case v.InitF16 != nil:
+		err = acc.UploadF16(y, v.InitF16)
+	case v.Init != nil:
+		err = acc.Upload(y, v.Init)
+	}
+	if err != nil {
+		acc.Free(y)
+		return fmt.Errorf("while uploading value %d: %w", v.ID, err)
+	}
+	v.acc, v.Y = acc, y
+	return nil
+}
+
+// gradientNeeds reports, for each node of order (a TopologicalSort), whether
+// Backpropagate computes its gradient: whether it is Trainable, has
+// RequiresGrad, or has an input that needs its gradient.
+func gradientNeeds(order []*Value) map[*Value]bool {
+	needsGrad := make(map[*Value]bool, len(order))
+	// order has consumers before inputs, so walk it backward to see each
+	// node's inputs first.
+	for i := len(order) - 1; i >= 0; i-- {
+		cur := order[i]
+		needs := cur.Trainable || cur.RequiresGrad
+		for _, inp := range cur.X {
+			needs = needs || needsGrad[inp]
+		}
+		needsGrad[cur] = needs
+	}
+	return needsGrad
 }
 
 // Free releases the accelerator tensors of every node reachable from roots,
@@ -441,7 +525,7 @@ func Free(roots []*Value) {
 // Set uploads a into the node's value, allocating the node on acc if needed.
 // It is typically used to feed a new batch into a Concrete input.
 func (v *Value) Set(acc toolbox.Accelerator, a *array.AF32) error {
-	if err := Allocate(acc, []*Value{v}); err != nil {
+	if err := allocateValue(acc, v, nil); err != nil {
 		return err
 	}
 	return acc.Upload(v.Y, a)
@@ -458,8 +542,8 @@ func (v *Value) Get(dst *array.AF32) error {
 
 // GetGrad downloads the node's gradient (DJDY) into dst.
 func (v *Value) GetGrad(dst *array.AF32) error {
-	if v.acc == nil {
-		return fmt.Errorf("value %d is not allocated", v.ID)
+	if v.acc == nil || v.DJDY == nil {
+		return fmt.Errorf("value %d has no gradient allocated", v.ID)
 	}
 	return v.acc.Download(dst, v.DJDY)
 }
@@ -517,65 +601,149 @@ func Number(roots []*Value) {
 // for the tensor operations, allocating the graph on acc first if needed.
 // The operations may run asynchronously; see toolbox.Accelerator.
 func ForwardEvaluate(acc toolbox.Accelerator, roots []*Value) error {
-	if err := Allocate(acc, roots); err != nil {
+	if err := allocateValues(acc, roots); err != nil {
 		return err
 	}
 	order := TopologicalSort(roots)
 	slices.Reverse(order)
-
 	for _, cur := range order {
-		var err error
-		switch cur.Op {
-		case OpConcrete:
-			// Nothing to do --- the concrete value is already in Y.
-
-		case OpAdd:
-			err = acc.Add(cur.X[0].Y, cur.X[1].Y, cur.Y)
-
-		case OpReLU:
-			err = acc.ReLU(cur.X[0].Y, cur.Y)
-
-		case OpDenseLayer:
-			w, x, b := cur.X[0], cur.X[1], cur.X[2]
-			err = acc.Dense(w.Y, x.Y, b.Y, cur.Y)
-
-		case OpConv2D:
-			w, x, b := cur.X[0], cur.X[1], cur.X[2]
-			err = acc.Conv2D(w.Y, x.Y, b.Y, cur.Y, cur.Conv)
-
-		case OpReshape:
-			err = acc.Copy(cur.Y, cur.X[0].Y)
-
-		case OpEmbedding:
-			w, ids := cur.X[0], cur.X[1]
-			err = acc.Embedding(w.Y, ids.Y, cur.Y)
-
-		case OpMul:
-			err = acc.Mul(cur.X[0].Y, cur.X[1].Y, cur.Y)
-
-		case OpActivation:
-			err = acc.Activation(cur.Act, cur.X[0].Y, cur.Y)
-
-		case OpMatMul:
-			err = acc.MatMul(cur.X[0].Y, cur.X[1].Y, cur.Y, cur.MatMul)
-
-		case OpPermute:
-			err = acc.Permute(cur.X[0].Y, cur.Y, cur.Perm, false)
-
-		case OpSoftmax:
-			err = acc.Softmax(cur.X[0].Y, cur.Y)
-
-		case OpNormalize:
-			err = acc.Normalize(cur.X[0].Y, cur.Y, cur.Eps, cur.Center)
-
-		default:
-			err = fmt.Errorf("unknown op %v", cur.Op)
+		if err := evaluate(acc, cur); err != nil {
+			return err
 		}
-		if err != nil {
-			return fmt.Errorf("while evaluating value %d (op %v): %w", cur.ID, cur.Op, err)
+	}
+	return nil
+}
+
+// Infer is ForwardEvaluate for a graph that won't be backpropagated, using
+// as little memory as it can: each intermediate node's output tensor is
+// recycled for a later node as soon as all the node's consumers have run, so
+// the peak memory is the live activations rather than all of them.
+//
+// Afterwards the roots hold their values, and so do the leaves (Concrete
+// values) and any node that was already allocated before the call; the
+// other intermediate nodes are left unallocated.  Infer may be called again,
+// for example after Set on an input.
+func Infer(acc toolbox.Accelerator, roots []*Value) error {
+	order := TopologicalSort(roots)
+	slices.Reverse(order)
+
+	// How many consumers of each node haven't run yet.
+	pending := map[*Value]int{}
+	for _, cur := range order {
+		for _, inp := range distinct(cur.X) {
+			pending[inp]++
 		}
 	}
 
+	// recycled marks the nodes whose tensors Infer took from the pool or
+	// allocated, and so may return to the pool.  Tensors are pooled by shape:
+	// every forward operation overwrites its whole output, so stale contents
+	// don't matter.  Reusing a tensor right after its last reader was queued is
+	// safe, since an accelerator runs operations in order.
+	recycled := map[*Value]bool{}
+	pool := map[string][]toolbox.Tensor{}
+	key := func(shape []int) string { return fmt.Sprint(shape) }
+	defer func() {
+		for _, ts := range pool {
+			for _, t := range ts {
+				acc.Free(t)
+			}
+		}
+	}()
+
+	for _, cur := range order {
+		var y toolbox.Tensor
+		if cur.acc == nil && cur.Op != OpConcrete && !slices.Contains(roots, cur) {
+			k := key(cur.Shape)
+			if ts := pool[k]; len(ts) > 0 {
+				y, pool[k] = ts[len(ts)-1], ts[:len(ts)-1]
+			}
+			recycled[cur] = true
+		}
+		if err := allocateValue(acc, cur, y); err != nil {
+			if y != nil {
+				acc.Free(y)
+			}
+			return err
+		}
+		if err := evaluate(acc, cur); err != nil {
+			return err
+		}
+		for _, inp := range distinct(cur.X) {
+			pending[inp]--
+			if pending[inp] == 0 && recycled[inp] {
+				k := key(inp.Shape)
+				pool[k] = append(pool[k], inp.Y)
+				inp.acc, inp.Y = nil, nil
+			}
+		}
+	}
+	return nil
+}
+
+// distinct returns vs without repeats, preserving order.
+func distinct(vs []*Value) []*Value {
+	var out []*Value
+	for _, v := range vs {
+		if !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// evaluate computes cur.Y from its inputs' Y.
+func evaluate(acc toolbox.Accelerator, cur *Value) error {
+	var err error
+	switch cur.Op {
+	case OpConcrete:
+		// Nothing to do --- the concrete value is already in Y.
+
+	case OpAdd:
+		err = acc.Add(cur.X[0].Y, cur.X[1].Y, cur.Y)
+
+	case OpReLU:
+		err = acc.ReLU(cur.X[0].Y, cur.Y)
+
+	case OpDenseLayer:
+		w, x, b := cur.X[0], cur.X[1], cur.X[2]
+		err = acc.Dense(w.Y, x.Y, b.Y, cur.Y)
+
+	case OpConv2D:
+		w, x, b := cur.X[0], cur.X[1], cur.X[2]
+		err = acc.Conv2D(w.Y, x.Y, b.Y, cur.Y, cur.Conv)
+
+	case OpReshape:
+		err = acc.Copy(cur.Y, cur.X[0].Y)
+
+	case OpEmbedding:
+		w, ids := cur.X[0], cur.X[1]
+		err = acc.Embedding(w.Y, ids.Y, cur.Y)
+
+	case OpMul:
+		err = acc.Mul(cur.X[0].Y, cur.X[1].Y, cur.Y)
+
+	case OpActivation:
+		err = acc.Activation(cur.Act, cur.X[0].Y, cur.Y)
+
+	case OpMatMul:
+		err = acc.MatMul(cur.X[0].Y, cur.X[1].Y, cur.Y, cur.MatMul)
+
+	case OpPermute:
+		err = acc.Permute(cur.X[0].Y, cur.Y, cur.Perm, false)
+
+	case OpSoftmax:
+		err = acc.Softmax(cur.X[0].Y, cur.Y)
+
+	case OpNormalize:
+		err = acc.Normalize(cur.X[0].Y, cur.Y, cur.Eps, cur.Center)
+
+	default:
+		err = fmt.Errorf("unknown op %v", cur.Op)
+	}
+	if err != nil {
+		return fmt.Errorf("while evaluating value %d (op %v): %w", cur.ID, cur.Op, err)
+	}
 	return nil
 }
 
@@ -594,18 +762,7 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 		return err
 	}
 	order := TopologicalSort(roots)
-
-	// order has consumers before inputs, so walk it backward to see each
-	// node's inputs first.
-	needsGrad := make(map[*Value]bool, len(order))
-	for i := len(order) - 1; i >= 0; i-- {
-		cur := order[i]
-		needs := cur.Trainable || cur.RequiresGrad
-		for _, inp := range cur.X {
-			needs = needs || needsGrad[inp]
-		}
-		needsGrad[cur] = needs
-	}
+	needsGrad := gradientNeeds(order)
 
 	// The accelerator's gradient operations add into each input's DJDY (an
 	// input may feed several nodes), so clear out the values from the

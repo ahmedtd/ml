@@ -170,8 +170,7 @@ Not done, deliberately:
 - **Performance.** The wgpu MatMul is a plain 16×16 tiled kernel (one output
   per thread), and the CPU paths are simple loops. Profile once CLIP-L runs
   end to end.
-- **Inference-only allocation.** `Allocate` still makes a DJDY for every
-  node (see open questions).
+- **Inference-only allocation.** Done later; see open questions.
 
 ### Phase 2: CLIP tokenizer
 - [x] `bpe.CLIPTokenizer` in `bpe/clip.go`, with the vocab and merges
@@ -217,8 +216,8 @@ Package `models/clip` (`clip.Load`, `clip.CLIPL`, `Model.Build`,
 - [x] `TestGoldenTokens`: `bpe.CLIPTokenizer.EncodeContext` on the golden
       prompts gives exactly the golden `input_ids`, so tokenizer + model is
       the same end to end as ComfyUI.
-- Memory: every node still gets a DJDY buffer, so the weights take 2× their
-  size. That's fine for CLIP-L (about 1 GB) but not for T5.
+- Memory: fixed since. A frozen graph now gets no DJDY buffers, and
+  `autograd.Infer` recycles activation buffers.
 
 ### Phase 4: T5 tokenizer
 Package `sentencepiece` (`NewT5Tokenizer`, `LoadHFJSON`, `Encode`,
@@ -266,25 +265,34 @@ Package `sentencepiece` (`NewT5Tokenizer`, `LoadHFJSON`, `Encode`,
 
 ## Open questions / decisions
 
-- **fp16 storage on the accelerator: DECIDED (2026-12-05).** Phases 0–4 use
-  fp32 throughout; F16/BF16 weights are converted to fp32 at load. Before
-  Phase 5, add **fp16 storage with fp32 compute** for weight tensors only. On
-  wgpu, weights are stored packed in `u32` and widened with WGSL's built-in
-  `unpack2x16float`, so the optional `shader-f16` feature isn't needed. Only
-  the ops that read large weights need the narrow path (Dense, MatMul with a
-  weight operand, Embedding); activations and gradients stay fp32.
+- **fp16 storage on the accelerator: DONE (2026-12-06).** Phases 0–4 use
+  fp32 throughout. Weights can now be stored as **F16 with fp32 compute**:
+  `tensor.DType` (`F32`/`F16`), `Accelerator.AllocF16`/`UploadF16`, and
+  `autograd.ConcreteF16(bits, shape...)`. F16 is accepted only as the `w`
+  operand of `Dense`, `BackpropDjdx` (so gradients flow through frozen F16
+  weights, e.g. for LoRA later), and `Embedding`; everything else returns
+  an error. On wgpu, weights are packed in `u32` and read with
+  `unpack2x16float`, so `shader-f16` isn't needed. The F16 kernels are
+  generated from the F32 ones (`wgpuops/f16.go` `f16Variant`). Results
+  are bit-identical to the F32 kernels on the widened weights.
   - Why: target machine is an RTX 5080 (16 GB VRAM) with 60 GB RAM. CLIP-L is
     0.5 GB at fp32, so it doesn't need fp16. T5-XXL is 19.6 GB at fp32 and
     9.8 GB at fp16, so it only fits in fp16. Computing fully in fp16 is not
     the goal: T5 is known to overflow in fp16.
-  - Meanwhile: keep the element type out of hard-coded assumptions in new
-    code that handles weights, so adding a narrow storage path later is a
-    contained change.
+  - The device reports a 256 MiB max buffer size (bindings can be 4 GB).
+    T5's token embedding is 263,192,576 bytes in F16, which just fits;
+    it would not in F32. Allocation now checks this limit.
   - Later: Flux-dev is 24 GB even at fp16, so it will need fp8 storage or
-    layer-by-layer offloading. Design the narrow-storage path so it can be
-    extended to those.
-- **Inference-only mode for autograd.** Can we skip allocating DJDY buffers for
-  frozen graphs? That matters for T5's memory use.
+    layer-by-layer offloading. `f16Variant`'s approach (rewrite the weight
+    reads) extends to other packed formats.
+- **Inference-only allocation: DONE (2026-12-06).** `ForwardEvaluate`
+  allocates only outputs; `Allocate`/`Backpropagate` give DJDY only to
+  roots and nodes on a path to something trainable, so a frozen graph has
+  no gradient memory. `autograd.Infer(acc, roots)` is a forward pass that
+  recycles each intermediate's tensor (pooled by shape) once its consumers
+  have run, so peak memory is the live activations; afterwards only the
+  leaves and roots hold values. No `Free` (which syncs the GPU) inside the
+  pass.
 - **TODO: make test inputs self-provisioning.** Today the large-file tests
   need the checkpoints from a ComfyUI install (`ML_TEXT_ENCODERS_DIR`), and
   the golden outputs need someone to run `python/gen_text_encoder_golden.py`
