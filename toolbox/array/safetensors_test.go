@@ -118,6 +118,26 @@ func TestReadReferenceFixture(t *testing.T) {
 	if _, err := f.ReadAF32("missing"); err == nil {
 		t.Error("ReadAF32(missing) succeeded")
 	}
+
+	// ReadF16 gives the raw bits, which widen to the expected values.
+	bits, err := f.ReadF16("f16_2d")
+	if err != nil {
+		t.Fatalf("ReadF16(f16_2d): %v", err)
+	}
+	want, err := f.ReadAF32("expected_f16_2d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]float32, len(bits))
+	F16ToF32(got, bits)
+	if !slices.Equal(got, want.V) {
+		t.Errorf("ReadF16(f16_2d) widens to %v, want %v", got, want.V)
+	}
+	for _, name := range []string{"bf16", "f32_4d", "missing"} {
+		if _, err := f.ReadF16(name); err == nil {
+			t.Errorf("ReadF16(%q) succeeded", name)
+		}
+	}
 }
 
 func TestWriteReadRoundTrip(t *testing.T) {

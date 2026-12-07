@@ -253,10 +253,41 @@ Package `sentencepiece` (`NewT5Tokenizer`, `LoadHFJSON`, `Encode`,
       prompt.
 
 ### Phase 5: T5-XXL encoder
-- [ ] Relative position bucket computation and bias tensor `[H, T, T]`.
-- [ ] 24 blocks, final RMSNorm.
-- [ ] Memory: 19.6 GB as fp32 likely won't fit on the GPU. See open questions.
-- [ ] Match HF `T5EncoderModel` output.
+Package `models/t5` (`t5.Load`, `t5.XXL`, `Model.Build`, `Graph.SetTokens`,
+`RelativePositionBucket`). Test helpers shared with `models/clip` are in
+`models/internal/golden`.
+- [x] Relative position buckets reproduce HF's float32 log-and-truncate
+      exactly (checked for every offset −255..255 against
+      `relative_buckets` in the golden file). The bias `[H, T, T]` is
+      `EmbeddingFrom(bucket ids, table)` + `Permute`, built once and shared
+      by all blocks.
+- [x] 24 pre-RMSNorm blocks (unscaled attention with the position bias, no
+      biases anywhere, gated GELU-tanh FFN), final RMSNorm. `Config.Layers`
+      can load just the first N blocks.
+- [x] Memory: large weights stay F16 on the accelerator (`ConcreteF16`).
+      Measured on the RTX 5080: about 9.2 GiB of VRAM for the model plus a
+      2×256-token `Infer` pass (weights are 9.16 GiB). The host keeps a
+      copy of the F16 bits in `Value.InitF16` (9.8 GB; process peak RSS
+      19 GB).
+- [x] Matches HF `T5EncoderModel` (fp32 from the same F16 weights) on the
+      GPU: hidden states after blocks 0, 1 and before block 23 to 1.6e-6
+      relative (block 23's input reaches 2.3e5); `last_hidden_state` to
+      1.4e-4 relative (8.5e-4 absolute). That's float32 rounding of the
+      2e5-scale activations amplified by the final RMSNorm's division by a
+      row RMS as small as 98; see the comment in the test. Scaling attention
+      by 1/√64 makes the test fail (error 8.5).
+- [x] CPU (simdops) checks block 0 only: it takes 75 s for 2×256 tokens,
+      because simdops is single-threaded. Skipped with `-short`.
+- [x] `EncodeFlux` on the golden prompts gives the golden `input_ids`.
+- Speed: 1.5 s per 2×256-token pass on the GPU, 11 s for the first pass
+  (uploading the weights), 9 s to read the checkpoint.
+
+Follow-ups:
+- Drop the host copy of F16 weights after upload, for GPU-only use (an
+  option on `Infer`/`Allocate`, or a `Value` method). That would bring the
+  process from about 19 GB to 10 GB of RAM.
+- simdops is single-threaded. Parallelize Dense and MatMul over rows if
+  CPU inference matters.
 
 ### Phase 6: Flux conditioning glue
 - [ ] `EncodeFlux(clipPrompt, t5Prompt string) (txt [B,T,4096], vec [B,768])`
@@ -335,3 +366,7 @@ Package `sentencepiece` (`NewT5Tokenizer`, `LoadHFJSON`, `Encode`,
   inference-only allocation, then Phase 5 (T5-XXL encoder). The model test
   should also check `EncodeFlux` against the golden `input_ids`, as
   `models/clip` does.
+- 2026-12-06: F16 weight storage and inference-only allocation done
+  (`autograd.Infer`, `ConcreteF16`). Phase 5 (T5-XXL encoder) done: matches
+  PyTorch on the GPU in 9.2 GiB of VRAM, 1.5 s per 2×256-token pass. Next:
+  Phase 6 (Flux conditioning glue).

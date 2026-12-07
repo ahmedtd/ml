@@ -162,6 +162,28 @@ func (f *SafeTensorsFile) ReadBytes(name string, dst []byte) error {
 	return nil
 }
 
+// ReadF16 reads the named tensor, which must be stored as F16, as raw IEEE
+// half-precision bits (for an F16 accelerator tensor; see
+// toolbox.Accelerator.AllocF16).
+func (f *SafeTensorsFile) ReadF16(name string) ([]uint16, error) {
+	info, ok := f.Tensors[name]
+	if !ok {
+		return nil, fmt.Errorf("no tensor named %q", name)
+	}
+	if info.DType != "F16" {
+		return nil, fmt.Errorf("tensor %q is %s, not F16", name, info.DType)
+	}
+	raw := make([]byte, 2*info.NumElements())
+	if err := f.ReadBytes(name, raw); err != nil {
+		return nil, err
+	}
+	bits := make([]uint16, info.NumElements())
+	for i := range bits {
+		bits[i] = binary.LittleEndian.Uint16(raw[2*i:])
+	}
+	return bits, nil
+}
+
 // ReadAF32 reads the named tensor, converting F16 and BF16 to float32.
 func (f *SafeTensorsFile) ReadAF32(name string) (*AF32, error) {
 	info, ok := f.Tensors[name]

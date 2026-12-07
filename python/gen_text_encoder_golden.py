@@ -210,7 +210,23 @@ def cmd_t5(args):
     torch.set_num_threads(os.cpu_count())
     out = model(input_ids=ids, output_hidden_states=True)
 
-    tensors = {"input_ids": ids.to(torch.int32), "last_hidden_state": out.last_hidden_state}
+    # T5's relative position bucket for each key - query offset from
+    # -(T-1) to T-1, as int32 [2T-1]. The bucketing truncates a float32 log,
+    # so it's worth checking exactly.
+    T = ids.shape[1]
+    attn = model.encoder.block[0].layer[0].SelfAttention
+    buckets = attn._relative_position_bucket(
+        torch.arange(-(T - 1), T),
+        bidirectional=True,
+        num_buckets=cfg.relative_attention_num_buckets,
+        max_distance=cfg.relative_attention_max_distance,
+    )
+
+    tensors = {
+        "input_ids": ids.to(torch.int32),
+        "relative_buckets": buckets.to(torch.int32),
+        "last_hidden_state": out.last_hidden_state,
+    }
     # hidden_states[i] is the input to block i. Unlike CLIP, HF T5's last
     # entry (24) is after the final norm, the same tensor as
     # last_hidden_state. All of them would be ~200 MB; keep the ones useful
