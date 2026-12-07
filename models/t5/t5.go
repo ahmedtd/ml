@@ -64,6 +64,15 @@ type Model struct {
 	FinalNorm    *autograd.Value // (Width)
 }
 
+// Parameters returns every weight of the model.
+func (m *Model) Parameters() []*autograd.Value {
+	ps := []*autograd.Value{m.Embedding, m.RelativeBias, m.FinalNorm}
+	for _, b := range m.Blocks {
+		ps = append(ps, b.AttnNorm, b.Q, b.K, b.V, b.O, b.FFNorm, b.WI0, b.WI1, b.WO)
+	}
+	return ps
+}
+
 // Load reads a model from a checkpoint with HF T5EncoderModel tensor names
 // (encoder.block.0.layer.0.SelfAttention.q.weight, ...), such as
 // t5xxl_fp16.safetensors. Only the first cfg.Layers blocks are loaded.

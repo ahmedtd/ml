@@ -133,16 +133,22 @@ func Accelerators(t testing.TB) map[string]toolbox.Accelerator {
 // rest.
 func Compare(t testing.TB, golden *array.SafeTensorsFile, key string, v *autograd.Value, atol, rtol float64) {
 	t.Helper()
+	got := &array.AF32{V: make([]float32, tensor.Size(v.Shape)), Shape: v.Shape}
+	if err := v.Get(got); err != nil {
+		t.Fatalf("%s: %v", key, err)
+	}
+	CompareArray(t, golden, key, got, atol, rtol)
+}
+
+// CompareArray is Compare for a value on the host.
+func CompareArray(t testing.TB, golden *array.SafeTensorsFile, key string, got *array.AF32, atol, rtol float64) {
+	t.Helper()
 	want, err := golden.ReadAF32(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(want.Shape, v.Shape) {
-		t.Fatalf("%s: shape %v, golden %v", key, v.Shape, want.Shape)
-	}
-	got := &array.AF32{V: make([]float32, tensor.Size(v.Shape)), Shape: v.Shape}
-	if err := v.Get(got); err != nil {
-		t.Fatalf("%s: %v", key, err)
+	if !slices.Equal(want.Shape, got.Shape) {
+		t.Fatalf("%s: shape %v, golden %v", key, got.Shape, want.Shape)
 	}
 	var maxErr, maxAbs float64
 	for i := range want.V {

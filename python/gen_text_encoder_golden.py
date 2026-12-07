@@ -15,6 +15,11 @@ Subcommands:
   clip    CLIP-L activations (fp32, CPU) for a few prompts, written to
           testdata/golden/clip_l.safetensors (gitignored).
 
+  flux    ComfyUI's own Flux conditioning (CLIPTextEncodeFlux, fp32 on the
+          CPU) for FLUX_CASES, written to testdata/golden/flux_conditioning.safetensors
+          (gitignored), with ComfyUI's token/weight lists in the metadata.
+          About 30 GB of RAM.
+
   t5      T5-XXL encoder activations, written to
           testdata/golden/t5xxl.safetensors (gitignored). It peaks at about 30 GB of
           RAM, since the weights are converted to fp32.
@@ -27,6 +32,7 @@ attention mask.
 
 import argparse
 import json
+import math
 import os
 import sys
 
@@ -109,12 +115,56 @@ def t5_ids(tok, prompt):
     return ids + [T5_PAD] * max(0, T5_MIN_LEN - len(ids))
 
 
-def write_json(path, obj):
+def jsonable(obj):
+    """Replaces non-finite floats, which JSON can't represent, with the
+    strings "inf", "-inf", and "nan"."""
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return repr(obj)
+    if isinstance(obj, (list, tuple)):
+        return [jsonable(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: jsonable(v) for k, v in obj.items()}
+    return obj
+
+
+def write_json(path, obj, compact=False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
+        if compact:
+            json.dump(jsonable(obj), f, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        else:
+            json.dump(jsonable(obj), f, ensure_ascii=False, allow_nan=False, indent=1)
         f.write("\n")
     print("wrote", path)
+
+
+# Prompts for ComfyUI's prompt weighting parser.
+WEIGHT_PROMPTS = [
+    "",
+    "plain text",
+    "a (red) car",
+    "a ((red)) car and (((blue)))",
+    "a (red:1.3) car",
+    "(a: 1.5 )",
+    "(x:1_0) (y:1__0) (z:_1) (w:0x10) (v:inf) (u:-Infinity) (t:nan) (s:1e2) (r:+.5) (q:5.)",
+    "(p:0x1p4) (o:1_0.2_5) (n:1e400) (m:\u00a01.5\u3000)",
+    "(:1.2) (a:) (a:b) (a:1.2:1.3) (a:1.2 b)",
+    "((a):2) ((a:2)) (a (b:0.5) c)",
+    "unbalanced ( open and ) close ) ( (",
+    "a)b(c",
+    "\\(escaped\\) and (real) and \\(mixed)",
+    "[square] {curly} <angle>",
+    "emoji (😀:1.4) and (café)",
+    "(multi\nline:0.8)",
+]
+
+
+def comfy_tokenizers():
+    sys.path.insert(0, COMFY)
+    import comfy.sd1_clip
+    import comfy.text_encoders.flux
+
+    return comfy.sd1_clip, comfy.text_encoders.flux.FluxTokenizer()
 
 
 def cmd_tokens(args):
@@ -127,6 +177,36 @@ def cmd_tokens(args):
     write_json(
         os.path.join(REPO, "sentencepiece/testdata/t5_tokens.json"),
         [{"text": p, "ids": t5(p)["input_ids"]} for p in TOKENIZER_PROMPTS],
+    )
+
+    # ComfyUI's own prompt handling, for models/comfy.
+    sd1_clip, flux_tok = comfy_tokenizers()
+
+    def weights(p):
+        segs = sd1_clip.token_weights(sd1_clip.escape_important(p), 1.0)
+        return [[sd1_clip.unescape_important(t), w] for t, w in segs]
+
+    def comfy_tokens(p):
+        t = flux_tok.tokenize_with_weights(p)
+        return {"l": t["l"], "t5xxl": t["t5xxl"]}
+
+    long_weighted = "cat " * 70 + "(a small red fox in the snow:1.2) and more"
+    split_large = "dog " * 60 + "(" + "a very long weighted segment that has many words in it " * 2 + ":0.7) end"
+    # Segments of exactly 8 and 7 tokens (ComfyUI's max_word_length is 8) that
+    # don't fit in the first chunk: the first is split, the second moves.
+    eight = "cat " * 70 + "(one two three four five six seven eight:1.2)"
+    seven = "cat " * 70 + "(one two three four five six seven:1.2)"
+    write_json(
+        os.path.join(REPO, "models/comfy/testdata/comfy_prompts.json"),
+        {
+            "weights": [{"text": p, "segments": weights(p)} for p in WEIGHT_PROMPTS],
+            "tokens": [
+                {"text": p, **comfy_tokens(p)}
+                for p in TOKENIZER_PROMPTS + WEIGHT_PROMPTS + [long_weighted, split_large, eight, seven]
+                if "embedding:" not in p
+            ],
+        },
+        compact=True,
     )
 
 
@@ -237,6 +317,71 @@ def cmd_t5(args):
     save(os.path.join(REPO, "testdata/golden/t5xxl.safetensors"), tensors, prompts)
 
 
+# (clip_l prompt, t5xxl prompt, guidance) cases for the Flux conditioning
+# test. They exercise ComfyUI's prompt weighting (nested parentheses, explicit
+# weights, escaped parentheses), CLIP chunking (a short weighted segment that
+# doesn't fit in the first 77-token chunk starts a new one), a T5 prompt
+# longer than 256 tokens (not truncated), and separate CLIP and T5 prompts.
+FLUX_CASES = [
+    ("a photo of a cat", "a photo of a cat", 3.5),
+    (
+        "a (red:1.3) sports car parked by ((the ocean)), [sunset], \\(not a weight\\), (blue sky:0.5)",
+        "a (red:1.3) sports car parked by ((the ocean)), [sunset], \\(not a weight\\), (blue sky:0.5)",
+        4.0,
+    ),
+    ("cat " * 70 + "(a small red fox in the snow:1.2) and more", "a fox", 3.5),
+    ("a long story", " ".join("item%d" % i for i in range(150)), 2.0),
+    ("an oil painting of a lighthouse", "A watercolor of a lighthouse at dawn, soft light", 3.5),
+    ("", "", 1.0),
+]
+
+
+@torch.no_grad()
+def cmd_flux(args):
+    """Runs ComfyUI's own Flux text encoding (what CLIPTextEncodeFlux does), in
+    fp32 on the CPU."""
+    sys.argv = [sys.argv[0], "--cpu", "--fp32-text-enc"]
+    sys.path.insert(0, COMFY)
+    import comfy.sd
+
+    clip = comfy.sd.load_clip(
+        [os.path.join(WEIGHTS, "clip_l.safetensors"), os.path.join(WEIGHTS, "t5xxl_fp16.safetensors")],
+        clip_type=comfy.sd.CLIPType.FLUX,
+    )
+    # ComfyUI keeps T5 in the checkpoint's F16 even with --fp32-text-enc (its
+    # pick_weight_dtype never picks a wider type), so widen it here: the same
+    # arithmetic as our F16-storage, fp32-compute path.
+    clip.cond_stage_model.to(torch.float32)
+    dtypes = {p.dtype for p in clip.cond_stage_model.parameters()}
+    assert dtypes == {torch.float32}, dtypes
+
+    tensors, cases = {}, []
+    for i, (clip_prompt, t5_prompt, guidance) in enumerate(FLUX_CASES):
+        # As in comfy_extras/nodes_flux.py CLIPTextEncodeFlux.
+        tokens = clip.tokenize(clip_prompt)
+        tokens["t5xxl"] = clip.tokenize(t5_prompt)["t5xxl"]
+        [[txt, extra]] = clip.encode_from_tokens_scheduled(tokens, add_dict={"guidance": guidance})
+        assert extra["guidance"] == guidance
+        tensors["txt.%d" % i] = txt.float()
+        tensors["vec.%d" % i] = extra["pooled_output"].float()
+        cases.append(
+            {
+                "clip_l": clip_prompt,
+                "t5xxl": t5_prompt,
+                "guidance": guidance,
+                # ComfyUI's (token, weight) lists, one per chunk.
+                "l_tokens": tokens["l"],
+                "t5xxl_tokens": tokens["t5xxl"],
+            }
+        )
+        print("case %d: txt %s, vec %s" % (i, tuple(txt.shape), tuple(extra["pooled_output"].shape)))
+
+    path = os.path.join(REPO, "testdata/golden/flux_conditioning.safetensors")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    save_file({k: v.contiguous() for k, v in tensors.items()}, path, metadata={"cases": json.dumps(cases)})
+    print("wrote", path)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -245,6 +390,7 @@ def main():
     t5 = sub.add_parser("t5")
     t5.add_argument("--t5-prompts", type=int, default=2, help="number of MODEL_PROMPTS to run")
     t5.set_defaults(f=cmd_t5)
+    sub.add_parser("flux").set_defaults(f=cmd_flux)
     args = p.parse_args()
     args.f(args)
 

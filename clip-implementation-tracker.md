@@ -185,7 +185,10 @@ Not done, deliberately:
       (`+256` per rune) isn't GPT-2's real `bytes_to_unicode`.
 - [x] `EncodeContext`: BOS + ids + EOS, truncate to 77 (keeping EOS), pad
       with EOS. ComfyUI splits overflow into more 77-token chunks, but Flux
-      only uses the first chunk's pooled output, so truncation is equivalent.
+      only uses the first chunk's pooled output, so truncation is equivalent
+      for unweighted prompts. Phase 6's `models/comfy` does ComfyUI's
+      own chunking, which differs when weighted segments move to the next
+      chunk.
 - [x] Matches HF on all 18 golden prompts (`TestCLIPTokenizerMatchesHF`). I
       checked that removing NFC or the İ case makes it fail. About 13 µs per
       prompt.
@@ -283,15 +286,28 @@ Package `models/t5` (`t5.Load`, `t5.XXL`, `Model.Build`, `Graph.SetTokens`,
   (uploading the weights), 9 s to read the checkpoint.
 
 Follow-ups:
-- Drop the host copy of F16 weights after upload, for GPU-only use (an
-  option on `Infer`/`Allocate`, or a `Value` method). That would bring the
-  process from about 19 GB to 10 GB of RAM.
+- DONE in Phase 6: `Value.DropInit` drops host copies after upload, and
+  `clip.Encoder`/`t5.Encoder` use it. Peak RSS is still about 18 GB while
+  loading (checkpoint read plus upload), but steady state is small.
 - simdops is single-threaded. Parallelize Dense and MatMul over rows if
   CPU inference matters.
 
-### Phase 6: Flux conditioning glue
-- [ ] `EncodeFlux(clipPrompt, t5Prompt string) (txt [B,T,4096], vec [B,768])`
-      equivalent to `CLIPTextEncodeFlux`, with the guidance value passed through.
+### Phase 6: Flux conditioning glue — DONE (2026-12-06)
+- [x] `models/comfy`: ComfyUI's prompt weighting (`(x)`, `(x:w)`, `\(`),
+      per-segment tokenization, chunking (max_word_length 8), empty-prompt
+      tokens, and `ApplyWeights` (`z=(z-e)*w+e`). Matches ComfyUI's own
+      functions on the prompts in `testdata/comfy_prompts.json` (written by
+      the golden script's `tokens` subcommand). `embedding:` is rejected.
+- [x] `clip.Encoder` and `t5.Encoder`: upload weights once, drop host
+      copies, encode token batches with `autograd.Infer`.
+- [x] `flux.TextEncoders.Encode(clipPrompt, t5Prompt, guidance)` →
+      `Conditioning{Txt [T,4096], Vec [768], Guidance}`, as
+      `CLIPTextEncodeFlux`: CLIP pooled output of the first chunk,
+      unweighted; T5 weighted against the empty prompt (batched with it).
+- [x] Matches ComfyUI itself (`load_clip` with `CLIPType.FLUX`, fp32, CPU)
+      on 6 cases (`python/gen_text_encoder_golden.py flux`): vec ≤3.3e-6
+      relative, txt ≤3.2e-4 relative (5e-4 tolerance, as in Phase 5). The
+      test takes about 30 s with loading, needs about 9.5 GiB free VRAM.
 - [ ] Optional: a cmd to cache encodings for a caption dataset (for finetuning).
 
 ## Open questions / decisions
@@ -370,3 +386,7 @@ Follow-ups:
   (`autograd.Infer`, `ConcreteF16`). Phase 5 (T5-XXL encoder) done: matches
   PyTorch on the GPU in 9.2 GiB of VRAM, 1.5 s per 2×256-token pass. Next:
   Phase 6 (Flux conditioning glue).
+- 2026-12-06: Phase 6 (Flux conditioning glue) done: `models/comfy`,
+  `clip.Encoder`, `t5.Encoder`, `flux.TextEncoders`, matching ComfyUI's
+  `CLIPTextEncodeFlux` on all 6 golden cases. Remaining: the optional
+  caption-cache command, and the self-provisioning test inputs TODO.
