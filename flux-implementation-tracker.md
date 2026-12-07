@@ -499,17 +499,28 @@ autograd node by finite differences, as in Phase 1.
   `(1 + scale)` can be folded into the modulation Linear's bias at load
   time. Timestep embeddings are computed on the host.
 
-## Phase 9: Flux DiT (`models/flux`)
-- [ ] Load by checkpoint tensor name. Large weights go 16-bit and stream;
-      norm scales and biases go F32.
-- [ ] Embedders, `vec`, and the RoPE tables for a given image size.
-- [ ] DoubleStreamBlock and SingleStreamBlock as in the table above.
-- [ ] Final layer.
-- [ ] Golden (`python/gen_text_encoder_golden.py`, or a new
-      `gen_flux_golden.py`): a block-by-block fp32 CPU reference using
-      ComfyUI's own modules. Inputs are a fixed latent at 256² (256 img
-      tokens) and the Phase 6 conditioning. Outputs: the embedders, each
-      kind of block's output, and the final output. Compare on the GPU.
+## Phase 9: Flux DiT (`models/flux`) — DONE (2026-12-06)
+- [x] `LoadDiT(acc, path, Dev)` memory-maps the checkpoint
+      (`array.MapSafeTensors`, zero-copy 16-bit views). The embedders and
+      final layer stay resident; each block's weights are uploaded just
+      before it runs (`Value.Set16`) into one shared double-block graph and
+      one shared single-block graph, run with an `Inferrer`. Norm scales and
+      biases are F32.
+- [x] Embedders, `vec`, timestep embedding (float32, as ComfyUI), and the
+      RoPE tables (`ropeTables`, float64 angles): exact against ComfyUI.
+- [x] DoubleStreamBlock, SingleStreamBlock, final layer; `Pack`/`Unpack`
+      (exact). Attention uses `HeadAttention` with 512-query chunks.
+- [x] Golden: `python/gen_flux_golden.py dit` (fp32 CPU, ComfyUI's own
+      modules, loading one block at a time; 42 s, 25 GB RSS). Test
+      `TestDiTMatchesComfyUI` (needs `ML_FLUX_DIR=~/project/ComfyUI/models`)
+      compares every traced activation on the GPU. Relative error (against
+      the tensor's max) stays 1e-6 to 1e-5 through all 57 blocks, though the
+      text stream reaches 2×10⁵; the output is 1.8e-4.
+- Note: the QK RMSNorm epsilon is fp32 machine epsilon (2⁻²³), because
+  ComfyUI uses `torch.nn.RMSNorm` without an eps; BFL's reference uses 1e-6.
+  We follow ComfyUI.
+- Speed at 256² (512 tokens): about 5.2 s per step, mostly streaming the
+  23.8 GB of block weights (see the Phase 7 follow-ups). Not optimized yet.
 
 ## Phase 10: VAE decoder
 - [ ] Load the decoder from `ae.safetensors` (F32, 84M params; no streaming
