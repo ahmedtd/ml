@@ -187,6 +187,12 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	}
 	acc.queue = acc.device.Queue()
 	acc.limits = acc.device.Limits()
+	// Some backends report the workgroup count limit of the x dimension
+	// alone, which can be far larger than y's and z's (gogpu/wgpu v0.35's
+	// Vulkan backend reports 2^31-1 on NVIDIA, whose y and z limits are
+	// 65535), and a dispatch past the real limit silently runs only part of
+	// its grid.  65535 is WebGPU's default, which every adapter supports.
+	acc.limits.MaxComputeWorkgroupsPerDimension = min(acc.limits.MaxComputeWorkgroupsPerDimension, 65535)
 
 	ro := gputypes.BufferBindingTypeReadOnlyStorage
 	rw := gputypes.BufferBindingTypeStorage
