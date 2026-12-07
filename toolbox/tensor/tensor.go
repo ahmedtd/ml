@@ -191,3 +191,27 @@ func CheckBatchShape(name string, t, bx Tensor, n int) error {
 	s := bx.Shape()
 	return CheckShape(name, t, append(slices.Clone(s[:len(s)-1]), n)...)
 }
+
+// SliceShapes validates the shapes of a slice along an axis: small must have
+// big's shape, except along axis, where it may be shorter, and the block it
+// corresponds to, starting at start, must fit in big.  It returns the sizes
+// that index the block, viewing big as (outer, bigLen, inner) and small as
+// (outer, smallLen, inner).
+func SliceShapes(bigName string, big Tensor, smallName string, small Tensor, axis, start int) (outer, bigLen, smallLen, inner int, err error) {
+	bs, ss := big.Shape(), small.Shape()
+	if axis < 0 || axis >= len(bs) {
+		return 0, 0, 0, 0, fmt.Errorf("axis %d is out of range for %s's shape %v", axis, bigName, bs)
+	}
+	want := slices.Clone(bs)
+	want[axis] = 0
+	if len(ss) == len(bs) {
+		want[axis] = ss[axis]
+	}
+	if !slices.Equal(ss, want) {
+		return 0, 0, 0, 0, fmt.Errorf("%s has shape %v, want %s's shape %v with a different length along axis %d", smallName, ss, bigName, bs, axis)
+	}
+	if start < 0 || start+ss[axis] > bs[axis] {
+		return 0, 0, 0, 0, fmt.Errorf("block [%d, %d) along axis %d is out of range for %s's shape %v", start, start+ss[axis], axis, bigName, bs)
+	}
+	return Size(bs[:axis]), bs[axis], ss[axis], Size(bs[axis+1:]), nil
+}

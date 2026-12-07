@@ -31,6 +31,8 @@ const (
 	OpPermute
 	OpSoftmax
 	OpNormalize
+	OpSlice
+	OpConcat
 )
 
 // Value is a node in a computation graph.
@@ -77,6 +79,10 @@ type Value struct {
 	// toolbox.Accelerator.Normalize.
 	Eps    float32
 	Center bool
+
+	// Axis is the axis of an OpSlice or OpConcat node, and Start is where an
+	// OpSlice node's block starts along it.
+	Axis, Start int
 
 	// Trainable marks a parameter: a concrete value that an optimizer should
 	// update using DJDY.  See Parameter.
@@ -816,6 +822,18 @@ func evaluate(acc toolbox.Accelerator, cur *Value) error {
 	case OpNormalize:
 		err = acc.Normalize(cur.X[0].Y, cur.Y, cur.Eps, cur.Center)
 
+	case OpSlice:
+		err = acc.Slice(cur.X[0].Y, cur.Y, cur.Axis, cur.Start, false)
+
+	case OpConcat:
+		start := 0
+		for _, x := range cur.X {
+			if err = acc.SliceInto(x.Y, cur.Y, cur.Axis, start, false); err != nil {
+				break
+			}
+			start += x.Shape[cur.Axis]
+		}
+
 	default:
 		err = fmt.Errorf("unknown op %v", cur.Op)
 	}
@@ -951,6 +969,22 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 		case OpNormalize:
 			if x := cur.X[0]; needsGrad[x] {
 				err = acc.NormalizeBackprop(x.Y, cur.DJDY, x.DJDY, cur.Eps, cur.Center)
+			}
+
+		case OpSlice:
+			if x := cur.X[0]; needsGrad[x] {
+				err = acc.SliceInto(cur.DJDY, x.DJDY, cur.Axis, cur.Start, true)
+			}
+
+		case OpConcat:
+			start := 0
+			for _, x := range cur.X {
+				if needsGrad[x] {
+					if err = acc.Slice(cur.DJDY, x.DJDY, cur.Axis, start, true); err != nil {
+						break
+					}
+				}
+				start += x.Shape[cur.Axis]
 			}
 
 		case OpEmbedding:

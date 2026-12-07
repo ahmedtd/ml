@@ -83,6 +83,7 @@ type Accelerator struct {
 	softmaxBackprop      *kernel
 	normalize            *kernel
 	normalizeBackprop    *kernel
+	slice                *kernel
 
 	// nextID numbers buffers, for cache keys.  IDs are never reused.
 	nextID uint64
@@ -230,6 +231,7 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		{&acc.softmaxBackprop, "softmax-backprop", softmaxBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.normalize, "normalize", normalizeWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
 		{&acc.normalizeBackprop, "normalize-backprop", normalizeBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.slice, "slice", sliceWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
 	} {
 		*k.dst, err = newKernel(acc.device, k.label, k.wgsl, k.bindings...)
 		if err != nil {
@@ -251,6 +253,7 @@ func (acc *Accelerator) kernels() []*kernel {
 		acc.softmax, acc.softmaxBackprop, acc.normalize, acc.normalizeBackprop,
 		acc.denseF16, acc.djdxF16, acc.embeddingF16,
 		acc.denseBF16, acc.djdxBF16, acc.embeddingBF16,
+		acc.slice,
 	}
 }
 

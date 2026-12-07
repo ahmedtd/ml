@@ -122,6 +122,24 @@ type Accelerator interface {
 	// backward pass.  The rank must be at most tensor.MaxPermuteRank.
 	Permute(x, y Tensor, perm []int, accumulate bool) error
 
+	// Slice copies the block of x that starts at start along axis into y,
+	// which has x's shape except along axis:
+	//
+	//	y[..., i, ...] = x[..., start+i, ...]
+	//
+	// With accumulate, it adds into y instead.  SliceInto with accumulate
+	// set is Slice's backward pass.
+	Slice(x, y Tensor, axis, start int, accumulate bool) error
+
+	// SliceInto is the reverse of Slice: it writes x into the block of y
+	// that starts at start along axis, leaving the rest of y as it was:
+	//
+	//	y[..., start+i, ...] = x[..., i, ...]
+	//
+	// With accumulate, it adds into the block instead.  x has y's shape
+	// except along axis.  Concatenation is a SliceInto per input.
+	SliceInto(x, y Tensor, axis, start int, accumulate bool) error
+
 	// Softmax computes y = softmax(x) over the last axis:
 	//
 	//	y[k..., i] = exp(x[k..., i]) / sum_j exp(x[k..., j])

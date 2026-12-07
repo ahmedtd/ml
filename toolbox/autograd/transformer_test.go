@@ -96,6 +96,20 @@ func TestTransformerOpGradients(t *testing.T) {
 			a := randParam(r, 5)
 			return graph{Mul(a, a), map[string]*Value{"a": a}}
 		},
+		"Slice": func(r *rand.Rand) graph {
+			x := randParam(r, 2, 5, 3)
+			return graph{Mul(Slice(x, 1, 1, 3), randParam(r, 2, 3, 3)), map[string]*Value{"x": x}}
+		},
+		"Split and Concat": func(r *rand.Rand) graph {
+			// Swap the halves of x along axis 1, and append another value.
+			x, y := randParam(r, 3, 4), randParam(r, 3, 2)
+			parts := Split(x, 1, 1, 3)
+			return graph{Mul(Concat(1, parts[1], y, parts[0]), randParam(r, 3, 6)), map[string]*Value{"x": x, "y": y}}
+		},
+		"Concat shared input": func(r *rand.Rand) graph {
+			x := randParam(r, 2, 3)
+			return graph{Mul(Concat(0, x, x), randParam(r, 4, 3)), map[string]*Value{"x": x}}
+		},
 		"Permute": func(r *rand.Rand) graph {
 			x := randParam(r, 2, 3, 4)
 			// Mul by a fixed tensor so the loss isn't symmetric in positions.
