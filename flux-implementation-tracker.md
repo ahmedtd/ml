@@ -677,7 +677,8 @@ autograd node by finite differences, as in Phase 1.
   command, not silently depend on a local ComfyUI checkout.
 - **Op granularity.** Should attention be one fused op or built from
   MatMul/Softmax primitives? Primitives are simpler to gradient-check; a fused
-  op is faster. Start with primitives.
+  op is faster. Start with primitives. (Now both: `FusedAttention` for
+  inference, primitives for training.)
 
 ## Known unrelated issues
 
@@ -761,3 +762,36 @@ autograd node by finite differences, as in Phase 1.
   at 8.4%. The fork's `cooperative-matrix` branch gained
   `Adapter.CooperativeMatrixProperties`; without the fork, everything falls
   back to fp32. Next: attention overhead, then weight streaming.
+- 2026-12-07: Tensor cores, parts 2 and 3: attention and weight streaming. A
+  20-step 1024² image with cyberrealisticFlux_v25 (fp8) now takes 1m17s:
+  about 15 s of text encoding, 58 s of sampling, 4 s for the VAE.
+
+  | 1024² step | Time |
+  |---|---|
+  | fp32 | 24 s |
+  | bf16 Dense and MatMul | 4.2 s |
+  | and blocks kept on the GPU | 3.0 s |
+  | and fused attention | 2.6 s |
+
+  - The DiT keeps as many blocks on the GPU as fit, leaving 1 GiB free: 41 of
+    57 at 1024², about all of them at 256². The least free memory seen during
+    a 1024² run was 1049 MiB. This needs the fork's
+    `Adapter.AvailableDeviceMemory`; without it, every block is streamed.
+  - `Accelerator.Attention` (`autograd.FusedAttention`) is for inference only;
+    training still uses `HeadAttention`.
+  - NVIDIA driver bug: a copy can read stale data after several copies in one
+    submission, despite correct barriers. Worked around in
+    `wgpuops/transfer.go`, and fixed in the fork with wider barriers.
+  - Uploads reach only 6–7 GB/s, though the GPU's copies alone reach 25.
+    wgpu's `Buffer.Map` waits for the whole GPU to go idle. Rewriting the
+    staging buffers as a ring didn't make steps faster.
+  - What's left in a step, timing each kernel alone: Dense 1.26 s, attention
+    about 0.65 s, slices 0.17 s, everything else about 0.4 s, and streaming
+    the other 16 blocks.
+  - The first step takes about 5 s if the checkpoint is in the page cache, and
+    10 s if not. Once, right after the full test suite, it took 46 s; that's
+    unexplained, and dropping the file from the cache, wholly or in part,
+    doesn't reproduce it. Reading ahead with `MADV_WILLNEED` saved 3 s cold
+    but cost 1.5 s warm, and `MADV_SEQUENTIAL` was slower, so neither is used.
+  - Next, if wanted: text encoding (15 s), then Dense (PyTorch's bf16 kernel
+    is about twice as fast), then splitting q, k and v without copies.
