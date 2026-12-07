@@ -611,6 +611,27 @@ autograd node by finite differences, as in Phase 1.
   (Phase 6's optional item); LoRA adapters on Dense; gradients through
   streamed frozen weights (`BackpropDjdx` already takes 16-bit `w`);
   activation checkpointing.
+- **Cooperative matrices in WGSL.** Rust wgpu has an experimental extension
+  for them, which go-wgpu (a port of it) could follow:
+  <https://wgpu.rs/doc/wgpu/documentation/extensions/cooperative_matrices/index.html>.
+  It adds `Features::EXPERIMENTAL_COOPERATIVE_MATRIX`,
+  `Adapter::cooperative_matrix_properties()`, and in WGSL
+  `enable wgpu_cooperative_matrix;`, `coop_mat16x16<f16, A>`,
+  `coopLoad`/`coopLoadT`, `coopStore`/`coopStoreT` and `coopMultiplyAdd`.
+  - **Not in Go yet** (checked 2026-12-07: gogpu/wgpu 01d4dfa, gogpu/naga
+    613f05f, v0.22.7). naga accepts the `enable` line, but `coop_mat*` types
+    don't parse; it tracks the gap as `PARITY-UPSTREAM-001`. wgpu has only the
+    generated Vulkan bindings: no feature flag, no properties query, and it
+    doesn't enable the Vulkan extension. Our fork's `cooperative-matrix`
+    branch does that last part, for SPIR-V shaders.
+  - **Types.** The Rust page only shows f16 and f32 matrices, and loads whose
+    buffer has the matrix's element type. Our prototype loads fp8 or bf16
+    weights and f32 activations, and converts them to bf16 in the shader. A
+    WGSL version would need bf16/fp8 additions, or f16 weights and
+    activations (f16 overflows above 65504, so check Flux's activations).
+  - **Porting it** means naga's parser, IR, validator and SPIR-V writer, plus
+    wgpu's feature flag and properties query. naga already has Rust's test
+    shaders and expected IR for it.
 
 # Decisions, issues, and log
 
