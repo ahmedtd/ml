@@ -56,6 +56,11 @@ type Accelerator interface {
 	// Free releases t's memory.  t must not be used afterward.
 	Free(t Tensor)
 
+	// Reshape gives t's storage, contents and dtype a new shape with the
+	// same number of elements, without copying.  It takes ownership: t must
+	// not be used afterward, and the result is freed instead.
+	Reshape(t Tensor, shape ...int) (Tensor, error)
+
 	// Upload16 copies src, raw 16-bit values in dst's format (as stored in
 	// an F16 or BF16 safetensors file), into dst, a 16-bit tensor with
 	// len(src) elements.  src may be reused as soon as Upload16 returns.

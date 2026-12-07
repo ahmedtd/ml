@@ -373,6 +373,27 @@ func (acc *Accelerator) Free(t tensor.Tensor) {
 	gt.b = nil
 }
 
+// Reshape gives t's buffer a new shape, without copying.
+func (acc *Accelerator) Reshape(t tensor.Tensor, shape ...int) (tensor.Tensor, error) {
+	b, err := acc.anyBuffer("t", t)
+	if err != nil {
+		return nil, err
+	}
+	if err := tensor.CheckValidShape(shape); err != nil {
+		return nil, err
+	}
+	gt := t.(*gpuTensor)
+	if tensor.Size(shape) != tensor.Size(gt.shape) {
+		return nil, fmt.Errorf("can't reshape %v to %v: they have different sizes", gt.shape, shape)
+	}
+	// Cached bind groups stay valid: their keys include the shape-derived
+	// parameters.
+	out := &gpuTensor{acc: acc, shape: slices.Clone(shape), dtype: gt.dtype, b: b}
+	gt.b = nil
+	acc.tensors[b.id] = out
+	return out, nil
+}
+
 // Upload copies src into dst.
 func (acc *Accelerator) Upload(dst tensor.Tensor, src *array.AF32) error {
 	d, err := acc.buffer("dst", dst)

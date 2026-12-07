@@ -4,6 +4,7 @@ package simdops
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/tensor"
@@ -117,6 +118,25 @@ func (Accelerator) Free(t tensor.Tensor) {
 	if ct, ok := t.(*cpuTensor); ok {
 		ct.a, ct.h = nil, nil
 	}
+}
+
+func (Accelerator) Reshape(t tensor.Tensor, shape ...int) (tensor.Tensor, error) {
+	ct, err := live("t", t)
+	if err != nil {
+		return nil, err
+	}
+	if err := tensor.CheckValidShape(shape); err != nil {
+		return nil, err
+	}
+	if tensor.Size(shape) != tensor.Size(ct.shape) {
+		return nil, fmt.Errorf("can't reshape %v to %v: they have different sizes", ct.shape, shape)
+	}
+	out := &cpuTensor{shape: slices.Clone(shape), dtype: ct.dtype, h: ct.h}
+	if ct.a != nil {
+		out.a = &array.AF32{V: ct.a.V, Shape: out.shape}
+	}
+	ct.a, ct.h = nil, nil
+	return out, nil
 }
 
 func (Accelerator) Upload16(dst tensor.Tensor, src []uint16) error {
