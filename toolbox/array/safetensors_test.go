@@ -346,3 +346,27 @@ func TestRealTextEncoders(t *testing.T) {
 		})
 	}
 }
+
+func TestMapSafeTensors(t *testing.T) {
+	m, err := MapSafeTensors("testdata/mixed_dtypes.safetensors")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	for _, name := range []string{"f16_2d", "bf16"} {
+		view, vdtype, err := m.View16(name)
+		if err != nil {
+			t.Fatalf("View16(%s): %v", name, err)
+		}
+		bits, dtype, err := m.Read16(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if vdtype != dtype || !slices.Equal(view, bits) {
+			t.Errorf("View16(%s) = %v %v, Read16 gives %v %v", name, vdtype, view, dtype, bits)
+		}
+	}
+	if _, _, err := m.View16("f32_4d"); err == nil {
+		t.Error("View16(f32_4d) succeeded")
+	}
+}
