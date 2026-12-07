@@ -173,13 +173,39 @@ func testDiT(t *testing.T, checkpoint, goldenFile string, bf16 bool) {
 	}
 	golden.CompareArray(t, ref, "out", batched(latent), 0, outTolerance)
 
-	// A second pass reuses everything, so it's the steady-state time.
-	start = time.Now()
+	// The second pass keeps blocks on the GPU, if it can tell how many fit,
+	// and the third uses them.
 	d.Trace = nil
-	if _, err := d.Forward(img, 16, 16, txt, vec, timestep, guidance); err != nil {
+	for _, pass := range []string{"second", "third"} {
+		start = time.Now()
+		again, err := d.Forward(img, 16, 16, txt, vec, timestep, guidance)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s forward pass took %v, with %d of %d blocks on the GPU", pass, time.Since(start), len(d.kept), Dev.Depth+Dev.DepthSingle)
+		if !slices.Equal(again.V, out.V) {
+			t.Errorf("the %s pass's output differs from the first's", pass)
+		}
+	}
+	if _, ok := acc.AvailableMemory(); ok && len(d.kept) == 0 {
+		t.Error("no blocks were kept on the GPU")
+	}
+
+	// Another size starts over.
+	small, err := Pack(array.MakeAF32(16, 16, 16), 2)
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("second forward pass took %v", time.Since(start))
+	if _, err := d.Forward(small, 8, 8, txt, vec, timestep, guidance); err != nil {
+		t.Fatal(err)
+	}
+	again, err := d.Forward(img, 16, 16, txt, vec, timestep, guidance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(again.V, out.V) {
+		t.Error("the output differs after a pass at another size")
+	}
 }
 
 // TestCheckTensors checks which checkpoints LoadDiT accepts, on made-up

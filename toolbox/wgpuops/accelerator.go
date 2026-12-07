@@ -297,6 +297,18 @@ func (acc *Accelerator) AdapterInfo() gputypes.AdapterInfo {
 	return acc.adapter.Info()
 }
 
+// AvailableMemory estimates how many more bytes of GPU memory can be
+// allocated, allowing for other programs' use.  ok is false if that's unknown:
+// it needs a wgpu with Adapter.AvailableDeviceMemory, which no release of
+// gogpu/wgpu has yet.
+func (acc *Accelerator) AvailableMemory() (bytes uint64, ok bool) {
+	a, ok := any(acc.adapter).(interface{ AvailableDeviceMemory() (uint64, bool) })
+	if !ok {
+		return 0, false
+	}
+	return a.AvailableDeviceMemory()
+}
+
 // Close releases all GPU resources held by the Accelerator, including all of
 // its tensors.
 func (acc *Accelerator) Close() {

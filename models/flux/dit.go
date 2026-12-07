@@ -70,9 +70,12 @@ const (
 // DiT is a Flux transformer whose weights stay in a memory-mapped
 // checkpoint on the host. The embedders and final layer are uploaded once;
 // the blocks' weights are streamed to the accelerator, one block at a time,
-// on every forward pass, so the accelerator holds only one block of each
-// kind. Flux-dev's 23.8 GB of BF16 weights don't fit on a 16 GB GPU, and
-// its 11.9 GB in fp8 barely would.
+// on every forward pass. Flux-dev's 23.8 GB of BF16 weights don't fit on a
+// 16 GB GPU, and its 11.9 GB in fp8 barely do.
+//
+// From the second pass at a given size, when everything else has been
+// allocated, as many blocks as fit are kept on the accelerator instead of
+// being streamed again (if it can tell how much memory is available).
 type DiT struct {
 	Config DiTConfig
 
@@ -91,7 +94,15 @@ type DiT struct {
 	resident map[string]*autograd.Value // embedder and final layer weights
 	double   map[string]*autograd.Value // one double block's weights, by suffix
 	single   map[string]*autograd.Value // one single block's weights, by suffix
-	ones     *autograd.Value            // (Hidden) ones, for modulation's 1 + scale
+
+	// streamed are the block leaves' own tensors, which blocks are streamed
+	// into. kept are the weights of the blocks that stay on acc, by block
+	// prefix and suffix; a leaf's Y is set to them when that block runs.
+	streamed map[*autograd.Value]tensor.Tensor
+	kept     map[string]map[string]tensor.Tensor
+	keep     bool // whether to keep more blocks: a whole pass has run with the latest graphs
+
+	ones *autograd.Value // (Hidden) ones, for modulation's 1 + scale
 
 	graphs map[[2]int]*ditGraphs // by (image tokens, text tokens)
 }
@@ -114,6 +125,8 @@ func LoadDiT(acc toolbox.Accelerator, path string, cfg DiTConfig) (*DiT, error) 
 		resident: map[string]*autograd.Value{},
 		double:   map[string]*autograd.Value{},
 		single:   map[string]*autograd.Value{},
+		streamed: map[*autograd.Value]tensor.Tensor{},
+		kept:     map[string]map[string]tensor.Tensor{},
 		graphs:   map[[2]int]*ditGraphs{},
 	}
 	if err := d.checkTensors(); err != nil {
@@ -193,6 +206,7 @@ func (d *DiT) checkTensors() error {
 
 // Close releases the accelerator memory and unmaps the checkpoint.
 func (d *DiT) Close() {
+	d.freeKept()
 	var roots []*autograd.Value
 	for _, g := range d.graphs {
 		roots = append(roots, g.roots()...)
@@ -246,9 +260,111 @@ func dtypeOf(safetensorsDType string) tensor.DType {
 	return tensor.F16
 }
 
-// loadBlock uploads the block's weights, the tensors named prefix+suffix,
-// into leaves.
+// minAvailable is how much accelerator memory to leave for other programs
+// when keeping blocks.
+const minAvailable = 1 << 30
+
+// canKeep reports whether there's room to keep another block, with the given
+// leaves.
+func (d *DiT) canKeep(leaves map[string]*autograd.Value) bool {
+	m, ok := d.acc.(interface{ AvailableMemory() (uint64, bool) })
+	if !ok || !d.keep {
+		return false
+	}
+	available, ok := m.AvailableMemory()
+	size := uint64(minAvailable)
+	for _, v := range leaves {
+		n := uint64(tensor.Size(v.Shape))
+		switch {
+		case v.Init8 != nil:
+			size += n
+		case v.Init16Type.Is16():
+			size += 2 * n
+		default:
+			size += 4 * n
+		}
+	}
+	return ok && available >= size
+}
+
+// freeKept frees the blocks that were kept on the accelerator.
+func (d *DiT) freeKept() {
+	for v, t := range d.streamed {
+		v.Y = t
+	}
+	for _, ts := range d.kept {
+		for _, t := range ts {
+			d.acc.Free(t)
+		}
+	}
+	clear(d.kept)
+}
+
+// loadBlock sets leaves to the block's weights, the tensors named
+// prefix+suffix: it uploads them, unless they were kept on the accelerator.
 func (d *DiT) loadBlock(leaves map[string]*autograd.Value, prefix string) error {
+	if ts, ok := d.kept[prefix]; ok {
+		for suffix, v := range leaves {
+			v.Y = ts[suffix]
+		}
+		return nil
+	}
+	for _, v := range leaves {
+		v.Y = d.streamed[v]
+	}
+	if !d.canKeep(leaves) {
+		if err := d.uploadBlock(leaves, prefix); err != nil {
+			return err
+		}
+		for _, v := range leaves {
+			d.streamed[v] = v.Y
+		}
+		return nil
+	}
+	ts, err := d.allocBlock(leaves)
+	if err != nil {
+		// There's less room than it seemed, so stream the rest of this pass.
+		d.keep = false
+		return d.uploadBlock(leaves, prefix)
+	}
+	for suffix, v := range leaves {
+		v.Y = ts[suffix]
+	}
+	d.kept[prefix] = ts
+	if err := d.uploadBlock(leaves, prefix); err != nil {
+		d.freeKept() // the block is incomplete
+		return err
+	}
+	return nil
+}
+
+// allocBlock allocates another set of tensors for leaves, by suffix.
+func (d *DiT) allocBlock(leaves map[string]*autograd.Value) (map[string]tensor.Tensor, error) {
+	ts := map[string]tensor.Tensor{}
+	for suffix, v := range leaves {
+		var t tensor.Tensor
+		var err error
+		switch dtype := v.Y.DType(); {
+		case dtype == tensor.F8E4M3:
+			t, err = d.acc.Alloc8(v.Shape...)
+		case dtype.Is16():
+			t, err = d.acc.Alloc16(dtype, v.Shape...)
+		default:
+			t, err = d.acc.Alloc(v.Shape...)
+		}
+		if err != nil {
+			for _, t := range ts {
+				d.acc.Free(t)
+			}
+			return nil, err
+		}
+		ts[suffix] = t
+	}
+	return ts, nil
+}
+
+// uploadBlock uploads the tensors named prefix+suffix into leaves.
+func (d *DiT) uploadBlock(leaves map[string]*autograd.Value, prefix string) error {
 	for suffix, v := range leaves {
 		name := d.prefix + prefix + suffix
 		if v.Init8 != nil {
@@ -316,6 +432,9 @@ func (d *DiT) graphsFor(ti, tt int) *ditGraphs {
 	if g, ok := d.graphs[key]; ok {
 		return g
 	}
+	// The new graphs' tensors need room.
+	d.freeKept()
+	d.keep = false
 	c := d.Config
 	g := &ditGraphs{
 		ti: ti, tt: tt,
@@ -582,6 +701,7 @@ func (d *DiT) Forward(img *array.AF32, h, w int, txt, y *array.AF32, timestep, g
 	if err := g.fOut.Get(out); err != nil {
 		return nil, err
 	}
+	d.keep = true
 	return out, nil
 }
 
