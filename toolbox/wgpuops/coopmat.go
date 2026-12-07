@@ -35,10 +35,10 @@ var spirvFS embed.FS
 
 // coopTileSize is the edge length of the output tile computed by each
 // workgroup of the cooperative matrix kernels.
-const coopTileSize = 64
+const coopTileSize = 128
 
 // coopMinRows is the fewest rows of output for which the cooperative matrix
-// kernels are used.  A workgroup computes 64 rows even if there are fewer,
+// kernels are used.  A workgroup computes 128 rows even if there are fewer,
 // so for very few rows the WGSL kernels do less work.
 const coopMinRows = 16
 
@@ -83,13 +83,17 @@ fn bf16(v: f32) -> u32 {
 }
 `
 
+// coopFeatures are the features that the cooperative matrix kernels' SPIR-V
+// capabilities need.
+const coopFeatures = gputypes.Features(gputypes.FeatureShaderF16 | gputypes.FeatureSubgroupOperations | gputypes.FeatureSubgroupBarrier)
+
 // coopSupported reports whether adapter can run the cooperative matrix
 // kernels.
 func coopSupported(adapter *wgpu.Adapter) bool {
-	// The kernels' workgroups are single subgroups of 32 invocations, the
-	// only size NVIDIA has.  Other vendors' sizes vary, and are untested.
+	// The kernels' workgroups are 4 subgroups of 32 invocations, the only size
+	// NVIDIA has.  Other vendors' sizes vary, and are untested.
 	const nvidia = 0x10de
-	if adapter.Info().VendorID != nvidia || !adapter.Features().Contains(gputypes.FeatureShaderF16) {
+	if adapter.Info().VendorID != nvidia || !adapter.Features().ContainsAll(coopFeatures) {
 		return false
 	}
 	a, ok := any(adapter).(interface {

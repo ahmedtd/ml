@@ -15,7 +15,7 @@ import (
 var maxScores = 1 << 26
 
 // softmaxBF16WGSL is softmaxWGSL with y in bfloat16.  Each of y's rows starts
-// on a whole word, so if n is odd, there's a 0 after each.
+// on a multiple of 8 elements, so that the products can load 16-byte vectors.
 var softmaxBF16WGSL = bf16WGSL + rowKernelWGSL(
 	[]string{"read> x: array<f32>", "read_write> y: array<u32>"},
 	`        var m = -3.4028234e38;
@@ -29,13 +29,14 @@ var softmaxBF16WGSL = bf16WGSL + rowKernelWGSL(
         }
         let inv = 1.0 / reduceSum(s, lid);
         let words = (n + 1u) / 2u;
+        let yBase = r * ((n + 7u) / 8u * 4u);
         for (var i = lid; i < words; i = i + 256u) {
             let j = base + 2u * i;
             var hi = 0u;
             if (2u * i + 1u < n) {
                 hi = bf16(exp(x[j + 1u] - m) * inv);
             }
-            y[r * words + i] = bf16(exp(x[j] - m) * inv) | (hi << 16u);
+            y[yBase + i] = bf16(exp(x[j] - m) * inv) | (hi << 16u);
         }`)
 
 // Attention computes scaled dot-product attention, a chunk of queries at a
@@ -69,7 +70,7 @@ func (acc *Accelerator) Attention(q, k, v, y tensor.Tensor, scale float32) error
 	probStride, probWords := g.Tk, g.Tk // per row
 	if coop {
 		tile, softmax = coopTileSize, acc.coop.softmax
-		probWords = ceilDiv(g.Tk, 2)
+		probWords = 4 * ceilDiv(g.Tk, 8)
 		probStride = 2 * probWords
 		for i, o := range []struct {
 			name string

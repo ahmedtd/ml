@@ -199,8 +199,7 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	}
 	coop := coopSupported(acc.adapter)
 	if coop {
-		// The compiled kernels declare SPIR-V's Float16 capability.
-		desc.RequiredFeatures = gputypes.Features(gputypes.FeatureShaderF16)
+		desc.RequiredFeatures = coopFeatures
 	}
 	acc.device, err = acc.adapter.RequestDevice(desc)
 	if err != nil {

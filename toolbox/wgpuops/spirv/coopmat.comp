@@ -15,19 +15,36 @@
 //	BIAS    there's a bias (and no scale or batches); otherwise there's a
 //	        scale, and the matrices are stacked in batches
 //
-// Each workgroup is one subgroup of 32 invocations, and computes a 64x64 tile
-// of y as 4x4 blocks of 16x16.
+// Each workgroup computes a 128x128 tile of y. It's 2x2 subgroups of 32
+// invocations, which each compute a 64x64 quarter, as 4x4 blocks of 16x16.
+// (More blocks would need too many registers.)
+//
+// These products are limited by how fast a and b can be loaded: the
+// multiplications take little time. So for each step along k, the workgroup
+// first copies the parts of a and b that it needs to shared memory, where two
+// subgroups use each of them. On an RTX 5080 that's about 1.6 times as fast
+// as each subgroup loading its own.
 
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_bfloat16 : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 32) in;
+const uint S = 16;     // block size
+const uint BLOCKS = 4; // blocks per subgroup, along each axis
+const uint SUBS = 2;   // subgroups per workgroup, along each axis
+const uint TILE = S * BLOCKS * SUBS;
 
-layout(binding = 0) readonly buffer ABuf { bfloat16_t a[]; };
-layout(binding = 1) readonly buffer BBuf { bfloat16_t b[]; };
+layout(local_size_x = 128) in;
+
+// a and b are bfloat16, but are only copied here, as 16-byte vectors if
+// possible.
+layout(binding = 0) readonly buffer ABuf { uint16_t a[]; };
+layout(binding = 0) readonly buffer AVecBuf { uvec4 aVec[]; };
+layout(binding = 1) readonly buffer BBuf { uint16_t b[]; };
+layout(binding = 1) readonly buffer BVecBuf { uvec4 bVec[]; };
 #ifdef BIAS
 layout(binding = 2) readonly buffer BiasBuf { float bias[]; };
 layout(binding = 3) writeonly buffer YBuf { float y[]; };
@@ -46,9 +63,6 @@ layout(binding = 3) uniform Params {
 };
 #endif
 
-const uint S = 16;     // block size
-const uint BLOCKS = 4; // blocks per tile, along each axis
-
 #define MAT(T, use) coopmat<T, gl_ScopeSubgroup, S, S, use>
 #define MatA MAT(bfloat16_t, gl_MatrixUseA)
 #define MatB MAT(bfloat16_t, gl_MatrixUseB)
@@ -57,87 +71,62 @@ const uint BLOCKS = 4; // blocks per tile, along each axis
 const int ROWS = gl_CooperativeMatrixLayoutRowMajor;
 const int COLS = gl_CooperativeMatrixLayoutColumnMajor;
 
-// A block that's partly outside its matrix goes through these, row-major:
-// cooperative matrix loads and stores aren't bounds-checked.
-shared bfloat16_t inStage[S * S];
-shared float outStage[S * S];
+// VEC is how many elements a vector holds.
+const uint VEC = 8;
 
-uint aBase, bBase, yBase;
+// aSlab holds a[i0.., k..], (TILE, S), and bSlab b[k.., j0..], which is
+// (TILE, S) if TRANSB and (S, TILE) if not. They're 0 outside the matrices.
+shared uvec4 aSlab[TILE * S / VEC];
+shared uvec4 bSlab[TILE * S / VEC];
 
-// FOR_STAGE runs its body for every (r, c) of a stage, spread over the
-// workgroup.
-#define FOR_STAGE for (uint e = gl_LocalInvocationID.x, r = e / S, c = e % S; e < S * S; e += 32, r = e / S, c = e % S)
+// A block of y that's partly outside it goes through its subgroup's part of
+// this, since cooperative matrix stores aren't bounds-checked.
+shared float stage[SUBS * SUBS * S * S];
 
-uint bIndex(uint k, uint j) {
-#ifdef TRANSB
-    return bBase + j * K + k;
-#else
-    return bBase + k * N + j;
-#endif
-}
+// FOR_STAGE runs its body for every (r, c) of a subgroup's stage, at e, spread
+// over the subgroup.
+#define FOR_STAGE for (uint n = gl_SubgroupInvocationID, r = n / S, c = n % S, e = stageBase + n; n < S * S; n += 32, r = n / S, c = n % S, e = stageBase + n)
 
-MatA loadA(uint i, uint k) {
-    MatA m;
-    coopMatLoad(m, a, aBase + i * aStride + k, aStride, ROWS);
-    return m;
-}
-
-MatA loadAEdge(uint i, uint k) {
-    if (i + S <= M && k + S <= K) {
-        return loadA(i, k);
+// COPY_SLAB copies a slab of (rows, cols) elements, in vectors, spread over
+// the workgroup. The slab starts at (row0, col0) of a matrix (mRows, mCols),
+// which is stored in buf from base, with the given stride.
+//
+// The check for a slab that's inside the matrix, and aligned, is outside the
+// loop: checking each vector takes a fifth of the whole kernel's time.
+#define COPY_SLAB(slab, buf, bufVec, base, stride, row0, col0, rows, cols, mRows, mCols) { \
+        const uint at0 = (base) + (row0) * (stride) + (col0); \
+        const uint perRow = (cols) / VEC; \
+        if ((row0) + (rows) <= (mRows) && (col0) + (cols) <= (mCols) && at0 % VEC == 0 && (stride) % VEC == 0) { \
+            for (uint n = gl_LocalInvocationID.x; n < (rows) * perRow; n += gl_WorkGroupSize.x) { \
+                slab[n] = bufVec[at0 / VEC + n / perRow * ((stride) / VEC) + n % perRow]; \
+            } \
+        } else { \
+            for (uint n = gl_LocalInvocationID.x; n < (rows) * perRow; n += gl_WorkGroupSize.x) { \
+                const uint row = n / perRow, col = n % perRow * VEC; \
+                uvec4 v = uvec4(0); \
+                for (uint x = 0; x < VEC && (row0) + row < (mRows) && (col0) + col + x < (mCols); x++) { \
+                    v[x / 2] |= uint(buf[at0 + row * (stride) + col + x]) << (16 * (x % 2)); \
+                } \
+                slab[n] = v; \
+            } \
+        } \
     }
-    barrier();
-    FOR_STAGE {
-        inStage[e] = bfloat16_t(0.0);
-        if (i + r < M && k + c < K) {
-            inStage[e] = a[aBase + (i + r) * aStride + k + c];
-        }
-    }
-    barrier();
-    MatA m;
-    coopMatLoad(m, inStage, 0, S, ROWS);
-    return m;
-}
-
-MatB loadB(uint k, uint j) {
-    MatB m;
-#ifdef TRANSB
-    coopMatLoad(m, b, bIndex(k, j), K, COLS);
-#else
-    coopMatLoad(m, b, bIndex(k, j), N, ROWS);
-#endif
-    return m;
-}
-
-MatB loadBEdge(uint k, uint j) {
-    if (k + S <= K && j + S <= N) {
-        return loadB(k, j);
-    }
-    barrier();
-    FOR_STAGE {
-        inStage[e] = bfloat16_t(0.0);
-        if (k + r < K && j + c < N) {
-            inStage[e] = b[bIndex(k + r, j + c)];
-        }
-    }
-    barrier();
-    MatB m;
-    coopMatLoad(m, inStage, 0, S, ROWS);
-    return m;
-}
 
 void main() {
 #ifdef BIAS
     // See "Large grids" in shaders.go.
     const uint ty = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
-    aBase = bBase = yBase = 0;
+    const uint aBase = 0, bBase = 0, yBase = 0;
 #else
     const uint ty = gl_WorkGroupID.y;
-    aBase = aStart + gl_WorkGroupID.z * aBatch;
-    bBase = gl_WorkGroupID.z * K * N;
-    yBase = yStart + gl_WorkGroupID.z * yBatch;
+    const uint aBase = aStart + gl_WorkGroupID.z * aBatch;
+    const uint bBase = gl_WorkGroupID.z * K * N;
+    const uint yBase = yStart + gl_WorkGroupID.z * yBatch;
 #endif
-    const uint i0 = ty * S * BLOCKS, j0 = gl_WorkGroupID.x * S * BLOCKS;
+    // The workgroup's tile of y, and the subgroup's quarter within it.
+    const uint i0 = ty * TILE, j0 = gl_WorkGroupID.x * TILE;
+    const uint iSub = gl_SubgroupID / SUBS * S * BLOCKS, jSub = gl_SubgroupID % SUBS * S * BLOCKS;
+    const uint stageBase = gl_SubgroupID * S * S;
     if (i0 >= M) {
         return;
     }
@@ -146,42 +135,49 @@ void main() {
     [[unroll]] for (uint q = 0; q < BLOCKS; q++) {
         MatY init = MatY(0.0);
 #ifdef BIAS
-        const uint j = j0 + q * S;
-        barrier();
+        const uint j = j0 + jSub + q * S;
+        subgroupBarrier();
         FOR_STAGE {
-            outStage[e] = j + c < N ? bias[j + c] : 0.0;
+            stage[e] = j + c < N ? bias[j + c] : 0.0;
         }
-        barrier();
-        coopMatLoad(init, outStage, 0, S, ROWS);
+        subgroupBarrier();
+        coopMatLoad(init, stage, stageBase, S, ROWS);
 #endif
         [[unroll]] for (uint p = 0; p < BLOCKS; p++) {
             acc[p][q] = init;
         }
     }
 
-#define STEP(LOAD_A, LOAD_B) { \
-        MatA ma[BLOCKS]; \
-        [[unroll]] for (uint p = 0; p < BLOCKS; p++) { \
-            ma[p] = LOAD_A(i0 + p * S, k); \
-        } \
-        [[unroll]] for (uint q = 0; q < BLOCKS; q++) { \
-            const MatB mb = LOAD_B(k, j0 + q * S); \
-            [[unroll]] for (uint p = 0; p < BLOCKS; p++) { \
-                acc[p][q] = coopMatMulAdd(ma[p], mb, acc[p][q]); \
-            } \
-        } \
-    }
+    for (uint k = 0; k < K; k += S) {
+        barrier();
+        COPY_SLAB(aSlab, a, aVec, aBase, aStride, i0, k, TILE, S, M, K)
+#ifdef TRANSB
+        COPY_SLAB(bSlab, b, bVec, bBase, K, j0, k, TILE, S, N, K)
+#else
+        COPY_SLAB(bSlab, b, bVec, bBase, N, k, j0, S, TILE, K, N)
+#endif
+        barrier();
 
-    uint k = 0;
-    const bool whole = i0 + S * BLOCKS <= M && j0 + S * BLOCKS <= N;
-    if (whole) {
-        for (; k + S <= K; k += S) STEP(loadA, loadB)
+        MatA ma[BLOCKS];
+        [[unroll]] for (uint p = 0; p < BLOCKS; p++) {
+            coopMatLoad(ma[p], aSlab, (iSub + p * S) * S / VEC, S / VEC, ROWS);
+        }
+        [[unroll]] for (uint q = 0; q < BLOCKS; q++) {
+            MatB mb;
+#ifdef TRANSB
+            coopMatLoad(mb, bSlab, (jSub + q * S) * S / VEC, S / VEC, COLS);
+#else
+            coopMatLoad(mb, bSlab, (jSub + q * S) / VEC, TILE / VEC, ROWS);
+#endif
+            [[unroll]] for (uint p = 0; p < BLOCKS; p++) {
+                acc[p][q] = coopMatMulAdd(ma[p], mb, acc[p][q]);
+            }
+        }
     }
-    for (; k < K; k += S) STEP(loadAEdge, loadBEdge)
 
     [[unroll]] for (uint p = 0; p < BLOCKS; p++) {
         [[unroll]] for (uint q = 0; q < BLOCKS; q++) {
-            const uint i = i0 + p * S, j = j0 + q * S;
+            const uint i = i0 + iSub + p * S, j = j0 + jSub + q * S;
 #ifdef BIAS
             const MatY m = acc[p][q];
 #else
@@ -190,15 +186,15 @@ void main() {
             if (i + S <= M && j + S <= N) {
                 coopMatStore(m, y, yBase + i * N + j, N, ROWS);
             } else if (i < M && j < N) {
-                barrier();
-                coopMatStore(m, outStage, 0, S, ROWS);
-                barrier();
+                subgroupBarrier();
+                coopMatStore(m, stage, stageBase, S, ROWS);
+                subgroupBarrier();
                 FOR_STAGE {
                     if (i + r < M && j + c < N) {
-                        y[yBase + (i + r) * N + j + c] = outStage[e];
+                        y[yBase + (i + r) * N + j + c] = stage[e];
                     }
                 }
-                barrier();
+                subgroupBarrier();
             }
         }
     }
