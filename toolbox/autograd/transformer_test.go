@@ -119,6 +119,10 @@ func TestTransformerOpGradients(t *testing.T) {
 			cos, sin := RopeAngles(angles, 3, 2)
 			return graph{Rope(x, cos, sin), map[string]*Value{"x": x}}
 		},
+		"HeadAttention chunked": func(r *rand.Rand) graph {
+			q, k, v := randParam(r, 1, 2, 5, 4), randParam(r, 1, 2, 3, 4), randParam(r, 1, 2, 3, 4)
+			return graph{HeadAttention(q, k, v, 0.5, 2), map[string]*Value{"q": q, "k": k, "v": v}}
+		},
 		"Permute": func(r *rand.Rand) graph {
 			x := randParam(r, 2, 3, 4)
 			// Mul by a fixed tensor so the loss isn't symmetric in positions.

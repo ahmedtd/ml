@@ -65,3 +65,43 @@ func CausalMask(t int) *Value {
 	}
 	return Concrete(m)
 }
+
+// HeadAttention is unmasked scaled dot-product attention on queries, keys,
+// and values already split into heads:
+//
+//	softmax(scale * Q Kᵀ) V
+//   - q: (B, H, Tq, Dh)
+//   - k, v: (B, H, Tk, Dh)
+//
+// Result has shape (B, H, Tq, Dh).
+//
+// The queries are processed in chunks of at most chunk rows (all of them if
+// chunk is 0), so that the scores of one chunk, (B, H, chunk, Tk), are all
+// that exist at once when the graph is run with Infer.  Flux's attention
+// over 4608 tokens would otherwise need 2 GB for its scores.
+func HeadAttention(q, k, v *Value, scale float32, chunk int) *Value {
+	if len(q.Shape) != 4 || len(k.Shape) != 4 || len(v.Shape) != 4 {
+		panic(fmt.Sprintf("HeadAttention: q, k, v must be rank 4 (B, H, T, Dh), got %v, %v, %v", q.Shape, k.Shape, v.Shape))
+	}
+	B, H, Tq, Dh := q.Shape[0], q.Shape[1], q.Shape[2], q.Shape[3]
+	Tk := k.Shape[2]
+	if k.Shape[0] != B || k.Shape[1] != H || k.Shape[3] != Dh || v.Shape[0] != B || v.Shape[1] != H || v.Shape[2] != Tk || v.Shape[3] != Dh {
+		panic(fmt.Sprintf("HeadAttention: inconsistent shapes q %v, k %v, v %v", q.Shape, k.Shape, v.Shape))
+	}
+	if chunk <= 0 || chunk >= Tq {
+		chunk = Tq
+	}
+	var outs []*Value
+	for start := 0; start < Tq; start += chunk {
+		qc := q
+		if chunk < Tq {
+			qc = Slice(q, 2, start, min(chunk, Tq-start))
+		}
+		scores := MatMul(qc, k, matmul.Params{TransB: true, Scale: scale})
+		outs = append(outs, MatMul(Softmax(scores), v, matmul.Params{}))
+	}
+	if len(outs) == 1 {
+		return outs[0]
+	}
+	return Concat(2, outs...)
+}

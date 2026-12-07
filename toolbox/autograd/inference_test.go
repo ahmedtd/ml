@@ -325,3 +325,68 @@ func TestInferrerReusesTensors(t *testing.T) {
 		})
 	}
 }
+
+// TestHeadAttentionMatchesAttention checks HeadAttention, chunked or not,
+// against Attention without a mask.
+func TestHeadAttentionMatchesAttention(t *testing.T) {
+	for name, acc := range testAccelerators(t) {
+		t.Run(name, func(t *testing.T) {
+			r := rand.New(rand.NewSource(4))
+			const B, H, Tq, Tk, Dh = 2, 3, 7, 5, 4
+			q, k, v := randParam(r, B, Tq, H*Dh), randParam(r, B, Tk, H*Dh), randParam(r, B, Tk, H*Dh)
+			want := Attention(q, k, v, H, 0.3, nil)
+			heads := func(x *Value, t int) *Value { return Permute(Reshape(x, B, t, H, Dh), 0, 2, 1, 3) }
+			for _, chunk := range []int{0, 1, 3, 7, 100} {
+				got := Reshape(Permute(HeadAttention(heads(q, Tq), heads(k, Tk), heads(v, Tk), 0.3, chunk), 0, 2, 1, 3), B, Tq, H*Dh)
+				roots := []*Value{want, got}
+				if err := Infer(acc, roots); err != nil {
+					t.Fatal(err)
+				}
+				w, g := get(t, want).V, get(t, got).V
+				for i := range w {
+					if math.Abs(float64(g[i]-w[i])) > 1e-6 {
+						t.Fatalf("chunk %d: out[%d] = %v, Attention gives %v", chunk, i, g[i], w[i])
+					}
+				}
+				Free(roots)
+			}
+		})
+	}
+}
+
+// sizeAcc totals the elements of the tensors allocated on it.
+type sizeAcc struct {
+	toolbox.Accelerator
+	elements int
+}
+
+func (c *sizeAcc) Alloc(shape ...int) (toolbox.Tensor, error) {
+	c.elements += tensor.Size(shape)
+	return c.Accelerator.Alloc(shape...)
+}
+
+// TestHeadAttentionChunksSaveMemory checks that Infer runs a chunked
+// HeadAttention one chunk at a time, so that only one chunk's scores are
+// allocated.
+func TestHeadAttentionChunksSaveMemory(t *testing.T) {
+	const B, H, T, Dh = 1, 2, 64, 4
+	allocated := func(chunk int) int {
+		r := rand.New(rand.NewSource(5))
+		q, k, v := randParam(r, B, H, T, Dh), randParam(r, B, H, T, Dh), randParam(r, B, H, T, Dh)
+		out := HeadAttention(q, k, v, 0.5, chunk)
+		roots := []*Value{out}
+		defer Free(roots)
+		acc := &sizeAcc{Accelerator: simdops.Accelerator{}}
+		if err := Infer(acc, roots); err != nil {
+			t.Fatal(err)
+		}
+		return acc.elements
+	}
+	whole, chunked := allocated(0), allocated(8)
+	t.Logf("allocated %d elements unchunked, %d in chunks of 8", whole, chunked)
+	// Unchunked, the scores and their softmax are 2 * B*H*T*T elements; in
+	// chunks, an eighth of that, plus the slices and concatenated output.
+	if scores := 2 * B * H * T * T; chunked > whole-scores*3/4 {
+		t.Errorf("chunked attention allocated %d elements, unchunked %d: chunks don't seem to be recycled", chunked, whole)
+	}
+}
