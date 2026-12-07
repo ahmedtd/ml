@@ -2,6 +2,7 @@ package autograd
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/matmul"
@@ -104,4 +105,19 @@ func HeadAttention(q, k, v *Value, scale float32, chunk int) *Value {
 		return outs[0]
 	}
 	return Concat(2, outs...)
+}
+
+// FusedAttention is HeadAttention as a single operation, which is faster and
+// needs less memory.  It's only for inference: Backpropagate fails if
+// gradients are needed through it.
+func FusedAttention(q, k, v *Value, scale float32) *Value {
+	if _, err := matmul.NewAttentionGeometry(q.Shape, k.Shape, v.Shape, q.Shape); err != nil {
+		panic(fmt.Sprintf("FusedAttention: %v", err))
+	}
+	return &Value{
+		Op:    OpAttention,
+		X:     []*Value{q, k, v},
+		Shape: slices.Clone(q.Shape),
+		Scale: scale,
+	}
 }

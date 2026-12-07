@@ -159,6 +159,12 @@ struct Params {
     // Bit 0: TransA, bit 1: TransB, bit 2: Accumulate.
     flags: u32,
     scale: f32,
+    // Elements between a's batches, and before its first one; then the same
+    // for y.
+    aBatch: u32,
+    aStart: u32,
+    yBatch: u32,
+    yStart: u32,
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
@@ -188,7 +194,7 @@ fn main(
     let bat = wid.z;
     let i0 = wid.y * 16u;
     let j0 = wid.x * 16u;
-    let aBase = bat * M * K;
+    let aBase = params.aStart + bat * params.aBatch;
     let bBase = bat * K * N;
 
     var acc = 0.0;
@@ -242,7 +248,7 @@ fn main(
     let i = i0 + lid.y;
     let j = j0 + lid.x;
     if (i < M && j < N) {
-        let o = bat * M * N + i * N + j;
+        let o = params.yStart + bat * params.yBatch + i * N + j;
         var v = params.scale * acc;
         if (accumulate) {
             v = v + y[o];
@@ -578,7 +584,8 @@ func (acc *Accelerator) MatMul(a, b, y tensor.Tensor, p matmul.Params) error {
 		flags |= 4
 	}
 	return acc.run(acc.matmul, grid{uint32(wgX), uint32(wgY), uint32(g.Batch)}, bufs,
-		[]uint32{uint32(g.M), uint32(g.K), uint32(g.N), flags, math.Float32bits(p.EffectiveScale())}, false)
+		[]uint32{uint32(g.M), uint32(g.K), uint32(g.N), flags, math.Float32bits(p.EffectiveScale()),
+			uint32(g.M * g.K), 0, uint32(g.M * g.N), 0}, false)
 }
 
 // Permute rearranges the axes of x into y.  See toolbox.Accelerator.

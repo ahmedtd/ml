@@ -288,6 +288,50 @@ func (Accelerator) Softmax(x, y tensor.Tensor) error {
 	return nil
 }
 
+// Attention runs one query at a time, so only one query's scores exist at
+// once.
+func (Accelerator) Attention(q, k, v, y tensor.Tensor, scale float32) error {
+	h, err := hosts([]string{"q", "k", "v", "y"}, q, k, v, y)
+	if err != nil {
+		return err
+	}
+	g, err := matmul.NewAttentionGeometry(q.Shape(), k.Shape(), v.Shape(), y.Shape())
+	if err != nil {
+		return err
+	}
+	if err := checkDistinct("y", h[3], h[0], h[1], h[2]); err != nil {
+		return err
+	}
+	qv, kv, vv, yv := h[0].V, h[1].V, h[2].V, h[3].V
+	D := g.D
+	scores := make([]float32, g.Tk)
+	for b := range g.Batch {
+		kb, vb := kv[b*g.Tk*D:(b+1)*g.Tk*D], vv[b*g.Tk*D:(b+1)*g.Tk*D]
+		for i := range g.Tq {
+			row := (b*g.Tq + i) * D
+			qr, yr := qv[row:row+D], yv[row:row+D]
+			m := float32(math.Inf(-1))
+			for j := range scores {
+				scores[j] = scale * denseDot2SIMD(qr, kb[j*D:j*D+D])
+				m = max(m, scores[j])
+			}
+			var sum float64
+			for j, s := range scores {
+				scores[j] = math32.Exp(s - m)
+				sum += float64(scores[j])
+			}
+			clear(yr)
+			for j, s := range scores {
+				w := s * float32(1/sum)
+				for d, x := range vb[j*D : j*D+D] {
+					yr[d] += w * x
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (Accelerator) SoftmaxBackprop(y, djdy, djdx tensor.Tensor) error {
 	h, err := hosts([]string{"y", "djdy", "djdx"}, y, djdy, djdx)
 	if err != nil {

@@ -34,6 +34,7 @@ const (
 	OpSlice
 	OpConcat
 	OpRope
+	OpAttention
 )
 
 // Value is a node in a computation graph.
@@ -75,6 +76,9 @@ type Value struct {
 	// MatMul holds the transposes and scale of an OpMatMul node.  Its
 	// Accumulate is always false.
 	MatMul matmul.Params
+
+	// Scale multiplies the scores of an OpAttention node.
+	Scale float32
 
 	// Perm is the axis permutation of an OpPermute node.
 	Perm []int
@@ -921,6 +925,9 @@ func evaluate(acc toolbox.Accelerator, cur *Value) error {
 	case OpRope:
 		err = acc.Rope(cur.X[0].Y, cur.X[1].Y, cur.X[2].Y, cur.Y, false, false)
 
+	case OpAttention:
+		err = acc.Attention(cur.X[0].Y, cur.X[1].Y, cur.X[2].Y, cur.Y, cur.Scale)
+
 	case OpConcat:
 		start := 0
 		for _, x := range cur.X {
@@ -1081,6 +1088,9 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 				// A rotation's transpose is the rotation the other way.
 				err = acc.Rope(cur.DJDY, cos.Y, sin.Y, x.DJDY, true, true)
 			}
+
+		case OpAttention:
+			err = fmt.Errorf("FusedAttention (value %d) has no gradient; use HeadAttention", cur.ID)
 
 		case OpConcat:
 			start := 0

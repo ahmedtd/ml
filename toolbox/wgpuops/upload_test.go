@@ -16,6 +16,9 @@ func TestStagedUploads(t *testing.T) {
 
 	t.Run("F32 over several chunks", func(t *testing.T) {
 		n := 2*stageSize/4 + 12345
+		if uint64(n)*4 > acc.limits.MaxBufferSize {
+			t.Skipf("the device's buffers are limited to %d bytes", acc.limits.MaxBufferSize)
+		}
 		src := array.MakeAF32(n)
 		for i := range src.V {
 			src.V[i] = float32(i)

@@ -40,10 +40,7 @@ var FluxVAE = VAEConfig{
 // Downscale is the ratio of image pixels to latent pixels along each axis.
 func (c VAEConfig) Downscale() int { return 1 << (len(c.ChannelMult) - 1) }
 
-const (
-	vaeNormEps        = 1e-6
-	vaeAttentionChunk = 1024
-)
+const vaeNormEps = 1e-6
 
 // VAE decodes Flux latents to images on an accelerator.
 type VAE struct {
@@ -178,8 +175,8 @@ func (v *VAE) attnBlock(x *autograd.Value, name string) *autograd.Value {
 	proj := func(x *autograd.Value, p string) *autograd.Value {
 		return autograd.Linear(x, autograd.Reshape(v.w(p+".weight"), c, c), v.w(p+".bias"))
 	}
-	a := autograd.HeadAttention(proj(hn, name+".q"), proj(hn, name+".k"), proj(hn, name+".v"),
-		float32(1/math.Sqrt(float64(c))), vaeAttentionChunk)
+	a := autograd.FusedAttention(proj(hn, name+".q"), proj(hn, name+".k"), proj(hn, name+".v"),
+		float32(1/math.Sqrt(float64(c))))
 	return autograd.Add(x, autograd.Reshape(proj(a, name+".proj_out"), n, h, w, c))
 }
 

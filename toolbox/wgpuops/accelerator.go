@@ -93,6 +93,9 @@ type Accelerator struct {
 	coop coopKernels
 	bf16 bool
 
+	// scores and probs are Attention's working memory.
+	scores, probs *buffer
+
 	// nextID numbers buffers, for cache keys.  IDs are never reused.
 	nextID uint64
 
@@ -292,6 +295,12 @@ func (acc *Accelerator) kernels() []*kernel {
 	)
 }
 
+// grown returns the buffers that grow as needed.  See grow.
+func (acc *Accelerator) grown() []**buffer {
+	o := &acc.coop.operands
+	return []**buffer{&o[0], &o[1], &o[2], &acc.scores, &acc.probs}
+}
+
 // AdapterInfo describes the adapter the Accelerator is running on.
 func (acc *Accelerator) AdapterInfo() gputypes.AdapterInfo {
 	return acc.adapter.Info()
@@ -327,10 +336,10 @@ func (acc *Accelerator) Close() {
 		t.b = nil
 		delete(acc.tensors, id)
 	}
-	for i, b := range acc.coop.operands {
-		if b != nil {
-			b.buf.Release()
-			acc.coop.operands[i] = nil
+	for _, b := range acc.grown() {
+		if *b != nil {
+			(*b).buf.Release()
+			*b = nil
 		}
 	}
 	for i, s := range acc.stages {

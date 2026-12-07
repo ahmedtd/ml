@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 
@@ -493,4 +494,56 @@ func randOrEmpty(r *rand.Rand, shape ...int) *array.AF32 {
 		return &array.AF32{V: []float32{}, Shape: shape}
 	}
 	return randAF32(r, shape...)
+}
+
+func TestAttention(t *testing.T) {
+	for accName, acc := range testAccelerators(t) {
+		for _, c := range []struct {
+			batch     []int
+			tq, tk, d int
+		}{{nil, 1, 1, 1}, {[]int{3}, 5, 7, 4}, {[]int{2, 3}, 70, 33, 17}, {[]int{2}, 16, 300, 32}} {
+			t.Run(fmt.Sprintf("%s/%v", accName, c), func(t *testing.T) {
+				r := rand.New(rand.NewSource(6))
+				shape := func(t int) []int { return append(slices.Clone(c.batch), t, c.d) }
+				q, k, v := randAF32(r, shape(c.tq)...), randAF32(r, shape(c.tk)...), randAF32(r, shape(c.tk)...)
+				qT, kT, vT, yT := up(t, acc, q), up(t, acc, k), up(t, acc, v), alloc(t, acc, shape(c.tq)...)
+				const scale = 3
+				if err := acc.Attention(qT, kT, vT, yT, scale); err != nil {
+					t.Fatal(err)
+				}
+				want := make([]float64, len(q.V))
+				probs := make([]float64, c.tk)
+				for i := range len(q.V) / c.d {
+					b := i / c.tq * c.tk // the batch's first key
+					var sum float64
+					for j := range probs {
+						var s float64
+						for d := range c.d {
+							s += float64(q.V[i*c.d+d]) * float64(k.V[(b+j)*c.d+d])
+						}
+						probs[j] = math.Exp(scale * s)
+						sum += probs[j]
+					}
+					for j, p := range probs {
+						for d := range c.d {
+							want[i*c.d+d] += p / sum * float64(v.V[(b+j)*c.d+d])
+						}
+					}
+				}
+				for i, g := range down(t, acc, yT).V {
+					if math.Abs(float64(g)-want[i]) > 1e-5 {
+						t.Fatalf("y[%d] = %v, want %v", i, g, want[i])
+					}
+				}
+			})
+		}
+		t.Run(accName+"/errors", func(t *testing.T) {
+			q, k := alloc(t, acc, 2, 3, 4), alloc(t, acc, 2, 5, 4)
+			wantErr(t, "bad v", acc.Attention(q, k, q, alloc(t, acc, 2, 3, 4), 1), "inconsistent")
+			wantErr(t, "bad y", acc.Attention(q, k, k, alloc(t, acc, 2, 5, 4), 1), "inconsistent")
+			wantErr(t, "bad batch", acc.Attention(alloc(t, acc, 1, 3, 4), k, k, alloc(t, acc, 1, 3, 4), 1), "inconsistent")
+			wantErr(t, "y is q", acc.Attention(q, k, k, q, 1), "y")
+			wantErr(t, "no keys", acc.Attention(q, alloc(t, acc, 2, 0, 4), alloc(t, acc, 2, 0, 4), alloc(t, acc, 2, 3, 4), 1), "at least one key")
+		})
+	}
 }

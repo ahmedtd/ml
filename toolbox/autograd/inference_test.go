@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/rand"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ahmedtd/ml/toolbox"
@@ -350,6 +351,32 @@ func TestHeadAttentionMatchesAttention(t *testing.T) {
 					}
 				}
 				Free(roots)
+			}
+		})
+	}
+}
+
+// TestFusedAttention checks FusedAttention against HeadAttention, and that it
+// refuses to backpropagate.
+func TestFusedAttention(t *testing.T) {
+	for name, acc := range testAccelerators(t) {
+		t.Run(name, func(t *testing.T) {
+			r := rand.New(rand.NewSource(5))
+			q, k, v := randParam(r, 2, 3, 7, 4), randParam(r, 2, 3, 5, 4), randParam(r, 2, 3, 5, 4)
+			want, got := HeadAttention(q, k, v, 0.3, 0), FusedAttention(q, k, v, 0.3)
+			roots := []*Value{want, got}
+			defer Free(roots)
+			if err := Infer(acc, roots); err != nil {
+				t.Fatal(err)
+			}
+			w, g := get(t, want).V, get(t, got).V
+			for i := range w {
+				if math.Abs(float64(g[i]-w[i])) > 1e-6 {
+					t.Fatalf("out[%d] = %v, HeadAttention gives %v", i, g[i], w[i])
+				}
+			}
+			if err := Backpropagate(acc, []*Value{got}); err == nil || !strings.Contains(err.Error(), "no gradient") {
+				t.Errorf("Backpropagate returned %v, want an error about gradients", err)
 			}
 		})
 	}

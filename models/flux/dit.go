@@ -61,10 +61,6 @@ const (
 	// uses the machine epsilon of the input's type: this for float32.
 	// (Black Forest Labs' reference code uses 1e-6.)
 	qkNormEps = 0x1p-23
-
-	// attentionChunk is how many queries the attention handles at once;
-	// see autograd.HeadAttention.
-	attentionChunk = 512
 )
 
 // DiT is a Flux transformer whose weights stay in a memory-mapped
@@ -524,7 +520,7 @@ func (d *DiT) attention(g *ditGraphs, q, k, v *autograd.Value) *autograd.Value {
 	heads := func(x *autograd.Value) *autograd.Value {
 		return autograd.Permute(autograd.Reshape(x, 1, t, c.Heads, dh), 0, 2, 1, 3)
 	}
-	o := autograd.HeadAttention(heads(q), heads(k), heads(v), float32(1/math.Sqrt(float64(dh))), attentionChunk)
+	o := autograd.FusedAttention(heads(q), heads(k), heads(v), float32(1/math.Sqrt(float64(dh))))
 	return autograd.Reshape(autograd.Permute(o, 0, 2, 1, 3), t, c.Hidden)
 }
 

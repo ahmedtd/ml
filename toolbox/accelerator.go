@@ -124,6 +124,21 @@ type Accelerator interface {
 	// definition and shapes.  y must not be a or b.
 	MatMul(a, b, y Tensor, p matmul.Params) error
 
+	// Attention computes scaled dot-product attention, without a mask:
+	//
+	//	y = softmax(scale * q kᵀ) v
+	//
+	// for each of a batch of heads.  It's the same as a MatMul, a Softmax and
+	// another MatMul, but needs less memory than their intermediate results,
+	// and can be faster.  It has no gradient operation.
+	//
+	// Shapes, with the same batch dimensions everywhere:
+	//   - q, y: (Batch..., Tq, D)
+	//   - k, v: (Batch..., Tk, D)
+	//
+	// y must not be q, k or v.
+	Attention(q, k, v, y Tensor, scale float32) error
+
 	// Permute rearranges the axes of x into y, which must have the permuted
 	// shape (see tensor.PermuteShape):
 	//

@@ -32,9 +32,18 @@ layout(binding = 1) readonly buffer BBuf { bfloat16_t b[]; };
 layout(binding = 2) readonly buffer BiasBuf { float bias[]; };
 layout(binding = 3) writeonly buffer YBuf { float y[]; };
 layout(binding = 4) uniform Params { uint M, K, N, pad; };
+#define aStride K
 #else
 layout(binding = 2) writeonly buffer YBuf { float y[]; };
-layout(binding = 3) uniform Params { uint M, K, N; float scale; };
+layout(binding = 3) uniform Params {
+    uint M, K, N;
+    float scale;
+    // Elements between a's batches, before its first one, and between its
+    // rows; then the same for y, whose rows are adjacent.
+    uint aBatch, aStart, aStride;
+    uint yBatch, yStart;
+    uint pad0, pad1, pad2;
+};
 #endif
 
 const uint S = 16;     // block size
@@ -69,7 +78,7 @@ uint bIndex(uint k, uint j) {
 
 MatA loadA(uint i, uint k) {
     MatA m;
-    coopMatLoad(m, a, aBase + i * K + k, K, ROWS);
+    coopMatLoad(m, a, aBase + i * aStride + k, aStride, ROWS);
     return m;
 }
 
@@ -81,7 +90,7 @@ MatA loadAEdge(uint i, uint k) {
     FOR_STAGE {
         inStage[e] = bfloat16_t(0.0);
         if (i + r < M && k + c < K) {
-            inStage[e] = a[aBase + (i + r) * K + k + c];
+            inStage[e] = a[aBase + (i + r) * aStride + k + c];
         }
     }
     barrier();
@@ -124,9 +133,9 @@ void main() {
     aBase = bBase = yBase = 0;
 #else
     const uint ty = gl_WorkGroupID.y;
-    aBase = gl_WorkGroupID.z * M * K;
+    aBase = aStart + gl_WorkGroupID.z * aBatch;
     bBase = gl_WorkGroupID.z * K * N;
-    yBase = gl_WorkGroupID.z * M * N;
+    yBase = yStart + gl_WorkGroupID.z * yBatch;
 #endif
     const uint i0 = ty * S * BLOCKS, j0 = gl_WorkGroupID.x * S * BLOCKS;
     if (i0 >= M) {

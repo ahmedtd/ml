@@ -47,27 +47,24 @@ const coopMinRows = 16
 type coopKernels struct {
 	dense, matmul, matmulTransB *kernel
 
+	// softmax is the softmax of float32s, rounded to bfloat16.
+	softmax *kernel
+
 	// toBF16 convert from each format but BF16.
 	toBF16 weightKernels
 
-	// operands hold the converted operands of the last product, and grow as
-	// needed.
-	operands [2]*buffer
+	// operands hold the converted operands of the last product, or of the
+	// last attention (q, k and v), and grow as needed.
+	operands [3]*buffer
 }
 
 func (c *coopKernels) all() []*kernel {
-	return []*kernel{c.dense, c.matmul, c.matmulTransB, c.toBF16.f32, c.toBF16.f16, c.toBF16.f8}
+	return []*kernel{c.dense, c.matmul, c.matmulTransB, c.softmax, c.toBF16.f32, c.toBF16.f16, c.toBF16.f8}
 }
 
 // toBF16WGSL rounds w to bfloat16 (to nearest even), packed as a BF16 tensor
 // is.  Element i of y holds elements 2i and 2i+1 of w.
-var toBF16WGSL = `
-fn bf16(v: f32) -> u32 {
-    let u = bitcast<u32>(v);
-    // Rounding could carry a NaN's bits out of its exponent.
-    return select((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u, 0x7fc0u, (u & 0x7fffffffu) > 0x7f800000u);
-}
-` + elementwiseWGSL(
+var toBF16WGSL = bf16WGSL + elementwiseWGSL(
 	[]string{"read> w: array<f32>", "read_write> y: array<u32>"},
 	"    size: u32,\n    _pad0: u32,\n    _pad1: u32,\n",
 	`        let j = 2u * i;
@@ -76,6 +73,15 @@ fn bf16(v: f32) -> u32 {
             hi = bf16(w[j + 1u]);
         }
         y[i] = bf16(w[j]) | (hi << 16u);`)
+
+// bf16WGSL defines bf16, which rounds to bfloat16, to nearest even.
+const bf16WGSL = `
+fn bf16(v: f32) -> u32 {
+    let u = bitcast<u32>(v);
+    // Rounding could carry a NaN's bits out of its exponent.
+    return select((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u, 0x7fc0u, (u & 0x7fffffffu) > 0x7f800000u);
+}
+`
 
 // coopSupported reports whether adapter can run the cooperative matrix
 // kernels.
@@ -139,6 +145,7 @@ func (acc *Accelerator) newCoopKernels() error {
 		{&acc.coop.toBF16.f32, "f32-to-bf16", toBF16WGSL},
 		{&acc.coop.toBF16.f16, "f16-to-bf16", w16Variant(toBF16WGSL, loadF16WGSL, reads...)},
 		{&acc.coop.toBF16.f8, "f8-to-bf16", w16Variant(toBF16WGSL, loadF8E4M3WGSL, reads...)},
+		{&acc.coop.softmax, "softmax-bf16", softmaxBF16WGSL},
 	} {
 		var err error
 		*k.dst, err = newKernel(acc.device, &wgpu.ShaderModuleDescriptor{Label: k.label, WGSL: k.wgsl}, ro, rw, uni)
@@ -158,53 +165,63 @@ func (acc *Accelerator) bf16Operand(i int, name string, t tensor.Tensor) (*buffe
 	}
 	size := tensor.Size(t.Shape())
 	words := f16Words(size)
-	if b := acc.coop.operands[i]; b == nil || b.n < words {
-		if err := acc.freeOperand(i); err != nil {
-			return nil, err
-		}
-		b, err := acc.newBuffer("bf16 operand", words, wgpu.BufferUsageStorage)
-		if err != nil {
-			return nil, err
-		}
-		acc.coop.operands[i] = b
+	dst, err := acc.grow(&acc.coop.operands[i], "bf16 operand", words)
+	if err != nil {
+		return nil, err
 	}
-	dst := acc.coop.operands[i]
 	return dst, acc.run(k, elementwiseGrid(words), []*buffer{src, dst}, []uint32{uint32(words), uint32(size)}, false)
 }
 
-// freeOperand releases operand buffer i, if there is one.
-func (acc *Accelerator) freeOperand(i int) error {
-	b := acc.coop.operands[i]
-	if b == nil {
+// grow returns *b, after replacing it if it's smaller than the given number of
+// words.
+func (acc *Accelerator) grow(b **buffer, label string, words int) (*buffer, error) {
+	if *b != nil && (*b).n >= words {
+		return *b, nil
+	}
+	if err := acc.freeGrown(b); err != nil {
+		return nil, err
+	}
+	n, err := acc.newBuffer(label, words, wgpu.BufferUsageStorage)
+	if err != nil {
+		return nil, err
+	}
+	*b = n
+	return n, nil
+}
+
+// freeGrown releases *b, a buffer from grow, if there is one.
+func (acc *Accelerator) freeGrown(b **buffer) error {
+	if *b == nil {
 		return nil
 	}
 	if err := acc.sync(); err != nil {
 		return err
 	}
-	acc.evict(b.id)
-	b.buf.Release()
-	acc.coop.operands[i] = nil
+	acc.evict((*b).id)
+	(*b).buf.Release()
+	*b = nil
 	return nil
 }
 
-// SetBF16 sets whether Dense and MatMul may round their operands to
+// SetBF16 sets whether Dense, MatMul and Attention may round their operands to
 // bfloat16, as PyTorch's autocast does, where the device has fast hardware
 // for that.  (The sums, and results, are still float32.)  It's off at first.
 // Gradient operations, and products that are transposed or accumulated as
 // gradients are, always use float32.
 //
 // While it's on, the accelerator keeps bfloat16 copies of the latest
-// product's operands; turning it off frees them.
+// product's operands; turning it off frees them, and Attention's working
+// memory.
 //
 // It reports whether the setting has any effect: if the device doesn't have
 // the hardware, everything stays float32.
 func (acc *Accelerator) SetBF16(on bool) bool {
 	acc.bf16 = on && acc.coop.matmul != nil
 	if !acc.bf16 {
-		for i := range acc.coop.operands {
+		for _, b := range acc.grown() {
 			// An error means the device is lost, which the next operation
 			// will report.
-			_ = acc.freeOperand(i)
+			_ = acc.freeGrown(b)
 		}
 	}
 	return acc.coop.matmul != nil
@@ -245,7 +262,8 @@ func (acc *Accelerator) matMulCoop(a, b tensor.Tensor, y *buffer, g matmul.Geome
 		return err
 	}
 	return acc.run(k, grid{uint32(wgX), uint32(wgY), uint32(g.Batch)}, append(bufs, y),
-		[]uint32{uint32(g.M), uint32(g.K), uint32(g.N), math.Float32bits(g.EffectiveScale())}, false)
+		[]uint32{uint32(g.M), uint32(g.K), uint32(g.N), math.Float32bits(g.EffectiveScale()),
+			uint32(g.M * g.K), 0, uint32(g.K), uint32(g.M * g.N), 0}, false)
 }
 
 // bf16Operands is bf16Operand for both operands.
