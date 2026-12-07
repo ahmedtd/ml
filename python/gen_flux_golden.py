@@ -24,6 +24,20 @@ Subcommands:
           activations after conv_in, the mid block and each up level, the
           decoder's output, and the image in [0, 1] (process_output).
 
+  sampling
+          ComfyUI's Flux sigma schedules (ModelSamplingFlux and the simple
+          scheduler) for several image sizes and step counts, with and
+          without the ModelSamplingFlux node, and its Euler sampler
+          (k_diffusion sample_euler, with CONST's noise scaling and
+          denoising) run with a stand-in model, v = sin(x)*sigma + 0.1x, on
+          random noise. Writes testdata/golden/flux_sampling.safetensors.
+
+  sample  Text-to-image sampling with the real DiT (fp32 on the CPU, as in
+          dit): 2 Euler steps at 256x256 from seeded noise, with the
+          conditioning of case 0, guidance 3.5 and the ModelSamplingFlux
+          node's shift. Writes testdata/golden/flux_sample.safetensors with
+          the noise, sigmas, each step's velocity, and the final latent.
+
 Checkpoints are read from $ML_FLUX_DIR (default ~/project/ComfyUI/models):
 diffusion_models/flux1-dev.safetensors and vae/ae.safetensors.
 """
@@ -89,27 +103,24 @@ class BlockLoader:
         module.to_empty(device="meta")
 
 
-@torch.no_grad()
-def cmd_dit(args):
-    import_comfy()
+def load_flux(checkpoint):
+    """Returns ComfyUI's Flux-dev on the meta device, and its BlockLoader."""
     import comfy.ops
-    from comfy.ldm.flux.layers import timestep_embedding
     from comfy.ldm.flux.model import Flux
+
+    loader = BlockLoader(os.path.join(MODELS, "diffusion_models", checkpoint))
+    model = Flux(dtype=torch.float32, device="meta", operations=comfy.ops.disable_weight_init, **FLUX_DEV)
+    return model, loader
+
+
+def dit_forward(model, loader, x, context, y, timestep, guidance, save=lambda name, t: None):
+    """One forward pass of the DiT on the latent x (1, 16, H, W), as
+    Flux._forward and forward_orig do without the patches and options,
+    loading each block's weights just before it runs. save is called with
+    intermediate activations."""
+    from comfy.ldm.flux.layers import timestep_embedding
     from einops import rearrange
 
-    path = os.path.join(MODELS, "diffusion_models", args.checkpoint)
-    loader = BlockLoader(path)
-    model = Flux(dtype=torch.float32, device="meta", operations=comfy.ops.disable_weight_init, **FLUX_DEV)
-
-    cond = load_file(os.path.join(GOLDEN, "flux_conditioning.safetensors"))
-    context, y = cond["txt.0"], cond["vec.0"]
-    x = torch.randn((1, 16, 32, 32), generator=torch.Generator().manual_seed(0))
-    timestep, guidance = torch.tensor([0.7]), torch.tensor([3.5])
-
-    out = {"x": x, "context": context, "y": y, "timestep": timestep, "guidance": guidance}
-    save = lambda name, t: out.__setitem__(name, t.detach().clone().contiguous())
-
-    # As Flux._forward and forward_orig do, without the patches and options.
     img, img_ids = model.process_img(x)
     txt_ids = torch.zeros((1, context.shape[1], len(FLUX_DEV["axes_dim"])))
     save("img_packed", img)
@@ -138,7 +149,7 @@ def cmd_dit(args):
         if i in keep_double:
             save("double.%d.img" % i, img)
             save("double.%d.txt" % i, txt)
-        print("double block", i, flush=True)
+    print("  double blocks done", flush=True)
 
     img = torch.cat((txt, img), 1)
     for i, block in enumerate(model.single_blocks):
@@ -147,22 +158,74 @@ def cmd_dit(args):
         loader.drop(block)
         if i in keep_single:
             save("single.%d" % i, img)
-        print("single block", i, flush=True)
+    print("  single blocks done", flush=True)
 
     img = img[:, txt.shape[1] :, ...]
     loader.load(model.final_layer, "final_layer.")
     img = model.final_layer(img, vec)
     save("final", img)
     h, w = x.shape[2] // 2, x.shape[3] // 2
-    save("out", rearrange(img, "b (h w) (c ph pw) -> b c (h ph) (w pw)", h=h, w=w, ph=2, pw=2))
+    return rearrange(img, "b (h w) (c ph pw) -> b c (h ph) (w pw)", h=h, w=w, ph=2, pw=2)
 
+
+def write_golden(name, out, meta):
     os.makedirs(GOLDEN, exist_ok=True)
-    dst = os.path.join(GOLDEN, "flux_dit.safetensors")
-    meta = {"checkpoint": args.checkpoint, "config": json.dumps(FLUX_DEV)}
-    save_file(out, dst, metadata=meta)
+    dst = os.path.join(GOLDEN, name)
+    save_file({k: v.contiguous() for k, v in out.items()}, dst, metadata=meta)
     print("wrote", dst)
     for k, v in out.items():
         print("  %-16s %s max |v| %.4g" % (k, tuple(v.shape), v.abs().max().item()))
+
+
+@torch.no_grad()
+def cmd_dit(args):
+    import_comfy()
+    model, loader = load_flux(args.checkpoint)
+
+    cond = load_file(os.path.join(GOLDEN, "flux_conditioning.safetensors"))
+    context, y = cond["txt.0"], cond["vec.0"]
+    x = torch.randn((1, 16, 32, 32), generator=torch.Generator().manual_seed(0))
+    timestep, guidance = torch.tensor([0.7]), torch.tensor([3.5])
+
+    out = {"x": x, "context": context, "y": y, "timestep": timestep, "guidance": guidance}
+    save = lambda name, t: out.__setitem__(name, t.detach().clone())
+    save("out", dit_forward(model, loader, x, context, y, timestep, guidance, save))
+    write_golden("flux_dit.safetensors", out, {"checkpoint": args.checkpoint, "config": json.dumps(FLUX_DEV)})
+
+
+@torch.no_grad()
+def cmd_sample(args):
+    import_comfy()
+    import comfy.latent_formats
+    import comfy.model_sampling as ms
+    from comfy.k_diffusion.sampling import sample_euler
+    from comfy.samplers import simple_scheduler
+
+    class Sampling(ms.ModelSamplingFlux, ms.CONST):
+        pass
+
+    model, loader = load_flux(args.checkpoint)
+    cond = load_file(os.path.join(GOLDEN, "flux_conditioning.safetensors"))
+    context, y = cond["txt.0"], cond["vec.0"]
+    guidance = torch.tensor([3.5])
+
+    # 256x256 with the ModelSamplingFlux node's shift (0.5 at 256 tokens).
+    m = Sampling()
+    m.set_parameters(shift=0.5)
+    sigmas = simple_scheduler(m, args.steps)
+    noise = torch.randn((1, 16, 32, 32), generator=torch.Generator().manual_seed(3))
+    empty = comfy.latent_formats.Flux().process_in(torch.zeros_like(noise))
+    x = m.noise_scaling(sigmas[0], noise, empty)
+
+    out = {"noise": noise, "sigmas": sigmas, "context": context, "y": y, "guidance": guidance}
+
+    def denoise(x, sigma):
+        v = dit_forward(model, loader, x, context, y, sigma, guidance)
+        out["v.%d" % len([k for k in out if k.startswith("v.")])] = v.clone()
+        return m.calculate_denoised(sigma, v, x)
+
+    out["out"] = sample_euler(denoise, x, sigmas, disable=True)
+    write_golden("flux_sample.safetensors", out, {"checkpoint": args.checkpoint, "steps": str(args.steps)})
 
 
 # The Flux VAE, as comfy/sd.py configures it for ae.safetensors.
@@ -223,6 +286,72 @@ def cmd_vae(args):
         print("  %-16s %s max |v| %.4g" % (k, tuple(v.shape), v.abs().max().item()))
 
 
+# (width, height, steps, whether the ModelSamplingFlux node is used).
+SCHEDULES = [
+    (1024, 1024, 20, True),
+    (1024, 1024, 20, False),
+    (512, 512, 4, True),
+    (768, 1344, 28, True),
+    (256, 256, 1, True),
+    (1360, 768, 50, True),
+]
+
+
+@torch.no_grad()
+def cmd_sampling(args):
+    import_comfy()
+    import comfy.latent_formats
+    import comfy.model_sampling as ms
+    from comfy.k_diffusion.sampling import sample_euler
+    from comfy.samplers import simple_scheduler
+
+    class Sampling(ms.ModelSamplingFlux, ms.CONST):
+        pass
+
+    def model_sampling(width, height, node):
+        m = Sampling()
+        if node:
+            # comfy_extras/nodes_model_advanced.py ModelSamplingFlux.patch,
+            # with its defaults.
+            max_shift, base_shift = 1.15, 0.5
+            mm = (max_shift - base_shift) / (4096 - 256)
+            b = base_shift - mm * 256
+            m.set_parameters(shift=(width * height / (8 * 8 * 2 * 2)) * mm + b)
+        return m
+
+    out = {}
+    for i, (w, h, steps, node) in enumerate(SCHEDULES):
+        m = model_sampling(w, h, node)
+        out["sigmas.%d" % i] = simple_scheduler(m, steps)
+        out["shift.%d" % i] = torch.tensor([m.shift], dtype=torch.float32)
+
+    # Euler with a stand-in model, as KSampler runs it for txt2img.
+    m = model_sampling(1024, 1024, True)
+    sigmas = simple_scheduler(m, 6)
+    noise = torch.randn((1, 16, 8, 8), generator=torch.Generator().manual_seed(2))
+    empty = comfy.latent_formats.Flux().process_in(torch.zeros_like(noise))
+    x = m.noise_scaling(sigmas[0], noise, empty)
+    steps = []
+
+    def model(x, sigma):
+        v = torch.sin(x) * sigma.reshape(-1, 1, 1, 1) + 0.1 * x
+        return m.calculate_denoised(sigma, v, x)
+
+    x = sample_euler(model, x, sigmas, callback=lambda d: steps.append(d["x"].clone()), disable=True)
+    out["euler.sigmas"] = sigmas
+    out["euler.noise"] = noise
+    for i, s in enumerate(steps):
+        out["euler.x.%d" % i] = s
+    out["euler.out"] = x
+
+    os.makedirs(GOLDEN, exist_ok=True)
+    dst = os.path.join(GOLDEN, "flux_sampling.safetensors")
+    save_file({k: v.contiguous() for k, v in out.items()}, dst, metadata={"schedules": json.dumps(SCHEDULES)})
+    print("wrote", dst)
+    for i in range(len(SCHEDULES)):
+        print(" ", SCHEDULES[i], "shift %.6f" % out["shift.%d" % i].item(), out["sigmas.%d" % i][:4].tolist())
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -232,6 +361,11 @@ def main():
     v = sub.add_parser("vae")
     v.add_argument("--checkpoint", default="ae.safetensors")
     v.set_defaults(fn=cmd_vae)
+    sub.add_parser("sampling").set_defaults(fn=cmd_sampling)
+    sp = sub.add_parser("sample")
+    sp.add_argument("--checkpoint", default="flux1-dev.safetensors")
+    sp.add_argument("--steps", type=int, default=2)
+    sp.set_defaults(fn=cmd_sample)
     args = p.parse_args()
     args.fn(args)
 

@@ -546,15 +546,28 @@ autograd node by finite differences, as in Phase 1.
       repeated graph (the DiT's blocks) still allocates nothing on later
       calls; the DiT step time didn't change. No tiled decoding needed.
 
-## Phase 11: Sampling
-- [ ] Packing, unpacking, and img/txt ids.
-- [ ] The sigma schedule (`ModelSamplingFlux` + `simple`), checked against
-      ComfyUI's sigmas for several sizes and step counts.
-- [ ] Euler loop, taking the noise as an input.
-- [ ] Optional: reproduce ComfyUI's seeds. That needs PyTorch's CPU `randn`
-      (mt19937 + its normal transform).
-- [ ] Golden: a few steps at 256² from the Python reference, with fixed
-      noise.
+## Phase 11: Sampling — DONE (2026-12-06)
+- [x] Packing, unpacking (`Pack`/`Unpack`, Phase 9) and the img/txt ids
+      (folded into `ropeTables`).
+- [x] `Shift(width, height, max, base)` (the `ModelSamplingFlux` node) and
+      `Sigmas(shift, steps)` (its 10000-entry table + the `simple`
+      scheduler): bit-identical to ComfyUI for six sizes/step counts, with
+      and without the node. That needs PyTorch's float32 order of operations:
+      `scalar / tensor` is a reciprocal then a multiply (plain division
+      gets 8 sigmas wrong). At 1024² the node's shift equals the default
+      1.15.
+- [x] `SampleEuler(model, noise, sigmas, FluxVAE, step)`: CONST's noise
+      scaling (σ₀ = 1, so x = noise), and k_diffusion's `sample_euler`
+      arithmetic (`denoised = x − vσ`, `d = (x − denoised)/σ`, `x += d·dt`).
+      Matches ComfyUI to 1 ulp with a stand-in model.
+- [x] `DiT.Velocity(txt, y, guidance)` adapts the DiT (pack → Forward with
+      timestep σ → unpack).
+- [x] Golden: `gen_flux_golden.py sample`, 2 real Euler steps at 256² in
+      fp32 (1 min). `TestSampleMatchesComfyUI`: velocities and final latent
+      within 7e-5 relative.
+- [ ] Optional, not done: reproduce ComfyUI's seeds (PyTorch's CPU `randn`:
+      mt19937 + its normal transform). Not needed to generate images, only
+      to compare with ComfyUI's images seed for seed.
 
 ## Phase 12: End to end
 - [ ] `go run ./cmd/flux-generate -prompt … -seed … -steps 20 -guidance 3.5
