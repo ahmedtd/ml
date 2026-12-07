@@ -415,8 +415,8 @@ typically use 4–7 GiB) and 60 GB RAM:
 
   The adapter probably allows much larger buffers, so request its limits.
   Attention needs a memory-efficient formulation regardless.
-- **Compute.** One step at 1024² is about 125 TFLOP: 2 × 11.9B × 4608 for
-  the linears, plus about 15 TFLOP of attention. The wgpu MatMul is a plain
+- **Compute.** One step at 1024² is about 69 TFLOP: 56 for the linears and
+  13 for attention. (This first said 125, an overestimate.) The wgpu MatMul is a plain
   16×16 kernel, so expect tens of seconds per step until it's optimized.
   Do correctness work at 256² and 512².
 - **References.** The whole DiT at fp32 on the CPU needs 48 GB, too much
@@ -704,3 +704,27 @@ autograd node by finite differences, as in Phase 1.
   reproduction for image-level comparison with ComfyUI, then LoRA.
 - 2026-12-07: fp8 storage and prefixed checkpoints, for
   cyberrealisticFlux_v25; `flux-generate` takes `-model` and writes JPEG.
+- 2026-12-07: Tensor-core experiment, to explain ComfyUI's 30 s against our
+  8.5 min at 1024². Our fp32 dense kernel is the main cause. For a
+  4352×3072 by 3072×12288 multiply on the RTX 5080:
+
+  | Kernel | Time | TFLOPS |
+  |---|---|---|
+  | Ours today (fp32, bf16 or fp8 weights) | 106 ms | 3.1 |
+  | PyTorch fp32 | 11.75 ms | 28 |
+  | Cooperative matrices, fp8 weights | 6.7 ms | 49 |
+  | Cooperative matrices, bf16 weights | 5.9 ms | 56 |
+  | PyTorch bf16 | 3.0 ms | 110 |
+
+  The winning kernel uses `VK_KHR_cooperative_matrix`: one 32-invocation
+  subgroup per workgroup, computing a 64×64 output tile as 4×4 blocks of
+  16×16. It multiplies in bf16 and accumulates in f32; buffers keep f32
+  activations (bf16 ones weren't faster). Relative RMS error against the
+  fp32 kernel is 1.7e-3. The prototype ignores the bias and needs sizes that
+  are multiples of the tile. `VK_NV_cooperative_matrix2` was no faster (40
+  TFLOPS at best). naga can't compile these, so the kernels must be SPIR-V
+  built from GLSL. They need the fork's `cooperative-matrix` branch, and
+  bf16 needs `FeatureShaderF16` requested. The kernels aren't in this repo
+  yet. Attention wasn't tried. Next, if wanted: production kernels for Dense
+  and attention with the fp32 ones as fallback, then weight streaming (about
+  2 s per step), which becomes the largest cost.
