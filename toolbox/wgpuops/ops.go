@@ -12,12 +12,7 @@ func (acc *Accelerator) Zero(t tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	enc, err := acc.encoder()
-	if err != nil {
-		return err
-	}
-	enc.ClearBuffer(b.buf, 0, b.buf.Size())
-	return nil
+	return acc.clearBuffer(b.buf)
 }
 
 // Copy copies src into dst, which must have the same number of elements.
@@ -32,12 +27,7 @@ func (acc *Accelerator) Copy(dst, src tensor.Tensor) error {
 	if b[0].n == 0 || b[0].id == b[1].id {
 		return nil
 	}
-	enc, err := acc.encoder()
-	if err != nil {
-		return err
-	}
-	enc.CopyBufferToBuffer(b[1].buf, 0, b[0].buf, 0, uint64(b[0].n)*4)
-	return nil
+	return acc.copyBuffer(b[0].buf, b[1].buf, uint64(b[0].n)*4)
 }
 
 // elementwise runs one of the elementwise kernels over tensors ts, which

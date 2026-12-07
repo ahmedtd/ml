@@ -3,9 +3,9 @@
 //
 // Tensors live in GPU storage buffers.  Operations are recorded into a
 // pending command encoder rather than run immediately; the encoder is
-// submitted when the host needs to see results (Download), or must not race
-// ahead of queued work (Upload, AdamUpdate).  So a typical training step is
-// a handful of submissions, and the GPU and host only synchronize when the
+// submitted when the host needs to see results (Download), must not race
+// ahead of queued work (Upload, AdamUpdate), or has recorded enough to keep
+// the GPU busy.  So a typical training step is a handful of submissions, and the GPU and host only synchronize when the
 // host downloads something.
 //
 // The per-operation GPU objects (uniform params buffers, bind groups, and
@@ -101,6 +101,11 @@ type Accelerator struct {
 
 	// enc is the pending command encoder, or nil if nothing is pending.
 	enc *wgpu.CommandEncoder
+
+	// dispatches counts the dispatches recorded in enc, and transfers is
+	// whether any copies or clears were.
+	dispatches int
+	transfers  bool
 
 	// stages are the staging buffers for large uploads, created when first
 	// needed, and nextStage is the one to use next.  See write.
@@ -374,12 +379,10 @@ func (acc *Accelerator) Alloc(shape ...int) (tensor.Tensor, error) {
 	}
 	// WebGPU zero-initializes buffers, but clear it explicitly rather than
 	// depend on every backend getting that right.
-	enc, err := acc.encoder()
-	if err != nil {
+	if err := acc.clearBuffer(b.buf); err != nil {
 		b.buf.Release()
 		return nil, err
 	}
-	enc.ClearBuffer(b.buf, 0, b.buf.Size())
 
 	t := &gpuTensor{acc: acc, shape: append([]int(nil), shape...), dtype: tensor.F32, b: b}
 	acc.tensors[b.id] = t
@@ -472,11 +475,9 @@ func (acc *Accelerator) copyOut(dst []float32, s *buffer) error {
 	}
 	defer staging.Release()
 
-	enc, err := acc.encoder()
-	if err != nil {
+	if err := acc.copyBuffer(staging, s.buf, size); err != nil {
 		return err
 	}
-	enc.CopyBufferToBuffer(s.buf, 0, staging, 0, size)
 	if err := acc.flush(); err != nil {
 		return err
 	}
@@ -543,6 +544,7 @@ func (acc *Accelerator) flush() error {
 	}
 	enc := acc.enc
 	acc.enc = nil
+	acc.dispatches, acc.transfers = 0, false
 	cmd, err := enc.Finish()
 	if err != nil {
 		return fmt.Errorf("while finishing command encoder: %w", err)
@@ -569,6 +571,7 @@ func (acc *Accelerator) discard() {
 	if acc.enc != nil {
 		acc.enc.DiscardEncoding()
 		acc.enc = nil
+		acc.dispatches, acc.transfers = 0, false
 	}
 }
 
@@ -726,8 +729,17 @@ func (acc *Accelerator) run(k *kernel, g grid, bufs []*buffer, params []uint32, 
 		acc.discard()
 		return err
 	}
+	// Submit now and then, so that the GPU starts on the commands while more
+	// are recorded.
+	if acc.dispatches++; acc.dispatches >= maxPendingDispatches {
+		return acc.flush()
+	}
 	return nil
 }
+
+// maxPendingDispatches is how many dispatches are recorded before they're
+// submitted.
+const maxPendingDispatches = 64
 
 // grid is the shape of a dispatch, in workgroups.
 type grid struct {

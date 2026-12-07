@@ -125,12 +125,10 @@ func (acc *Accelerator) allocPacked(dtype tensor.DType, perWord int, shape []int
 	if err != nil {
 		return nil, err
 	}
-	enc, err := acc.encoder()
-	if err != nil {
+	if err := acc.clearBuffer(b.buf); err != nil {
 		b.buf.Release()
 		return nil, err
 	}
-	enc.ClearBuffer(b.buf, 0, b.buf.Size())
 
 	t := &gpuTensor{acc: acc, shape: append([]int(nil), shape...), dtype: dtype, b: b}
 	acc.tensors[b.id] = t
