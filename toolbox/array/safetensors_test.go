@@ -138,6 +138,32 @@ func TestReadReferenceFixture(t *testing.T) {
 			t.Errorf("ReadF16(%q) succeeded", name)
 		}
 	}
+
+	// Read16 reads either format, and says which.
+	for _, c := range []struct {
+		name, dtype string
+		widen       func([]float32, []uint16)
+	}{{"f16_2d", "F16", F16ToF32}, {"bf16", "BF16", BF16ToF32}} {
+		bits, dtype, err := f.Read16(c.name)
+		if err != nil {
+			t.Fatalf("Read16(%s): %v", c.name, err)
+		}
+		if dtype != c.dtype {
+			t.Errorf("Read16(%s) dtype = %s, want %s", c.name, dtype, c.dtype)
+		}
+		want, err := f.ReadAF32("expected_" + c.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]float32, len(bits))
+		c.widen(got, bits)
+		if !slices.Equal(got, want.V) {
+			t.Errorf("Read16(%s) widens to %v, want %v", c.name, got, want.V)
+		}
+	}
+	if _, _, err := f.Read16("f32_4d"); err == nil {
+		t.Error("Read16(f32_4d) succeeded")
+	}
 }
 
 func TestWriteReadRoundTrip(t *testing.T) {

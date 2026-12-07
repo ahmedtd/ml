@@ -8,6 +8,7 @@ import (
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/simdops"
+	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
 // countingAcc counts tensor allocations.
@@ -21,9 +22,9 @@ func (c *countingAcc) Alloc(shape ...int) (toolbox.Tensor, error) {
 	return c.Accelerator.Alloc(shape...)
 }
 
-func (c *countingAcc) AllocF16(shape ...int) (toolbox.Tensor, error) {
+func (c *countingAcc) Alloc16(dtype toolbox.DType, shape ...int) (toolbox.Tensor, error) {
 	c.allocs++
-	return c.Accelerator.AllocF16(shape...)
+	return c.Accelerator.Alloc16(dtype, shape...)
 }
 
 // attentionBlock builds a small pre-LN transformer block on a Concrete input,
@@ -148,54 +149,71 @@ func f16Bits(vals []float32) ([]uint16, []float32) {
 	return bits, wide
 }
 
-func TestF16Weights(t *testing.T) {
+// bf16Bits truncates vals to bfloat16, returning the bits and the exactly
+// widened values.
+func bf16Bits(vals []float32) ([]uint16, []float32) {
+	bits := make([]uint16, len(vals))
+	for i, v := range vals {
+		bits[i] = uint16(math.Float32bits(v) >> 16)
+	}
+	wide := make([]float32, len(bits))
+	array.BF16ToF32(wide, bits)
+	return bits, wide
+}
+
+func Test16BitWeights(t *testing.T) {
 	for name, acc := range testAccelerators(t) {
-		t.Run(name, func(t *testing.T) {
-			r := rand.New(rand.NewSource(2))
-			const vocab, in, out = 9, 6, 5
-			tableBits, table := f16Bits(randParam(r, vocab, in).Init.V)
-			wBits, w := f16Bits(randParam(r, out, in).Init.V)
-			b := randParam(r, out)
-			ids := Concrete(&array.AF32{V: []float32{1, 8, 0, 3}, Shape: []int{2, 2}})
-			// A trainable scale between the lookup and the F16 linear, so
-			// the gradient has to flow back through the F16 weights.
-			scale := randParam(r, in)
+		for _, format := range []struct {
+			dtype tensor.DType
+			bits  func([]float32) ([]uint16, []float32)
+		}{{tensor.F16, f16Bits}, {tensor.BF16, bf16Bits}} {
+			t.Run(name+"/"+format.dtype.String(), func(t *testing.T) {
+				r := rand.New(rand.NewSource(2))
+				const vocab, in, out = 9, 6, 5
+				tableBits, table := format.bits(randParam(r, vocab, in).Init.V)
+				wBits, w := format.bits(randParam(r, out, in).Init.V)
+				b := randParam(r, out)
+				ids := Concrete(&array.AF32{V: []float32{1, 8, 0, 3}, Shape: []int{2, 2}})
+				// A trainable scale between the lookup and the F16 linear, so
+				// the gradient has to flow back through the F16 weights.
+				scale := randParam(r, in)
 
-			build := func(table, w *Value) *Value {
-				return Linear(Mul(EmbeddingFrom(ids, table), scale), w, b)
-			}
-			y16 := build(ConcreteF16(tableBits, vocab, in), ConcreteF16(wBits, out, in))
-			y32 := build(Concrete(&array.AF32{V: table, Shape: []int{vocab, in}}), Concrete(&array.AF32{V: w, Shape: []int{out, in}}))
+				build := func(table, w *Value) *Value {
+					return Linear(Mul(EmbeddingFrom(ids, table), scale), w, b)
+				}
+				y16 := build(Concrete16(format.dtype, tableBits, vocab, in), Concrete16(format.dtype, wBits, out, in))
+				y32 := build(Concrete(&array.AF32{V: table, Shape: []int{vocab, in}}), Concrete(&array.AF32{V: w, Shape: []int{out, in}}))
 
-			c := make([]float32, 2*2*out)
-			for i := range c {
-				c[i] = r.Float32()*2 - 1
-			}
-			run := func(y *Value) (vals, scaleGrad, bGrad []float32) {
-				roots := []*Value{y}
-				defer Free(roots)
-				if err := ForwardEvaluate(acc, roots); err != nil {
-					t.Fatal(err)
+				c := make([]float32, 2*2*out)
+				for i := range c {
+					c[i] = r.Float32()*2 - 1
 				}
-				setGrad(t, acc, y, c)
-				if err := Backpropagate(acc, roots); err != nil {
-					t.Fatal(err)
+				run := func(y *Value) (vals, scaleGrad, bGrad []float32) {
+					roots := []*Value{y}
+					defer Free(roots)
+					if err := ForwardEvaluate(acc, roots); err != nil {
+						t.Fatal(err)
+					}
+					setGrad(t, acc, y, c)
+					if err := Backpropagate(acc, roots); err != nil {
+						t.Fatal(err)
+					}
+					return get(t, y).V, grad(t, scale).V, grad(t, b).V
 				}
-				return get(t, y).V, grad(t, scale).V, grad(t, b).V
-			}
-			v16, s16, b16 := run(y16)
-			v32, s32, b32 := run(y32)
-			for _, pair := range []struct {
-				name      string
-				got, want []float32
-			}{{"y", v16, v32}, {"scale gradient", s16, s32}, {"b gradient", b16, b32}} {
-				for i := range pair.want {
-					if pair.got[i] != pair.want[i] {
-						t.Fatalf("%s[%d] = %v with F16 weights, %v with F32", pair.name, i, pair.got[i], pair.want[i])
+				v16, s16, b16 := run(y16)
+				v32, s32, b32 := run(y32)
+				for _, pair := range []struct {
+					name      string
+					got, want []float32
+				}{{"y", v16, v32}, {"scale gradient", s16, s32}, {"b gradient", b16, b32}} {
+					for i := range pair.want {
+						if pair.got[i] != pair.want[i] {
+							t.Fatalf("%s[%d] = %v with 16-bit weights, %v with F32", pair.name, i, pair.got[i], pair.want[i])
+						}
 					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
 

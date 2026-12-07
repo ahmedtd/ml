@@ -16,7 +16,8 @@ import (
 type Accelerator struct{}
 
 // cpuTensor is the tensor.Tensor implementation for Accelerator.  Exactly
-// one of a (for F32) and h (for F16) is set, until the tensor is freed.
+// one of a (for F32) and h (for F16 and BF16) is set, until the tensor is
+// freed.
 type cpuTensor struct {
 	shape []int
 	dtype tensor.DType
@@ -49,8 +50,9 @@ func host(name string, t tensor.Tensor) (*array.AF32, error) {
 	return ct.a, nil
 }
 
-// weights returns the values of a weight operand that may be F16, widening
-// an F16 tensor into scratch memory.  Call release when done with them.
+// weights returns the values of a weight operand that may be 16-bit,
+// widening a 16-bit tensor into scratch memory.  Call release when done with
+// them.
 func weights(name string, t tensor.Tensor) (vals []float32, release func(), err error) {
 	ct, err := live(name, t)
 	if err != nil {
@@ -60,8 +62,17 @@ func weights(name string, t tensor.Tensor) (vals []float32, release func(), err 
 		return ct.a.V, func() {}, nil
 	}
 	buf := getScratch(len(ct.h))
-	array.F16ToF32(*buf, ct.h)
+	widen(ct.dtype, *buf, ct.h)
 	return *buf, func() { putScratch(buf) }, nil
+}
+
+// widen converts 16-bit values of type dtype to float32.
+func widen(dtype tensor.DType, dst []float32, src []uint16) {
+	if dtype == tensor.BF16 {
+		array.BF16ToF32(dst, src)
+	} else {
+		array.F16ToF32(dst, src)
+	}
 }
 
 // hosts is host for several tensors at once; names and ts are parallel.
@@ -88,13 +99,16 @@ func (Accelerator) Alloc(shape ...int) (tensor.Tensor, error) {
 	}}, nil
 }
 
-func (Accelerator) AllocF16(shape ...int) (tensor.Tensor, error) {
+func (Accelerator) Alloc16(dtype tensor.DType, shape ...int) (tensor.Tensor, error) {
+	if !dtype.Is16() {
+		return nil, fmt.Errorf("Alloc16: %v isn't a 16-bit format", dtype)
+	}
 	if err := tensor.CheckValidShape(shape); err != nil {
 		return nil, err
 	}
 	return &cpuTensor{
 		shape: append([]int(nil), shape...),
-		dtype: tensor.F16,
+		dtype: dtype,
 		h:     make([]uint16, tensor.Size(shape)),
 	}, nil
 }
@@ -105,13 +119,13 @@ func (Accelerator) Free(t tensor.Tensor) {
 	}
 }
 
-func (Accelerator) UploadF16(dst tensor.Tensor, src []uint16) error {
+func (Accelerator) Upload16(dst tensor.Tensor, src []uint16) error {
 	d, err := live("dst", dst)
 	if err != nil {
 		return err
 	}
 	if d.h == nil {
-		return fmt.Errorf("dst is %v, want F16", d.dtype)
+		return fmt.Errorf("dst is %v, want a 16-bit format", d.dtype)
 	}
 	if len(src) != len(d.h) {
 		return fmt.Errorf("src has %d elements, but dst has shape %v", len(src), d.shape)
@@ -141,7 +155,7 @@ func (Accelerator) Download(dst *array.AF32, src tensor.Tensor) error {
 		return err
 	}
 	if s.h != nil {
-		array.F16ToF32(dst.V, s.h)
+		widen(s.dtype, dst.V, s.h)
 	} else {
 		copy(dst.V, s.a.V)
 	}

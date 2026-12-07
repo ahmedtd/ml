@@ -142,7 +142,7 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	wb, k, err := acc.weightBuffer("w", w, acc.dense, acc.denseF16)
+	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.dense, acc.denseF16, acc.denseBF16})
 	if err != nil {
 		return err
 	}
@@ -188,7 +188,7 @@ func (acc *Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	wb, k, err := acc.weightBuffer("w", w, acc.djdx, acc.djdxF16)
+	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.djdx, acc.djdxF16, acc.djdxBF16})
 	if err != nil {
 		return err
 	}

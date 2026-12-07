@@ -1,7 +1,6 @@
 package simdops
 
 import (
-	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
@@ -33,9 +32,9 @@ func (Accelerator) Embedding(w, ids, y tensor.Tensor) error {
 	for k := 0; k < n; k++ {
 		out := yv[k*dim : k*dim+dim]
 		if r := embeddingRow(iv[k], vocabSize); r >= 0 {
-			// Only the looked-up rows of an F16 table are widened.
+			// Only the looked-up rows of a 16-bit table are widened.
 			if wt.h != nil {
-				array.F16ToF32(out, wt.h[r*dim:r*dim+dim])
+				widen(wt.dtype, out, wt.h[r*dim:r*dim+dim])
 			} else {
 				copy(out, wt.a.V[r*dim:r*dim+dim])
 			}

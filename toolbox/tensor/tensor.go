@@ -31,7 +31,14 @@ const (
 	// weights: only the operands documented to accept it do, and the
 	// computation is still done in float32.
 	F16
+
+	// BF16 is bfloat16: the top 16 bits of a float32.  It is a storage
+	// format like F16, with float32's range but less precision.
+	BF16
 )
+
+// Is16 reports whether d is one of the 16-bit storage formats, F16 and BF16.
+func (d DType) Is16() bool { return d == F16 || d == BF16 }
 
 func (d DType) String() string {
 	switch d {
@@ -39,6 +46,8 @@ func (d DType) String() string {
 		return "F32"
 	case F16:
 		return "F16"
+	case BF16:
+		return "BF16"
 	}
 	return fmt.Sprintf("DType(%d)", int(d))
 }

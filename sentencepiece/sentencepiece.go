@@ -15,7 +15,6 @@ import (
 	"sync"
 	"unicode"
 	"unicode/utf8"
-
 )
 
 // The tokenizer of T5 v1.1 (and so of Flux's T5-XXL text encoder), copied
@@ -98,8 +97,8 @@ func LoadHFJSON(data []byte) (*Tokenizer, error) {
 			Split         *bool  `json:"split"`
 		} `json:"pre_tokenizer"`
 		Model struct {
-			Type         string          `json:"type"`
-			UnkID        int             `json:"unk_id"`
+			Type         string               `json:"type"`
+			UnkID        int                  `json:"unk_id"`
 			Vocab        [][2]json.RawMessage `json:"vocab"`
 			ByteFallback bool                 `json:"byte_fallback"`
 		} `json:"model"`

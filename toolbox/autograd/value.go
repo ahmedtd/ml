@@ -54,10 +54,11 @@ type Value struct {
 	// holds the initial value of a Concrete or Parameter.
 	Init *array.AF32
 
-	// InitF16, if non-nil, makes Y an F16 tensor (see
-	// toolbox.Accelerator.AllocF16), into which these raw half-precision
-	// bits are uploaded when the node is allocated.  See ConcreteF16.
-	InitF16 []uint16
+	// Init16, if non-nil, makes Y a 16-bit tensor of type Init16Type (see
+	// toolbox.Accelerator.Alloc16), into which these raw bits are uploaded
+	// when the node is allocated.  See Concrete16.
+	Init16     []uint16
+	Init16Type tensor.DType
 
 	// Conv holds the stride and padding of an OpConv2D node.
 	Conv conv.Params
@@ -116,20 +117,30 @@ func Concrete(y *array.AF32) *Value {
 	}
 }
 
-// ConcreteF16 makes a leaf node holding half-precision values, given as raw
-// IEEE bits (as stored in an F16 safetensors file).  It's for large frozen
-// weights: its tensor takes half the memory of a float32 one, and it can only
-// be used as the weight table of Linear, DenseLayer, or EmbeddingFrom.  It
-// can't be trainable, but gradients flow through Linear to its input.
-func ConcreteF16(bits []uint16, shape ...int) *Value {
+// Concrete16 makes a leaf node holding 16-bit values of type dtype
+// (tensor.F16 or tensor.BF16), given as raw bits (as stored in a
+// safetensors file).  It's for large frozen weights: its tensor takes half
+// the memory of a float32 one, and it can only be used as the weight table
+// of Linear, DenseLayer, or EmbeddingFrom.  It can't be trainable, but
+// gradients flow through Linear to its input.
+func Concrete16(dtype tensor.DType, bits []uint16, shape ...int) *Value {
+	if !dtype.Is16() {
+		panic(fmt.Sprintf("Concrete16: %v isn't a 16-bit format", dtype))
+	}
 	if tensor.Size(shape) != len(bits) {
-		panic(fmt.Sprintf("ConcreteF16: %d values for shape %v", len(bits), shape))
+		panic(fmt.Sprintf("Concrete16: %d values for shape %v", len(bits), shape))
 	}
 	return &Value{
-		Op:      OpConcrete,
-		Shape:   slices.Clone(shape),
-		InitF16: bits,
+		Op:         OpConcrete,
+		Shape:      slices.Clone(shape),
+		Init16:     bits,
+		Init16Type: dtype,
 	}
+}
+
+// ConcreteF16 is Concrete16 for IEEE half-precision values.
+func ConcreteF16(bits []uint16, shape ...int) *Value {
+	return Concrete16(tensor.F16, bits, shape...)
 }
 
 // Parameter is like Concrete, but marks the value as trainable, so that
@@ -433,8 +444,8 @@ func Allocate(acc toolbox.Accelerator, roots []*Value) error {
 		if v.DJDY != nil || !(needsGrad[v] || slices.Contains(roots, v)) {
 			continue
 		}
-		if v.InitF16 != nil {
-			return fmt.Errorf("value %d is F16, which can't have a gradient; is it Trainable or RequiresGrad?", v.ID)
+		if v.Init16 != nil {
+			return fmt.Errorf("value %d is %v, which can't have a gradient; is it Trainable or RequiresGrad?", v.ID, v.Init16Type)
 		}
 		djdy, err := acc.Alloc(v.Shape...)
 		if err != nil {
@@ -477,8 +488,8 @@ func allocateValue(acc toolbox.Accelerator, v *Value, y toolbox.Tensor) error {
 	var err error
 	switch {
 	case y != nil:
-	case v.InitF16 != nil:
-		y, err = acc.AllocF16(v.Shape...)
+	case v.Init16 != nil:
+		y, err = acc.Alloc16(v.Init16Type, v.Shape...)
 	default:
 		y, err = acc.Alloc(v.Shape...)
 	}
@@ -486,8 +497,8 @@ func allocateValue(acc toolbox.Accelerator, v *Value, y toolbox.Tensor) error {
 		return fmt.Errorf("while allocating value %d: %w", v.ID, err)
 	}
 	switch {
-	case v.InitF16 != nil:
-		err = acc.UploadF16(y, v.InitF16)
+	case v.Init16 != nil:
+		err = acc.Upload16(y, v.Init16)
 	case v.Init != nil:
 		err = acc.Upload(y, v.Init)
 	}
@@ -545,7 +556,7 @@ func (v *Value) Set(acc toolbox.Accelerator, a *array.AF32) error {
 }
 
 // DropInit releases the host copy of the node's initial value (Init or
-// InitF16), which is no longer needed once it has been uploaded: for a large
+// Init16), which is no longer needed once it has been uploaded: for a large
 // model on a GPU, that halves the process's memory.  The node must be
 // allocated.  Afterwards, Free loses the value for good: the node can't be
 // allocated again.
@@ -553,7 +564,7 @@ func (v *Value) DropInit() error {
 	if v.acc == nil {
 		return fmt.Errorf("value %d is not allocated", v.ID)
 	}
-	v.Init, v.InitF16 = nil, nil
+	v.Init, v.Init16 = nil, nil
 	v.initDropped = true
 	return nil
 }
