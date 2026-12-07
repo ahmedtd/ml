@@ -569,17 +569,31 @@ autograd node by finite differences, as in Phase 1.
       mt19937 + its normal transform). Not needed to generate images, only
       to compare with ComfyUI's images seed for seed.
 
-## Phase 12: End to end
-- [ ] `go run ./cmd/flux-generate -prompt … -seed … -steps 20 -guidance 3.5
-      -size 1024x1024 -o out.png`: text encoders, then close them, then
-      DiT + sampler, then VAE, then PNG.
-- [ ] Compare against ComfyUI's output for the same noise. Expect close but
-      not exact: 20 steps amplify small differences, and ComfyUI runs in
-      bf16.
+## Phase 12: End to end — DONE (2026-12-06)
+- [x] `go run ./cmd/flux-generate -prompt … [-seed N] [-steps 20]
+      [-guidance 3.5] [-size 1024x1024] [-o out.png]` (models from
+      `-models` or `$ML_FLUX_DIR`): text encoders on the GPU, then closed;
+      DiT + Euler sampler, then closed; VAE; PNG (8-bit as ComfyUI's
+      SaveImage, truncating). Noise from Go's PCG, seeded.
+- [x] Results look right (a fox at 512², a reading nook at 1024²).
+      Timings on the RTX 5080: encoding 13 s; 512² 8.7 s/step, 3m18s total;
+      1024² about 26 s/step, 8m58s total.
+- [ ] Not done: comparing a full 20-step image against ComfyUI's with the
+      same noise. Needs ComfyUI's seeds reproduced (Phase 11's optional
+      item) or a `-noise` input file. The 2-step golden
+      (`TestSampleMatchesComfyUI`) already checks the pipeline numerically.
+- T5-XXL needs about 10 GB of free VRAM; with other apps holding more than
+  about 6 GB, loading fails (the error says so). A CPU fallback was tried
+  and dropped: simdops is single-threaded, and T5 took over 10 minutes.
+  Fixes, if this matters: stream T5's blocks as the DiT does, or
+  multithread simdops.
 
 ## Later
 - **Performance:** a register-blocked MatMul, a fused attention kernel, and
   maybe `shader-f16` or subgroup matrix ops. simdops multithreading.
+  Overlap streaming the DiT's next block with the current block's compute;
+  keep as many blocks resident as fit. A fused GroupNorm for the VAE.
+- Streaming T5-XXL's blocks, so text encoding works with less free VRAM.
 - Batch > 1 (modulation needs `[B, 1, D]` broadcast), Flux-schnell (no
   `guidance_in`, 4 steps), img2img (needs the VAE encoder).
 - **LoRA finetuning:** the VAE encoder; a conditioning cache for captions
@@ -615,8 +629,9 @@ autograd node by finite differences, as in Phase 1.
   allocates only outputs; `Allocate`/`Backpropagate` give DJDY only to
   roots and nodes on a path to something trainable, so a frozen graph has
   no gradient memory. `autograd.Infer(acc, roots)` is a forward pass that
-  recycles each intermediate's tensor (pooled by shape) once its consumers
-  have run, so peak memory is the live activations; afterwards only the
+  recycles each intermediate's tensor once its consumers have run (pooled
+  by size since Phase 10, reshaped to fit, with sizes no longer needed
+  freed before new allocations), so peak memory is the live activations; afterwards only the
   leaves and roots hold values. No `Free` (which syncs the GPU) inside the
   pass.
 - **TODO: make test inputs self-provisioning.** Today the large-file tests
@@ -669,3 +684,10 @@ autograd node by finite differences, as in Phase 1.
   `clip-implementation-tracker.md` and extended with Part 2, the plan for
   end-to-end Flux image generation (Phases 7–12). Next: Phase 7, starting
   with the device limits and BF16 storage.
+- 2026-12-06: Part 2 done, Phases 7–12. Flux-dev generates images end to
+  end: `cmd/flux-generate`. Each piece matches ComfyUI in fp32 (DiT, VAE,
+  sampling). Along the way: a go-wgpu fork with Vulkan limit fixes
+  (branch `vulkan-max-buffer-size`, used via the gitignored `go.work`;
+  filing upstream is yours to do), BF16 storage, weight streaming, and an
+  `Inferrer` pool by size. Next, if wanted: performance (see Later), seed
+  reproduction for image-level comparison with ComfyUI, then LoRA.
