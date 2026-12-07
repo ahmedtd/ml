@@ -69,9 +69,9 @@ func CausalMask(t int) *Value {
 // HeadAttention is unmasked scaled dot-product attention on queries, keys,
 // and values already split into heads:
 //
-//	softmax(scale * Q Kᵀ) V
-//   - q: (B, H, Tq, Dh)
-//   - k, v: (B, H, Tk, Dh)
+//		softmax(scale * Q Kᵀ) V
+//	  - q: (B, H, Tq, Dh)
+//	  - k, v: (B, H, Tk, Dh)
 //
 // Result has shape (B, H, Tq, Dh).
 //
