@@ -78,8 +78,7 @@ func NewTextEncoders(clipEnc *clip.Encoder, t5Enc *t5.Encoder) (*TextEncoders, e
 }
 
 // LoadTextEncoders loads clip_l.safetensors and t5xxl_fp16.safetensors (or
-// equivalents) onto acc. T5-XXL takes about 9.2 GiB of accelerator memory and,
-// while loading, about 10 GB of host memory.
+// equivalents) onto acc. T5-XXL takes about 9.2 GiB of accelerator memory.
 func LoadTextEncoders(acc toolbox.Accelerator, clipPath, t5Path string) (*TextEncoders, error) {
 	clipEnc, err := loadCLIP(acc, clipPath)
 	if err != nil {
@@ -126,12 +125,12 @@ func loadCLIP(acc toolbox.Accelerator, path string) (*clip.Encoder, error) {
 }
 
 func loadT5(acc toolbox.Accelerator, path string) (*t5.Encoder, error) {
-	fh, f, err := openSafeTensors(path)
+	f, err := array.MapSafeTensors(path)
 	if err != nil {
 		return nil, err
 	}
-	defer fh.Close()
-	m, err := t5.Load(f, t5.XXL)
+	defer f.Close() // NewEncoder drops its views of it
+	m, err := t5.LoadMapped(f, t5.XXL)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}

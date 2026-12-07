@@ -80,7 +80,12 @@ func (m *Model) Parameters() []*autograd.Value {
 // The large weights (embedding and linear layers) keep their F16 storage if
 // the checkpoint has it; anything else is converted to float32.
 func Load(f *array.SafeTensorsFile, cfg Config) (*Model, error) {
-	l := loader{f: f}
+	return load(f, f.Read16, cfg)
+}
+
+// load is Load, with read16 to read F16 tensors.
+func load(f *array.SafeTensorsFile, read16 func(name string) ([]uint16, string, error), cfg Config) (*Model, error) {
+	l := loader{f: f, read16: read16}
 	inner := cfg.Heads * cfg.HeadDim
 	m := &Model{
 		Config:       cfg,
@@ -110,8 +115,9 @@ func Load(f *array.SafeTensorsFile, cfg Config) (*Model, error) {
 
 // loader reads tensors, remembering the first error.
 type loader struct {
-	f   *array.SafeTensorsFile
-	err error
+	f      *array.SafeTensorsFile
+	read16 func(name string) ([]uint16, string, error)
+	err    error
 }
 
 func (l *loader) check(name string, shape []int) bool {
@@ -151,7 +157,7 @@ func (l *loader) weight(name string, shape ...int) *autograd.Value {
 	if l.f.Tensors[name].DType != "F16" {
 		return l.f32(name, shape...)
 	}
-	bits, err := l.f.ReadF16(name)
+	bits, _, err := l.read16(name)
 	if err != nil {
 		l.err = err
 		return nil

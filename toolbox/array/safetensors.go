@@ -186,13 +186,11 @@ func (f *SafeTensorsFile) Read16(name string) ([]uint16, string, error) {
 	if info.DType != "F16" && info.DType != "BF16" {
 		return nil, "", fmt.Errorf("tensor %q is %s, not F16 or BF16", name, info.DType)
 	}
-	raw := make([]byte, 2*info.NumElements())
+	// As in ReadAF32, this assumes a little-endian host.
+	bits := make([]uint16, info.NumElements())
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(bits))), 2*len(bits))
 	if err := f.ReadBytes(name, raw); err != nil {
 		return nil, "", err
-	}
-	bits := make([]uint16, info.NumElements())
-	for i := range bits {
-		bits[i] = binary.LittleEndian.Uint16(raw[2*i:])
 	}
 	return bits, info.DType, nil
 }
