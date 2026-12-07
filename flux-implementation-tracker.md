@@ -570,11 +570,13 @@ autograd node by finite differences, as in Phase 1.
       to compare with ComfyUI's images seed for seed.
 
 ## Phase 12: End to end — DONE (2026-12-06)
-- [x] `go run ./cmd/flux-generate -prompt … [-seed N] [-steps 20]
-      [-guidance 3.5] [-size 1024x1024] [-o out.png]` (models from
-      `-models` or `$ML_FLUX_DIR`): text encoders on the GPU, then closed;
-      DiT + Euler sampler, then closed; VAE; PNG (8-bit as ComfyUI's
-      SaveImage, truncating). Noise from Go's PCG, seeded.
+- [x] `go run ./cmd/flux-generate -model path/to/flux1-dev.safetensors
+      -prompt … [-seed N] [-steps 20] [-guidance 3.5] [-size 1024x1024]
+      [-o out.jpg]`: text encoders on the GPU, then closed; DiT + Euler
+      sampler, then closed; VAE; JPEG (or PNG for `.png`), 8-bit as
+      ComfyUI's SaveImage converts (truncating). `-clip`, `-t5` and `-vae`
+      default to ComfyUI's layout next to `-model`'s directory. Noise from
+      Go's PCG, seeded.
 - [x] Results look right (a fox at 512², a reading nook at 1024²).
       Timings on the RTX 5080: encoding 13 s; 512² 8.7 s/step, 3m18s total;
       1024² about 26 s/step, 8m58s total.

@@ -3,13 +3,18 @@
 // with FluxGuidance, ModelSamplingFlux, KSampler (euler, simple, cfg 1), and
 // VAEDecode.
 //
-//	go run ./cmd/flux-generate -prompt "a red fox in the snow" -o fox.png
+//	go run ./cmd/flux-generate -model .../flux1-dev.safetensors \
+//		-prompt "a red fox in the snow" -o fox.jpg
 //
-// The models are read from ComfyUI's models directory (-models, default
-// $ML_FLUX_DIR): text_encoders/clip_l.safetensors,
-// text_encoders/t5xxl_fp16.safetensors, diffusion_models/flux1-dev.safetensors
-// and vae/ae.safetensors. They don't all fit in GPU memory at once, so each
-// stage loads its model and frees it before the next.
+// -model is the diffusion model: a Flux-dev checkpoint with BF16 or F16
+// weights, named as BFL's flux1-dev.safetensors names them. The text
+// encoders and the VAE are -clip, -t5 and -vae; by default they're found as
+// ComfyUI lays them out, next to the model's directory:
+// ../text_encoders/clip_l.safetensors, ../text_encoders/t5xxl_fp16.safetensors
+// and ../vae/ae.safetensors. The models don't all fit in GPU memory at
+// once, so each stage loads its model and frees it before the next.
+//
+// The image is written as a JPEG, or as a PNG if -o ends in .png.
 //
 // The noise is seeded, but not as ComfyUI seeds it, so the same seed gives a
 // different image than ComfyUI's.
@@ -21,6 +26,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"log"
 	"math/rand/v2"
@@ -38,7 +44,10 @@ import (
 
 func main() {
 	var (
-		models   = flag.String("models", os.Getenv("ML_FLUX_DIR"), "ComfyUI's models directory")
+		model    = flag.String("model", "", "the diffusion model, a Flux-dev .safetensors file (required)")
+		clipPath = flag.String("clip", "", "CLIP-L .safetensors (default: ../text_encoders/clip_l.safetensors from -model's directory)")
+		t5Path   = flag.String("t5", "", "T5-XXL .safetensors (default: ../text_encoders/t5xxl_fp16.safetensors from -model's directory)")
+		vaePath  = flag.String("vae", "", "VAE .safetensors (default: ../vae/ae.safetensors from -model's directory)")
 		prompt   = flag.String("prompt", "", "the prompt, in ComfyUI's syntax (\"(text:1.2)\" weights text)")
 		t5Prompt = flag.String("t5-prompt", "", "a different prompt for T5-XXL (default: -prompt)")
 		size     = flag.String("size", "1024x1024", "image size, WIDTHxHEIGHT, multiples of 16")
@@ -46,11 +55,30 @@ func main() {
 		guidance = flag.Float64("guidance", 3.5, "distilled guidance (FluxGuidance)")
 		seed     = flag.Uint64("seed", 0, "noise seed (0: random)")
 		shift    = flag.Float64("shift", 0, "schedule shift (default: ModelSamplingFlux's, from the size)")
-		out      = flag.String("o", "flux.png", "output PNG")
+		out      = flag.String("o", "flux.jpg", "output image: JPEG, or PNG if it ends in .png")
+		quality  = flag.Int("quality", 95, "JPEG quality, 1 to 100")
 	)
 	flag.Parse()
-	if *models == "" {
-		log.Fatal("set -models or $ML_FLUX_DIR to ComfyUI's models directory")
+	if *model == "" {
+		log.Fatal("-model is required: the diffusion model's .safetensors file")
+	}
+	// ComfyUI's layout: models/{diffusion_models,text_encoders,vae}.
+	modelsDir := filepath.Dir(filepath.Dir(*model))
+	orDefault := func(p *string, rel ...string) {
+		if *p == "" {
+			*p = filepath.Join(append([]string{modelsDir}, rel...)...)
+		}
+	}
+	orDefault(clipPath, "text_encoders", "clip_l.safetensors")
+	orDefault(t5Path, "text_encoders", "t5xxl_fp16.safetensors")
+	orDefault(vaePath, "vae", "ae.safetensors")
+	for _, p := range []string{*model, *clipPath, *t5Path, *vaePath} {
+		if _, err := os.Stat(p); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if *quality < 1 || *quality > 100 {
+		log.Fatalf("bad -quality %d: want 1 to 100", *quality)
 	}
 	if *prompt == "" {
 		log.Fatal("-prompt is required")
@@ -70,9 +98,10 @@ func main() {
 	}
 
 	err = generate(config{
-		models: *models, prompt: *prompt, t5Prompt: *t5Prompt,
+		model: *model, clip: *clipPath, t5: *t5Path, vae: *vaePath,
+		prompt: *prompt, t5Prompt: *t5Prompt,
 		width: width, height: height, steps: *steps, guidance: float32(*guidance),
-		seed: *seed, shift: *shift, out: *out,
+		seed: *seed, shift: *shift, out: *out, quality: *quality,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -80,12 +109,14 @@ func main() {
 }
 
 type config struct {
-	models, prompt, t5Prompt string
-	width, height, steps     int
-	guidance                 float32
-	seed                     uint64
-	shift                    float64
-	out                      string
+	model, clip, t5, vae string
+	prompt, t5Prompt     string
+	width, height, steps int
+	quality              int
+	guidance             float32
+	seed                 uint64
+	shift                float64
+	out                  string
 }
 
 func parseSize(s string) (w, h int, err error) {
@@ -119,7 +150,7 @@ func generate(c config) error {
 	log.Printf("encoded in %v: %d T5 tokens", time.Since(start).Round(time.Millisecond), cond.Txt.Shape[0])
 
 	// Sampling.
-	dit, err := flux.LoadDiT(acc, filepath.Join(c.models, "diffusion_models", "flux1-dev.safetensors"), flux.Dev)
+	dit, err := flux.LoadDiT(acc, c.model, flux.Dev)
 	if err != nil {
 		return err
 	}
@@ -146,7 +177,7 @@ func generate(c config) error {
 	log.Printf("step %d/%d took %v", c.steps, c.steps, time.Since(stepStart).Round(time.Millisecond))
 
 	// Decoding.
-	vae, err := flux.LoadVAE(acc, filepath.Join(c.models, "vae", "ae.safetensors"), flux.FluxVAE)
+	vae, err := flux.LoadVAE(acc, c.vae, flux.FluxVAE)
 	if err != nil {
 		return err
 	}
@@ -155,7 +186,7 @@ func generate(c config) error {
 	if err != nil {
 		return err
 	}
-	if err := writePNG(c.out, img); err != nil {
+	if err := writeImage(c.out, img, c.quality); err != nil {
 		return err
 	}
 	log.Printf("wrote %s in %v", c.out, time.Since(start).Round(time.Second))
@@ -166,9 +197,7 @@ func generate(c config) error {
 // it. (The CPU backend is single-threaded, and takes over 10 minutes.)
 func encode(c config, acc toolbox.Accelerator) (*flux.Conditioning, error) {
 	log.Printf("encoding the prompt")
-	enc, err := flux.LoadTextEncoders(acc,
-		filepath.Join(c.models, "text_encoders", "clip_l.safetensors"),
-		filepath.Join(c.models, "text_encoders", "t5xxl_fp16.safetensors"))
+	enc, err := flux.LoadTextEncoders(acc, c.clip, c.t5)
 	if err != nil {
 		return nil, fmt.Errorf("loading the text encoders (T5-XXL needs about 10 GB of free GPU memory): %w", err)
 	}
@@ -176,9 +205,10 @@ func encode(c config, acc toolbox.Accelerator) (*flux.Conditioning, error) {
 	return enc.Encode(c.prompt, c.t5Prompt, c.guidance)
 }
 
-// writePNG writes an image (H, W, 3) with values in [0, 1], converting to 8
-// bits as ComfyUI's SaveImage does (truncating 255x).
-func writePNG(path string, a *array.AF32) error {
+// writeImage writes an image (H, W, 3) with values in [0, 1] as a PNG if
+// path ends in .png, and otherwise as a JPEG of the given quality. It
+// converts to 8 bits as ComfyUI's SaveImage does (truncating 255x).
+func writeImage(path string, a *array.AF32, quality int) error {
 	h, w := a.Shape[0], a.Shape[1]
 	img := image.NewNRGBA(image.Rect(0, 0, w, h))
 	for y := range h {
@@ -192,5 +222,11 @@ func writePNG(path string, a *array.AF32) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(png.Encode(f, img), f.Close())
+	var err2 error
+	if strings.EqualFold(filepath.Ext(path), ".png") {
+		err2 = png.Encode(f, img)
+	} else {
+		err2 = jpeg.Encode(f, img, &jpeg.Options{Quality: quality})
+	}
+	return errors.Join(err2, f.Close())
 }
