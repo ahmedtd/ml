@@ -19,7 +19,7 @@ import (
 	"github.com/gogpu/wgpu"
 )
 
-func newTestAccelerator(t *testing.T) *Accelerator {
+func newTestAccelerator(t testing.TB) *Accelerator {
 	t.Helper()
 	acc, err := NewAccelerator(nil)
 	if errors.Is(err, ErrNoAdapter) {

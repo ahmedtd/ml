@@ -628,7 +628,8 @@ autograd node by finite differences, as in Phase 1.
     buffer has the matrix's element type. Our prototype loads fp8 or bf16
     weights and f32 activations, and converts them to bf16 in the shader. A
     WGSL version would need bf16/fp8 additions, or f16 weights and
-    activations (f16 overflows above 65504, so check Flux's activations).
+    activations. f16 overflows above 65504, and Flux's activations reach
+    226,000, so plain f16 won't do.
   - **Porting it** means naga's parser, IR, validator and SPIR-V writer, plus
     wgpu's feature flag and properties query. naga already has Rust's test
     shaders and expected IR for it.
@@ -749,3 +750,14 @@ autograd node by finite differences, as in Phase 1.
   yet. Attention wasn't tried. Next, if wanted: production kernels for Dense
   and attention with the fp32 ones as fallback, then weight streaming (about
   2 s per step), which becomes the largest cost.
+- 2026-12-07: Tensor cores, part 1: Dense and MatMul in bf16
+  (`wgpuops/coopmat.go`, GLSL in `wgpuops/spirv`, recompiled by `go
+  generate`). Opt-in with `Accelerator.SetBF16`; `flux-generate` uses it for
+  sampling unless `-fp32`. A 1024² step went from 24 s to 4.2 s, and a
+  20-step image from 8.5 min to 1m47s. Operands are converted to bf16 in
+  a separate pass: converting inside the kernel works on NVIDIA but fails
+  Vulkan validation. Against ComfyUI's fp32 reference, the DiT's largest
+  output error is 6.1% of the largest output; ComfyUI's own model in bf16 is
+  at 8.4%. The fork's `cooperative-matrix` branch gained
+  `Adapter.CooperativeMatrixProperties`; without the fork, everything falls
+  back to fp32. Next: attention overhead, then weight streaming.

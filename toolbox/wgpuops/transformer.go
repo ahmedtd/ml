@@ -560,10 +560,12 @@ func (acc *Accelerator) MatMul(a, b, y tensor.Tensor, p matmul.Params) error {
 	if g.Batch*g.M*g.N == 0 {
 		return nil
 	}
+	if acc.useCoop(g.M) && !p.TransA && !p.Accumulate {
+		return acc.matMulCoop(a, b, bufs[2], g)
+	}
 	wgX, wgY := ceilDiv(g.N, tileSize), ceilDiv(g.M, tileSize)
-	maxWG := int(acc.limits.MaxComputeWorkgroupsPerDimension)
-	if wgX > maxWG || wgY > maxWG || g.Batch > maxWG {
-		return fmt.Errorf("matmul dispatch of %dx%dx%d workgroups exceeds device limit of %d per dimension", wgX, wgY, g.Batch, maxWG)
+	if err := acc.checkTiles("matmul", wgX, wgY, g.Batch); err != nil {
+		return err
 	}
 	var flags uint32
 	if p.TransA {

@@ -14,6 +14,9 @@
 // and ../vae/ae.safetensors. The models don't all fit in GPU memory at
 // once, so each stage loads its model and frees it before the next.
 //
+// On GPUs with tensor cores, sampling multiplies matrices in bf16, which is
+// many times faster; -fp32 turns that off. See wgpuops.Accelerator.SetBF16.
+//
 // The image is written as a JPEG, or as a PNG if -o ends in .png.
 //
 // The noise is seeded, but not as ComfyUI seeds it, so the same seed gives a
@@ -56,6 +59,7 @@ func main() {
 		seed     = flag.Uint64("seed", 0, "noise seed (0: random)")
 		shift    = flag.Float64("shift", 0, "schedule shift (default: ModelSamplingFlux's, from the size)")
 		out      = flag.String("o", "flux.jpg", "output image: JPEG, or PNG if it ends in .png")
+		fp32     = flag.Bool("fp32", false, "sample in fp32 even if the GPU has fast bf16 hardware (much slower)")
 		quality  = flag.Int("quality", 95, "JPEG quality, 1 to 100")
 	)
 	flag.Parse()
@@ -101,7 +105,7 @@ func main() {
 		model: *model, clip: *clipPath, t5: *t5Path, vae: *vaePath,
 		prompt: *prompt, t5Prompt: *t5Prompt,
 		width: width, height: height, steps: *steps, guidance: float32(*guidance),
-		seed: *seed, shift: *shift, out: *out, quality: *quality,
+		seed: *seed, shift: *shift, out: *out, quality: *quality, fp32: *fp32,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -117,6 +121,7 @@ type config struct {
 	seed                 uint64
 	shift                float64
 	out                  string
+	fp32                 bool
 }
 
 func parseSize(s string) (w, h int, err error) {
@@ -149,7 +154,12 @@ func generate(c config) error {
 	}
 	log.Printf("encoded in %v: %d T5 tokens", time.Since(start).Round(time.Millisecond), cond.Txt.Shape[0])
 
-	// Sampling.
+	// Sampling, in bf16 as ComfyUI does. The other models are fast enough in
+	// fp32.
+	precision := "fp32"
+	if !c.fp32 && acc.SetBF16(true) {
+		precision = "bf16"
+	}
 	dit, err := flux.LoadDiT(acc, c.model, flux.Dev)
 	if err != nil {
 		return err
@@ -161,7 +171,7 @@ func generate(c config) error {
 		noise.V[i] = float32(r.NormFloat64())
 	}
 	sigmas := flux.Sigmas(c.shift, c.steps)
-	log.Printf("sampling %dx%d, %d steps, seed %d, shift %.4f, guidance %g", c.width, c.height, c.steps, c.seed, c.shift, c.guidance)
+	log.Printf("sampling %dx%d in %s, %d steps, seed %d, shift %.4f, guidance %g", c.width, c.height, precision, c.steps, c.seed, c.shift, c.guidance)
 	stepStart := time.Now()
 	latent, err := flux.SampleEuler(dit.Velocity(cond.Txt, cond.Vec, cond.Guidance), noise, sigmas, flux.FluxVAE,
 		func(i int, _ *array.AF32) {
@@ -171,6 +181,7 @@ func generate(c config) error {
 			stepStart = time.Now()
 		})
 	dit.Close()
+	acc.SetBF16(false)
 	if err != nil {
 		return err
 	}

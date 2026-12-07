@@ -76,22 +76,31 @@ func TestRopeTablesMatchComfyUI(t *testing.T) {
 // latent, and compares the activations with ComfyUI's, run in fp32 by
 // python/gen_flux_golden.py dit.
 func TestDiTMatchesComfyUI(t *testing.T) {
-	testDiT(t, "flux1-dev.safetensors", "flux_dit.safetensors")
+	testDiT(t, "flux1-dev.safetensors", "flux_dit.safetensors", false)
 }
 
 // TestFP8DiTMatchesComfyUI is TestDiTMatchesComfyUI for a finetune whose
 // weights are all F8_E4M3, with prefixed names.
 func TestFP8DiTMatchesComfyUI(t *testing.T) {
-	testDiT(t, "cyberrealisticFlux_v25.safetensors", "flux_dit_fp8.safetensors")
+	testDiT(t, "cyberrealisticFlux_v25.safetensors", "flux_dit_fp8.safetensors", false)
 }
 
-func testDiT(t *testing.T, checkpoint, goldenFile string) {
+// TestBF16DiTMatchesComfyUI is TestFP8DiTMatchesComfyUI with the products in
+// bfloat16, still compared with ComfyUI's fp32 activations.
+func TestBF16DiTMatchesComfyUI(t *testing.T) {
+	testDiT(t, "cyberrealisticFlux_v25.safetensors", "flux_dit_fp8.safetensors", true)
+}
+
+func testDiT(t *testing.T, checkpoint, goldenFile string, bf16 bool) {
 	ref := golden.OpenGolden(t, goldenFile, "dit (python/gen_flux_golden.py, with --checkpoint "+checkpoint+" --out "+goldenFile+")")
 	path := filepath.Join(fluxDir(t), "diffusion_models", checkpoint)
 	if _, err := os.Stat(path); err != nil {
 		t.Skip(err)
 	}
 	acc := gpu(t)
+	if bf16 && !acc.SetBF16(true) {
+		t.Skip("no bfloat16 hardware")
+	}
 
 	start := time.Now()
 	d, err := LoadDiT(acc, path, Dev)
@@ -126,6 +135,17 @@ func testDiT(t *testing.T, checkpoint, goldenFile string) {
 		"single.0": 1e-3, "single.1": 1e-3, "single.37": 1e-3,
 		"final": 1e-3,
 	}
+	outTolerance := 1e-3
+	if bf16 {
+		// About the errors of ComfyUI's model run in bfloat16 throughout,
+		// against the same fp32 reference.
+		for name := range tolerance {
+			tolerance[name] = 1.2e-2
+		}
+		tolerance["single.37"] = 1.7e-2
+		tolerance["final"] = 8.4e-2
+		outTolerance = 8.4e-2
+	}
 	d.Trace = func(name string, v *autograd.Value) error {
 		rtol, ok := tolerance[name]
 		if !ok {
@@ -151,7 +171,7 @@ func testDiT(t *testing.T, checkpoint, goldenFile string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	golden.CompareArray(t, ref, "out", batched(latent), 0, 1e-3)
+	golden.CompareArray(t, ref, "out", batched(latent), 0, outTolerance)
 
 	// A second pass reuses everything, so it's the steady-state time.
 	start = time.Now()

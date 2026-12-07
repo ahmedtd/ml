@@ -142,11 +142,6 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.dense, acc.denseF16, acc.denseBF16, acc.denseF8})
-	if err != nil {
-		return err
-	}
-	bufs = []*buffer{bufs[0], wb, bufs[1], bufs[2]}
 	batchSize, inputSize, outputSize, err := tensor.DenseShapes(w, x, "x")
 	if err != nil {
 		return err
@@ -157,6 +152,14 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	if err := tensor.CheckBatchShape("y", y, x, outputSize); err != nil {
 		return err
 	}
+	if acc.useCoop(batchSize) {
+		return acc.denseCoop(w, x, bufs[1], bufs[2], batchSize, inputSize, outputSize)
+	}
+	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.dense, acc.denseF16, acc.denseBF16, acc.denseF8})
+	if err != nil {
+		return err
+	}
+	bufs = []*buffer{bufs[0], wb, bufs[1], bufs[2]}
 	return acc.runTiled(k, batchSize*outputSize,
 		ceilDiv(outputSize, tileSize), ceilDiv(batchSize, tileSize), bufs,
 		uint32(batchSize), uint32(inputSize), uint32(outputSize))

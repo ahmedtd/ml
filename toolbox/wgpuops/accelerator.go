@@ -89,6 +89,10 @@ type Accelerator struct {
 	slice                *kernel
 	rope                 *kernel
 
+	// coop are the bfloat16 kernels, used if bf16 is set.  See SetBF16.
+	coop coopKernels
+	bf16 bool
+
 	// nextID numbers buffers, for cache keys.  IDs are never reused.
 	nextID uint64
 
@@ -181,10 +185,16 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	// Ask for everything the adapter supports, not WebGPU's portable
 	// defaults: the default 256 MiB max buffer size is far too small for
 	// large models' weights and activations.
-	acc.device, err = acc.adapter.RequestDevice(&wgpu.DeviceDescriptor{
+	desc := &wgpu.DeviceDescriptor{
 		Label:          "wgpuops",
 		RequiredLimits: acc.adapter.Limits(),
-	})
+	}
+	coop := coopSupported(acc.adapter)
+	if coop {
+		// The compiled kernels declare SPIR-V's Float16 capability.
+		desc.RequiredFeatures = gputypes.Features(gputypes.FeatureShaderF16)
+	}
+	acc.device, err = acc.adapter.RequestDevice(desc)
 	if err != nil {
 		return nil, fmt.Errorf("while requesting wgpu device: %w", err)
 	}
@@ -247,8 +257,13 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		{&acc.slice, "slice", sliceWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
 		{&acc.rope, "rope", ropeWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
 	} {
-		*k.dst, err = newKernel(acc.device, k.label, k.wgsl, k.bindings...)
+		*k.dst, err = newKernel(acc.device, &wgpu.ShaderModuleDescriptor{Label: k.label, WGSL: k.wgsl}, k.bindings...)
 		if err != nil {
+			return nil, err
+		}
+	}
+	if coop {
+		if err := acc.newCoopKernels(); err != nil {
 			return nil, err
 		}
 	}
@@ -257,7 +272,7 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 }
 
 func (acc *Accelerator) kernels() []*kernel {
-	return []*kernel{
+	return append(acc.coop.all(),
 		acc.dense, acc.djdw, acc.djdx, acc.colSumAccumulate, acc.colSumPartial,
 		acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx, acc.add, acc.addInto,
 		acc.relu, acc.reluBackprop, acc.crossEntropyGrad, acc.adam,
@@ -269,7 +284,7 @@ func (acc *Accelerator) kernels() []*kernel {
 		acc.denseBF16, acc.djdxBF16, acc.embeddingBF16,
 		acc.denseF8, acc.djdxF8, acc.embeddingF8,
 		acc.slice, acc.rope,
-	}
+	)
 }
 
 // AdapterInfo describes the adapter the Accelerator is running on.
@@ -294,6 +309,12 @@ func (acc *Accelerator) Close() {
 		t.b.buf.Release()
 		t.b = nil
 		delete(acc.tensors, id)
+	}
+	for i, b := range acc.coop.operands {
+		if b != nil {
+			b.buf.Release()
+			acc.coop.operands[i] = nil
+		}
 	}
 	for i, s := range acc.stages {
 		if s != nil {
@@ -781,7 +802,8 @@ type kernel struct {
 	pipeline *wgpu.ComputePipeline
 }
 
-func newKernel(device *wgpu.Device, label, wgsl string, bindings ...gputypes.BufferBindingType) (_ *kernel, retErr error) {
+func newKernel(device *wgpu.Device, shader *wgpu.ShaderModuleDescriptor, bindings ...gputypes.BufferBindingType) (_ *kernel, retErr error) {
+	label := shader.Label
 	k := &kernel{label: label, bindings: bindings}
 	defer func() {
 		if retErr != nil {
@@ -790,10 +812,7 @@ func newKernel(device *wgpu.Device, label, wgsl string, bindings ...gputypes.Buf
 	}()
 
 	var err error
-	k.shader, err = device.CreateShaderModule(&wgpu.ShaderModuleDescriptor{
-		Label: label,
-		WGSL:  wgsl,
-	})
+	k.shader, err = device.CreateShaderModule(shader)
 	if err != nil {
 		return nil, fmt.Errorf("while creating %s shader module: %w", label, err)
 	}

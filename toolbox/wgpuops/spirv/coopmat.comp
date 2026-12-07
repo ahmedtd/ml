@@ -1,0 +1,196 @@
+#version 460
+
+// Matrix products on cooperative matrix hardware (NVIDIA's tensor cores).
+// See coopmat.go, which lists the variants. They're compiled by compile.py:
+// run "go generate" in the parent directory after changing this file.
+//
+// All variants compute
+//
+//	y[i, j] = scale * sum_k a[i, k] * b[k, j] + bias[j]
+//
+// with a (M, K), y (M, N), and b stored as (N, K) if TRANSB and (K, N) if
+// not. a and b are bfloat16; bias, y and the sum are f32. Macros:
+//
+//	TRANSB  b is stored as (N, K)
+//	BIAS    there's a bias (and no scale or batches); otherwise there's a
+//	        scale, and the matrices are stacked in batches
+//
+// Each workgroup is one subgroup of 32 invocations, and computes a 64x64 tile
+// of y as 4x4 blocks of 16x16.
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32) in;
+
+layout(binding = 0) readonly buffer ABuf { bfloat16_t a[]; };
+layout(binding = 1) readonly buffer BBuf { bfloat16_t b[]; };
+#ifdef BIAS
+layout(binding = 2) readonly buffer BiasBuf { float bias[]; };
+layout(binding = 3) writeonly buffer YBuf { float y[]; };
+layout(binding = 4) uniform Params { uint M, K, N, pad; };
+#else
+layout(binding = 2) writeonly buffer YBuf { float y[]; };
+layout(binding = 3) uniform Params { uint M, K, N; float scale; };
+#endif
+
+const uint S = 16;     // block size
+const uint BLOCKS = 4; // blocks per tile, along each axis
+
+#define MAT(T, use) coopmat<T, gl_ScopeSubgroup, S, S, use>
+#define MatA MAT(bfloat16_t, gl_MatrixUseA)
+#define MatB MAT(bfloat16_t, gl_MatrixUseB)
+#define MatY MAT(float, gl_MatrixUseAccumulator)
+
+const int ROWS = gl_CooperativeMatrixLayoutRowMajor;
+const int COLS = gl_CooperativeMatrixLayoutColumnMajor;
+
+// A block that's partly outside its matrix goes through these, row-major:
+// cooperative matrix loads and stores aren't bounds-checked.
+shared bfloat16_t inStage[S * S];
+shared float outStage[S * S];
+
+uint aBase, bBase, yBase;
+
+// FOR_STAGE runs its body for every (r, c) of a stage, spread over the
+// workgroup.
+#define FOR_STAGE for (uint e = gl_LocalInvocationID.x, r = e / S, c = e % S; e < S * S; e += 32, r = e / S, c = e % S)
+
+uint bIndex(uint k, uint j) {
+#ifdef TRANSB
+    return bBase + j * K + k;
+#else
+    return bBase + k * N + j;
+#endif
+}
+
+MatA loadA(uint i, uint k) {
+    MatA m;
+    coopMatLoad(m, a, aBase + i * K + k, K, ROWS);
+    return m;
+}
+
+MatA loadAEdge(uint i, uint k) {
+    if (i + S <= M && k + S <= K) {
+        return loadA(i, k);
+    }
+    barrier();
+    FOR_STAGE {
+        inStage[e] = bfloat16_t(0.0);
+        if (i + r < M && k + c < K) {
+            inStage[e] = a[aBase + (i + r) * K + k + c];
+        }
+    }
+    barrier();
+    MatA m;
+    coopMatLoad(m, inStage, 0, S, ROWS);
+    return m;
+}
+
+MatB loadB(uint k, uint j) {
+    MatB m;
+#ifdef TRANSB
+    coopMatLoad(m, b, bIndex(k, j), K, COLS);
+#else
+    coopMatLoad(m, b, bIndex(k, j), N, ROWS);
+#endif
+    return m;
+}
+
+MatB loadBEdge(uint k, uint j) {
+    if (k + S <= K && j + S <= N) {
+        return loadB(k, j);
+    }
+    barrier();
+    FOR_STAGE {
+        inStage[e] = bfloat16_t(0.0);
+        if (k + r < K && j + c < N) {
+            inStage[e] = b[bIndex(k + r, j + c)];
+        }
+    }
+    barrier();
+    MatB m;
+    coopMatLoad(m, inStage, 0, S, ROWS);
+    return m;
+}
+
+void main() {
+#ifdef BIAS
+    // See "Large grids" in shaders.go.
+    const uint ty = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    aBase = bBase = yBase = 0;
+#else
+    const uint ty = gl_WorkGroupID.y;
+    aBase = gl_WorkGroupID.z * M * K;
+    bBase = gl_WorkGroupID.z * K * N;
+    yBase = gl_WorkGroupID.z * M * N;
+#endif
+    const uint i0 = ty * S * BLOCKS, j0 = gl_WorkGroupID.x * S * BLOCKS;
+    if (i0 >= M) {
+        return;
+    }
+
+    MatY acc[BLOCKS][BLOCKS];
+    [[unroll]] for (uint q = 0; q < BLOCKS; q++) {
+        MatY init = MatY(0.0);
+#ifdef BIAS
+        const uint j = j0 + q * S;
+        barrier();
+        FOR_STAGE {
+            outStage[e] = j + c < N ? bias[j + c] : 0.0;
+        }
+        barrier();
+        coopMatLoad(init, outStage, 0, S, ROWS);
+#endif
+        [[unroll]] for (uint p = 0; p < BLOCKS; p++) {
+            acc[p][q] = init;
+        }
+    }
+
+#define STEP(LOAD_A, LOAD_B) { \
+        MatA ma[BLOCKS]; \
+        [[unroll]] for (uint p = 0; p < BLOCKS; p++) { \
+            ma[p] = LOAD_A(i0 + p * S, k); \
+        } \
+        [[unroll]] for (uint q = 0; q < BLOCKS; q++) { \
+            const MatB mb = LOAD_B(k, j0 + q * S); \
+            [[unroll]] for (uint p = 0; p < BLOCKS; p++) { \
+                acc[p][q] = coopMatMulAdd(ma[p], mb, acc[p][q]); \
+            } \
+        } \
+    }
+
+    uint k = 0;
+    const bool whole = i0 + S * BLOCKS <= M && j0 + S * BLOCKS <= N;
+    if (whole) {
+        for (; k + S <= K; k += S) STEP(loadA, loadB)
+    }
+    for (; k < K; k += S) STEP(loadAEdge, loadBEdge)
+
+    [[unroll]] for (uint p = 0; p < BLOCKS; p++) {
+        [[unroll]] for (uint q = 0; q < BLOCKS; q++) {
+            const uint i = i0 + p * S, j = j0 + q * S;
+#ifdef BIAS
+            const MatY m = acc[p][q];
+#else
+            const MatY m = acc[p][q] * scale;
+#endif
+            if (i + S <= M && j + S <= N) {
+                coopMatStore(m, y, yBase + i * N + j, N, ROWS);
+            } else if (i < M && j < N) {
+                barrier();
+                coopMatStore(m, outStage, 0, S, ROWS);
+                barrier();
+                FOR_STAGE {
+                    if (i + r < M && j + c < N) {
+                        y[yBase + (i + r) * N + j + c] = outStage[e];
+                    }
+                }
+                barrier();
+            }
+        }
+    }
+}
