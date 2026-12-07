@@ -123,6 +123,14 @@ func TestTransformerOpGradients(t *testing.T) {
 			q, k, v := randParam(r, 1, 2, 5, 4), randParam(r, 1, 2, 3, 4), randParam(r, 1, 2, 3, 4)
 			return graph{HeadAttention(q, k, v, 0.5, 2), map[string]*Value{"q": q, "k": k, "v": v}}
 		},
+		"GroupNorm": func(r *rand.Rand) graph {
+			x, w, b := randParam(r, 2, 3, 2, 6), randParam(r, 6), randParam(r, 6)
+			return graph{GroupNorm(x, 3, w, b, 1e-6), map[string]*Value{"x": x, "w": w, "b": b}}
+		},
+		"Upsample2x": func(r *rand.Rand) graph {
+			x := randParam(r, 1, 2, 3, 2)
+			return graph{Mul(Upsample2x(x), randParam(r, 1, 4, 6, 2)), map[string]*Value{"x": x}}
+		},
 		"Permute": func(r *rand.Rand) graph {
 			x := randParam(r, 2, 3, 4)
 			// Mul by a fixed tensor so the loss isn't symmetric in positions.
