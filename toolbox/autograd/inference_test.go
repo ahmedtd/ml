@@ -186,7 +186,7 @@ func TestF16Weights(t *testing.T) {
 			v16, s16, b16 := run(y16)
 			v32, s32, b32 := run(y32)
 			for _, pair := range []struct {
-				name     string
+				name      string
 				got, want []float32
 			}{{"y", v16, v32}, {"scale gradient", s16, s32}, {"b gradient", b16, b32}} {
 				for i := range pair.want {
