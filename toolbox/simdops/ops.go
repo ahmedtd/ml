@@ -17,13 +17,14 @@ import (
 type Accelerator struct{}
 
 // cpuTensor is the tensor.Tensor implementation for Accelerator.  Exactly
-// one of a (for F32) and h (for F16 and BF16) is set, until the tensor is
+// one of a (for F32), h (for F16 and BF16) and q (for F8E4M3) is set, until the tensor is
 // freed.
 type cpuTensor struct {
 	shape []int
 	dtype tensor.DType
 	a     *array.AF32
 	h     []uint16
+	q     []uint8
 }
 
 func (t *cpuTensor) Shape() []int        { return t.shape }
@@ -32,7 +33,7 @@ func (t *cpuTensor) DType() tensor.DType { return t.dtype }
 // live returns t as a live cpuTensor.
 func live(name string, t tensor.Tensor) (*cpuTensor, error) {
 	ct, ok := t.(*cpuTensor)
-	if !ok || ct == nil || (ct.a == nil && ct.h == nil) {
+	if !ok || ct == nil || (ct.a == nil && ct.h == nil && ct.q == nil) {
 		return nil, fmt.Errorf("%s (%T) was not allocated by simdops.Accelerator, or has been freed", name, t)
 	}
 	return ct, nil
@@ -51,8 +52,8 @@ func host(name string, t tensor.Tensor) (*array.AF32, error) {
 	return ct.a, nil
 }
 
-// weights returns the values of a weight operand that may be 16-bit,
-// widening a 16-bit tensor into scratch memory.  Call release when done with
+// weights returns the values of a weight operand that may be 16-bit or
+// 8-bit, widening such a tensor into scratch memory.  Call release when done with
 // them.
 func weights(name string, t tensor.Tensor) (vals []float32, release func(), err error) {
 	ct, err := live(name, t)
@@ -62,17 +63,21 @@ func weights(name string, t tensor.Tensor) (vals []float32, release func(), err 
 	if ct.a != nil {
 		return ct.a.V, func() {}, nil
 	}
-	buf := getScratch(len(ct.h))
-	widen(ct.dtype, *buf, ct.h)
+	buf := getScratch(tensor.Size(ct.shape))
+	ct.widen(*buf, 0)
 	return *buf, func() { putScratch(buf) }, nil
 }
 
-// widen converts 16-bit values of type dtype to float32.
-func widen(dtype tensor.DType, dst []float32, src []uint16) {
-	if dtype == tensor.BF16 {
-		array.BF16ToF32(dst, src)
-	} else {
-		array.F16ToF32(dst, src)
+// widen converts len(dst) of t's values, starting at element off, to
+// float32.  t must be 16-bit or 8-bit.
+func (t *cpuTensor) widen(dst []float32, off int) {
+	switch t.dtype {
+	case tensor.F8E4M3:
+		array.F8E4M3ToF32(dst, t.q[off:off+len(dst)])
+	case tensor.BF16:
+		array.BF16ToF32(dst, t.h[off:off+len(dst)])
+	default:
+		array.F16ToF32(dst, t.h[off:off+len(dst)])
 	}
 }
 
@@ -114,9 +119,20 @@ func (Accelerator) Alloc16(dtype tensor.DType, shape ...int) (tensor.Tensor, err
 	}, nil
 }
 
+func (Accelerator) Alloc8(shape ...int) (tensor.Tensor, error) {
+	if err := tensor.CheckValidShape(shape); err != nil {
+		return nil, err
+	}
+	return &cpuTensor{
+		shape: slices.Clone(shape),
+		dtype: tensor.F8E4M3,
+		q:     make([]uint8, tensor.Size(shape)),
+	}, nil
+}
+
 func (Accelerator) Free(t tensor.Tensor) {
 	if ct, ok := t.(*cpuTensor); ok {
-		ct.a, ct.h = nil, nil
+		ct.a, ct.h, ct.q = nil, nil, nil
 	}
 }
 
@@ -131,11 +147,11 @@ func (Accelerator) Reshape(t tensor.Tensor, shape ...int) (tensor.Tensor, error)
 	if tensor.Size(shape) != tensor.Size(ct.shape) {
 		return nil, fmt.Errorf("can't reshape %v to %v: they have different sizes", ct.shape, shape)
 	}
-	out := &cpuTensor{shape: slices.Clone(shape), dtype: ct.dtype, h: ct.h}
+	out := &cpuTensor{shape: slices.Clone(shape), dtype: ct.dtype, h: ct.h, q: ct.q}
 	if ct.a != nil {
 		out.a = &array.AF32{V: ct.a.V, Shape: out.shape}
 	}
-	ct.a, ct.h = nil, nil
+	ct.a, ct.h, ct.q = nil, nil, nil
 	return out, nil
 }
 
@@ -151,6 +167,21 @@ func (Accelerator) Upload16(dst tensor.Tensor, src []uint16) error {
 		return fmt.Errorf("src has %d elements, but dst has shape %v", len(src), d.shape)
 	}
 	copy(d.h, src)
+	return nil
+}
+
+func (Accelerator) Upload8(dst tensor.Tensor, src []uint8) error {
+	d, err := live("dst", dst)
+	if err != nil {
+		return err
+	}
+	if d.q == nil {
+		return fmt.Errorf("dst is %v, want an 8-bit format", d.dtype)
+	}
+	if len(src) != len(d.q) {
+		return fmt.Errorf("src has %d elements, but dst has shape %v", len(src), d.shape)
+	}
+	copy(d.q, src)
 	return nil
 }
 
@@ -174,8 +205,8 @@ func (Accelerator) Download(dst *array.AF32, src tensor.Tensor) error {
 	if err := array.CheckShape("dst", dst, s.shape...); err != nil {
 		return err
 	}
-	if s.h != nil {
-		widen(s.dtype, dst.V, s.h)
+	if s.a == nil {
+		s.widen(dst.V, 0)
 	} else {
 		copy(dst.V, s.a.V)
 	}

@@ -68,7 +68,7 @@ func (acc *Accelerator) Embedding(w, ids, y tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.embedding, acc.embeddingF16, acc.embeddingBF16})
+	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.embedding, acc.embeddingF16, acc.embeddingBF16, acc.embeddingF8})
 	if err != nil {
 		return err
 	}

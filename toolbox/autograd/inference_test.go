@@ -3,6 +3,7 @@ package autograd
 import (
 	"math"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/ahmedtd/ml/toolbox"
@@ -446,5 +447,48 @@ func TestInferFreesSizesNoLongerNeeded(t *testing.T) {
 	t.Logf("second Infer: peak %d elements", acc.peak)
 	if limit := 3*final + 8; acc.peak > limit {
 		t.Errorf("second Infer: peak %d elements, want at most %d", acc.peak, limit)
+	}
+}
+
+// TestConcrete8 checks 8-bit weights in a graph, swapped with Set8, against
+// the same values in F32.
+func TestConcrete8(t *testing.T) {
+	for name, acc := range testAccelerators(t) {
+		t.Run(name, func(t *testing.T) {
+			r := rand.New(rand.NewSource(7))
+			const in, out = 6, 5
+			x, b := randParam(r, 2, in), randParam(r, out)
+			x.Trainable, b.Trainable = false, false
+			random := func() []uint8 {
+				bits := make([]uint8, out*in)
+				for i := range bits {
+					bits[i] = uint8(r.Intn(2))<<7 | uint8(r.Intn(0x48))
+				}
+				return bits
+			}
+			first := random()
+			w := Concrete8(first, out, in)
+			y := Linear(x, w, b)
+			defer Free([]*Value{y})
+			for i, bits := range [][]uint8{first, random()} {
+				if i > 0 {
+					if err := w.Set8(acc, bits); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wide := array.MakeAF32(out, in)
+				array.F8E4M3ToF32(wide.V, bits)
+				want := Linear(x, Concrete(wide), b)
+				if err := Infer(acc, []*Value{y, want}); err != nil {
+					t.Fatal(err)
+				}
+				if got, want := get(t, y).V, get(t, want).V; !slices.Equal(got, want) {
+					t.Errorf("weights %d: y = %v, want %v", i, got, want)
+				}
+			}
+			if err := b.Set8(acc, make([]uint8, out)); err == nil {
+				t.Error("Set8 on an F32 value succeeded")
+			}
+		})
 	}
 }

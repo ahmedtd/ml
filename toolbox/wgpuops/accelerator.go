@@ -55,6 +55,9 @@ type Accelerator struct {
 	denseBF16        *kernel
 	djdxBF16         *kernel
 	embeddingBF16    *kernel
+	denseF8          *kernel
+	djdxF8           *kernel
+	embeddingF8      *kernel
 	djdw             *kernel
 	djdx             *kernel
 	colSumAccumulate *kernel
@@ -211,6 +214,9 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		{&acc.denseBF16, "dense-bf16", denseBF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
 		{&acc.djdxBF16, "djdx-bf16", djdxBF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.embeddingBF16, "embedding-bf16", embeddingBF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.denseF8, "dense-f8", denseF8WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.djdxF8, "djdx-f8", djdxF8WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.embeddingF8, "embedding-f8", embeddingF8WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.djdw, "djdw", djdwWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.djdx, "djdx", djdxWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.colSumAccumulate, "col-sum-accumulate", colSumAccumulateWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
@@ -261,6 +267,7 @@ func (acc *Accelerator) kernels() []*kernel {
 		acc.softmax, acc.softmaxBackprop, acc.normalize, acc.normalizeBackprop,
 		acc.denseF16, acc.djdxF16, acc.embeddingF16,
 		acc.denseBF16, acc.djdxBF16, acc.embeddingBF16,
+		acc.denseF8, acc.djdxF8, acc.embeddingF8,
 		acc.slice, acc.rope,
 	}
 }
@@ -423,6 +430,9 @@ func (acc *Accelerator) Download(dst *array.AF32, src tensor.Tensor) error {
 	}
 	if src.DType().Is16() {
 		return acc.download16(dst, s, src.DType())
+	}
+	if src.DType() == tensor.F8E4M3 {
+		return acc.download8(dst, s)
 	}
 	return acc.copyOut(dst.V, s)
 }

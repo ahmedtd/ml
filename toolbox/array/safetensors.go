@@ -42,9 +42,10 @@ func (info SafeTensorInfo) NumElements() int {
 // safeTensorDTypeSize gives the element size in bytes of each dtype that
 // SafeTensorsFile can convert to float32.
 var safeTensorDTypeSize = map[string]int{
-	"F32":  4,
-	"F16":  2,
-	"BF16": 2,
+	"F32":     4,
+	"F16":     2,
+	"BF16":    2,
+	"F8_E4M3": 1,
 }
 
 // SafeTensorsFile is a safetensors file whose header has been parsed.  Tensor
@@ -196,7 +197,8 @@ func (f *SafeTensorsFile) Read16(name string) ([]uint16, string, error) {
 	return bits, info.DType, nil
 }
 
-// ReadAF32 reads the named tensor, converting F16 and BF16 to float32.
+// ReadAF32 reads the named tensor, converting F16, BF16 and F8_E4M3 to
+// float32.
 func (f *SafeTensorsFile) ReadAF32(name string) (*AF32, error) {
 	info, ok := f.Tensors[name]
 	if !ok {
@@ -231,6 +233,12 @@ func (f *SafeTensorsFile) ReadAF32(name string) (*AF32, error) {
 		} else {
 			BF16ToF32(out.V, raw)
 		}
+	case "F8_E4M3":
+		raw := make([]byte, n)
+		if err := f.ReadBytes(name, raw); err != nil {
+			return nil, err
+		}
+		F8E4M3ToF32(out.V, raw)
 	default:
 		return nil, fmt.Errorf("tensor %q has unsupported dtype %s", name, info.DType)
 	}
@@ -357,5 +365,39 @@ func BF16ToF32(dst []float32, src []uint16) {
 	}
 	for i, b := range src {
 		dst[i] = math.Float32frombits(uint32(b) << 16)
+	}
+}
+
+// f8e4m3Table maps every F8_E4M3 bit pattern to its float32 value.
+var f8e4m3Table = func() *[1 << 8]float32 {
+	var t [1 << 8]float32
+	for b := range len(t) {
+		exp, mant := b>>3&0xf, float64(b&7)
+		var v float64
+		switch {
+		case b&0x7f == 0x7f:
+			v = math.NaN()
+		case exp == 0:
+			v = math.Ldexp(mant/8, -6)
+		default:
+			v = math.Ldexp(1+mant/8, exp-7)
+		}
+		if b&0x80 != 0 {
+			v = math.Copysign(v, -1)
+		}
+		t[b] = float32(v)
+	}
+	return &t
+}()
+
+// F8E4M3ToF32 converts F8_E4M3 values (PyTorch's float8_e4m3fn) in src to
+// float32 in dst, exactly.
+func F8E4M3ToF32(dst []float32, src []uint8) {
+	if len(dst) != len(src) {
+		panic(fmt.Sprintf("F8E4M3ToF32: len(dst) %d != len(src) %d", len(dst), len(src)))
+	}
+	t := f8e4m3Table
+	for i, b := range src {
+		dst[i] = t[b]
 	}
 }

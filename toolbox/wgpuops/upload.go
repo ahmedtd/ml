@@ -23,11 +23,11 @@ const (
 )
 
 // write copies data into dst at byte offset off, after every command
-// recorded so far.  len(data) must be even; a write that ends halfway
-// through a word zeroes the rest of that word.
+// recorded so far.  A write that ends partway through a word zeroes the rest
+// of that word.
 func (acc *Accelerator) write(dst *buffer, off uint64, data []byte) error {
-	if len(data)%2 != 0 || off%4 != 0 {
-		return fmt.Errorf("write of %d bytes at offset %d isn't word-aligned", len(data), off)
+	if off%4 != 0 {
+		return fmt.Errorf("write at offset %d isn't word-aligned", off)
 	}
 	if len(data) < stagedMin {
 		// Queue writes take effect before any commands submitted after
@@ -36,8 +36,8 @@ func (acc *Accelerator) write(dst *buffer, off uint64, data []byte) error {
 		if err := acc.flush(); err != nil {
 			return err
 		}
-		if len(data)%4 != 0 {
-			data = append(data[:len(data):len(data)], 0, 0)
+		if r := len(data) % 4; r != 0 {
+			data = append(data[:len(data):len(data)], make([]byte, 4-r)...)
 		}
 		if err := acc.queue.WriteBuffer(dst.buf, off, data); err != nil {
 			return fmt.Errorf("while writing buffer: %w", err)

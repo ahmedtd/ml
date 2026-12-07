@@ -17,6 +17,8 @@ import (
 // shader-f16 feature isn't needed.  The few operands that accept 16-bit
 // tensors (see toolbox.Accelerator) get a kernel per format, generated from
 // the F32 one by w16Variant.
+//
+// 8-bit tensors (F8E4M3) work the same way, with four values to a u32.
 
 // f16Words is the number of u32s that hold n 16-bit values.
 func f16Words(n int) int { return (n + 1) / 2 }
@@ -38,8 +40,22 @@ fn loadW(j: u32) -> f32 {
 }
 `
 
+// loadF8E4M3WGSL reads element j of a packed F8E4M3 array named w as an f32.
+// Shifted into place, its exponent and mantissa are those of a half whose
+// exponent bias is 8 more, so it's that half times 2^8.  That's exact for
+// subnormals too (a large part of a typical fp8 checkpoint), without
+// relying on f32 subnormals, which a GPU may flush.  NaN has to be mapped.
+const loadF8E4M3WGSL = `
+fn loadW(j: u32) -> f32 {
+    let b = (w[j >> 2u] >> (8u * (j & 3u))) & 0xffu;
+    let em = b & 0x7fu;
+    let h = ((b & 0x80u) << 8u) | select(em << 7u, 0x7e00u, em == 0x7fu);
+    return unpack2x16float(h).x * 256.0;
+}
+`
+
 // w16Variant turns the source of a kernel that reads an f32 storage array w
-// into one that reads a packed 16-bit array instead, using load (one of the
+// into one that reads a packed 16-bit or 8-bit array instead, using load (one of the
 // load*WGSL functions): it changes w's declaration, adds loadW, and rewrites
 // each read in reads (the text of w's index expressions) from w[e] to
 // loadW(e).  It panics if the source doesn't contain what it expects, so
@@ -77,6 +93,9 @@ var (
 	denseBF16WGSL     = w16Variant(denseWGSL, loadBF16WGSL, denseWRead)
 	djdxBF16WGSL      = w16Variant(djdxWGSL, loadBF16WGSL, djdxWRead)
 	embeddingBF16WGSL = w16Variant(embeddingWGSL, loadBF16WGSL, embeddingWRead)
+	denseF8WGSL       = w16Variant(denseWGSL, loadF8E4M3WGSL, denseWRead)
+	djdxF8WGSL        = w16Variant(djdxWGSL, loadF8E4M3WGSL, djdxWRead)
+	embeddingF8WGSL   = w16Variant(embeddingWGSL, loadF8E4M3WGSL, embeddingWRead)
 )
 
 // Alloc16 allocates a zero-filled 16-bit tensor.
@@ -84,6 +103,17 @@ func (acc *Accelerator) Alloc16(dtype tensor.DType, shape ...int) (tensor.Tensor
 	if !dtype.Is16() {
 		return nil, fmt.Errorf("Alloc16: %v isn't a 16-bit format", dtype)
 	}
+	return acc.allocPacked(dtype, 2, shape)
+}
+
+// Alloc8 allocates a zero-filled F8E4M3 tensor.
+func (acc *Accelerator) Alloc8(shape ...int) (tensor.Tensor, error) {
+	return acc.allocPacked(tensor.F8E4M3, 4, shape)
+}
+
+// allocPacked allocates a zero-filled tensor with perWord elements in each
+// u32.
+func (acc *Accelerator) allocPacked(dtype tensor.DType, perWord int, shape []int) (tensor.Tensor, error) {
 	if err := tensor.CheckValidShape(shape); err != nil {
 		return nil, err
 	}
@@ -91,7 +121,7 @@ func (acc *Accelerator) Alloc16(dtype tensor.DType, shape ...int) (tensor.Tensor
 	if err := acc.checkElementCount("tensor", n); err != nil {
 		return nil, err
 	}
-	b, err := acc.newBuffer("16-bit tensor", f16Words(n), wgpu.BufferUsageStorage|wgpu.BufferUsageCopySrc|wgpu.BufferUsageCopyDst)
+	b, err := acc.newBuffer("packed tensor", (n+perWord-1)/perWord, wgpu.BufferUsageStorage|wgpu.BufferUsageCopySrc|wgpu.BufferUsageCopyDst)
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +157,24 @@ func (acc *Accelerator) Upload16(dst tensor.Tensor, src []uint16) error {
 	return acc.write(d, 0, u16Bytes(src))
 }
 
+// Upload8 copies raw 8-bit values into dst.
+func (acc *Accelerator) Upload8(dst tensor.Tensor, src []uint8) error {
+	d, err := acc.anyBuffer("dst", dst)
+	if err != nil {
+		return err
+	}
+	if dst.DType() != tensor.F8E4M3 {
+		return fmt.Errorf("dst is %v, want an 8-bit format", dst.DType())
+	}
+	if len(src) != tensor.Size(dst.Shape()) {
+		return fmt.Errorf("src has %d elements, but dst has shape %v", len(src), dst.Shape())
+	}
+	if len(src) == 0 {
+		return nil
+	}
+	return acc.write(d, 0, src)
+}
+
 // u16Bytes reinterprets s as bytes.
 func u16Bytes(s []uint16) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(s))), len(s)*2)
@@ -135,11 +183,11 @@ func u16Bytes(s []uint16) []byte {
 // weightKernels are the variants of a kernel for each format of its w
 // operand.
 type weightKernels struct {
-	f32, f16, bf16 *kernel
+	f32, f16, bf16, f8 *kernel
 }
 
-// weightBuffer returns the buffer of a weight operand that may be 16-bit,
-// and which of ks reads it.
+// weightBuffer returns the buffer of a weight operand that may be 16-bit
+// or 8-bit, and which of ks reads it.
 func (acc *Accelerator) weightBuffer(name string, t tensor.Tensor, ks weightKernels) (*buffer, *kernel, error) {
 	b, err := acc.anyBuffer(name, t)
 	if err != nil {
@@ -150,6 +198,8 @@ func (acc *Accelerator) weightBuffer(name string, t tensor.Tensor, ks weightKern
 		return b, ks.f16, nil
 	case tensor.BF16:
 		return b, ks.bf16, nil
+	case tensor.F8E4M3:
+		return b, ks.f8, nil
 	}
 	return b, ks.f32, nil
 }
@@ -169,5 +219,15 @@ func (acc *Accelerator) download16(dst *array.AF32, s *buffer, dtype tensor.DTyp
 	} else {
 		array.F16ToF32(dst.V, bits[:len(dst.V)])
 	}
+	return nil
+}
+
+// download8 is Download for an 8-bit src.
+func (acc *Accelerator) download8(dst *array.AF32, s *buffer) error {
+	words := make([]float32, (len(dst.V)+3)/4)
+	if err := acc.copyOut(words, s); err != nil {
+		return err
+	}
+	array.F8E4M3ToF32(dst.V, f32Bytes(words)[:len(dst.V)])
 	return nil
 }

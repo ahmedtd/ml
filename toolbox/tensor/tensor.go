@@ -35,6 +35,12 @@ const (
 	// BF16 is bfloat16: the top 16 bits of a float32.  It is a storage
 	// format like F16, with float32's range but less precision.
 	BF16
+
+	// F8E4M3 is an 8-bit float with 4 exponent and 3 mantissa bits, the
+	// format of "fp8" checkpoints (PyTorch's float8_e4m3fn, safetensors'
+	// F8_E4M3): magnitudes up to 448, no infinities, and NaN only as
+	// 0x7f and 0xff.  It is a storage format like F16.
+	F8E4M3
 )
 
 // Is16 reports whether d is one of the 16-bit storage formats, F16 and BF16.
@@ -48,6 +54,8 @@ func (d DType) String() string {
 		return "F16"
 	case BF16:
 		return "BF16"
+	case F8E4M3:
+		return "F8_E4M3"
 	}
 	return fmt.Sprintf("DType(%d)", int(d))
 }

@@ -63,6 +63,9 @@ type Value struct {
 	Init16     []uint16
 	Init16Type tensor.DType
 
+	// Init8 is like Init16, for an F8E4M3 tensor.  See Concrete8.
+	Init8 []uint8
+
 	// Conv holds the stride and padding of an OpConv2D node.
 	Conv conv.Params
 
@@ -142,6 +145,19 @@ func Concrete16(dtype tensor.DType, bits []uint16, shape ...int) *Value {
 		Shape:      slices.Clone(shape),
 		Init16:     bits,
 		Init16Type: dtype,
+	}
+}
+
+// Concrete8 is Concrete16 for tensor.F8E4M3 values, as stored in an "fp8"
+// safetensors file.
+func Concrete8(bits []uint8, shape ...int) *Value {
+	if tensor.Size(shape) != len(bits) {
+		panic(fmt.Sprintf("Concrete8: %d values for shape %v", len(bits), shape))
+	}
+	return &Value{
+		Op:    OpConcrete,
+		Shape: slices.Clone(shape),
+		Init8: bits,
 	}
 }
 
@@ -465,6 +481,9 @@ func Allocate(acc toolbox.Accelerator, roots []*Value) error {
 		if v.DJDY != nil || !(needsGrad[v] || slices.Contains(roots, v)) {
 			continue
 		}
+		if v.Init8 != nil {
+			return fmt.Errorf("value %d is %v, which can't have a gradient; is it Trainable or RequiresGrad?", v.ID, tensor.F8E4M3)
+		}
 		if v.Init16 != nil {
 			return fmt.Errorf("value %d is %v, which can't have a gradient; is it Trainable or RequiresGrad?", v.ID, v.Init16Type)
 		}
@@ -511,6 +530,8 @@ func allocateValue(acc toolbox.Accelerator, v *Value, y toolbox.Tensor) error {
 	case y != nil:
 	case v.Init16 != nil:
 		y, err = acc.Alloc16(v.Init16Type, v.Shape...)
+	case v.Init8 != nil:
+		y, err = acc.Alloc8(v.Shape...)
 	default:
 		y, err = acc.Alloc(v.Shape...)
 	}
@@ -520,6 +541,8 @@ func allocateValue(acc toolbox.Accelerator, v *Value, y toolbox.Tensor) error {
 	switch {
 	case v.Init16 != nil:
 		err = acc.Upload16(y, v.Init16)
+	case v.Init8 != nil:
+		err = acc.Upload8(y, v.Init8)
 	case v.Init != nil:
 		err = acc.Upload(y, v.Init)
 	}
@@ -591,8 +614,19 @@ func (v *Value) Set16(acc toolbox.Accelerator, bits []uint16) error {
 	return acc.Upload16(v.Y, bits)
 }
 
-// DropInit releases the host copy of the node's initial value (Init or
-// Init16), which is no longer needed once it has been uploaded: for a large
+// Set8 is Set16 for a node made by Concrete8.
+func (v *Value) Set8(acc toolbox.Accelerator, bits []uint8) error {
+	if v.Init8 == nil && (v.Y == nil || v.Y.DType() != tensor.F8E4M3) {
+		return fmt.Errorf("value %d isn't 8-bit", v.ID)
+	}
+	if err := allocateValue(acc, v, nil); err != nil {
+		return err
+	}
+	return acc.Upload8(v.Y, bits)
+}
+
+// DropInit releases the host copy of the node's initial value (Init, Init16
+// or Init8), which is no longer needed once it has been uploaded: for a large
 // model on a GPU, that halves the process's memory.  The node must be
 // allocated.  Afterwards, Free loses the value for good: the node can't be
 // allocated again.
@@ -600,7 +634,7 @@ func (v *Value) DropInit() error {
 	if v.acc == nil {
 		return fmt.Errorf("value %d is not allocated", v.ID)
 	}
-	v.Init, v.Init16 = nil, nil
+	v.Init, v.Init16, v.Init8 = nil, nil, nil
 	v.initDropped = true
 	return nil
 }

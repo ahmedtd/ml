@@ -20,7 +20,7 @@ type MappedSafeTensors struct {
 }
 
 // MapSafeTensors maps the safetensors file at path and parses its header.
-// Close unmaps it, after which views from View16 must not be used.
+// Close unmaps it, after which views from View16 and View8 must not be used.
 func MapSafeTensors(path string) (*MappedSafeTensors, error) {
 	fh, err := os.Open(path)
 	if err != nil {
@@ -72,6 +72,25 @@ func (m *MappedSafeTensors) View16(name string) ([]uint16, string, error) {
 	}
 	b := m.data[begin:end]
 	return unsafe.Slice((*uint16)(unsafe.Pointer(&b[0])), len(b)/2), info.DType, nil
+}
+
+// View8 returns the named tensor, which must be stored as F8_E4M3, as a slice
+// of its raw bits in the mapped file.  The slice is read-only: writing to it
+// faults.
+func (m *MappedSafeTensors) View8(name string) ([]uint8, error) {
+	info, ok := m.Tensors[name]
+	if !ok {
+		return nil, fmt.Errorf("no tensor named %q", name)
+	}
+	if info.DType != "F8_E4M3" {
+		return nil, fmt.Errorf("tensor %q is %s, not F8_E4M3", name, info.DType)
+	}
+	begin := m.dataStart + int64(info.DataOffsets[0])
+	end := m.dataStart + int64(info.DataOffsets[1])
+	if end > int64(len(m.data)) {
+		return nil, fmt.Errorf("tensor %q extends past the end of the file", name)
+	}
+	return m.data[begin:end:end], nil
 }
 
 // Close unmaps the file.

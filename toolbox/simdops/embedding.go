@@ -33,8 +33,8 @@ func (Accelerator) Embedding(w, ids, y tensor.Tensor) error {
 		out := yv[k*dim : k*dim+dim]
 		if r := embeddingRow(iv[k], vocabSize); r >= 0 {
 			// Only the looked-up rows of a 16-bit table are widened.
-			if wt.h != nil {
-				widen(wt.dtype, out, wt.h[r*dim:r*dim+dim])
+			if wt.a == nil {
+				wt.widen(out[:dim], r*dim)
 			} else {
 				copy(out, wt.a.V[r*dim:r*dim+dim])
 			}

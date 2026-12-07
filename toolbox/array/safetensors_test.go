@@ -370,3 +370,34 @@ func TestMapSafeTensors(t *testing.T) {
 		t.Error("View16(f32_4d) succeeded")
 	}
 }
+
+// TestF8E4M3 checks a file with an F8_E4M3 tensor, and the conversion's
+// landmark values, which are PyTorch's for float8_e4m3fn.
+func TestF8E4M3(t *testing.T) {
+	bits := []uint8{0x00, 0x01, 0x07, 0x08, 0x38, 0x7e, 0x81, 0xfe, 0x7f}
+	want := []float32{0, 0x1p-9, 7 * 0x1p-9, 0x1p-6, 1, 448, -0x1p-9, -448}
+	header := `{"w":{"dtype":"F8_E4M3","shape":[3,3],"data_offsets":[0,9]}}`
+	data := append(binary.LittleEndian.AppendUint64(nil, uint64(len(header))), header...)
+	path := filepath.Join(t.TempDir(), "fp8.safetensors")
+	if err := os.WriteFile(path, append(data, bits...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := MapSafeTensors(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if view, err := m.View8("w"); err != nil || !slices.Equal(view, bits) {
+		t.Errorf("View8 = %v, %v, want %v", view, err, bits)
+	}
+	if _, _, err := m.View16("w"); err == nil {
+		t.Error("View16 of an F8_E4M3 tensor succeeded")
+	}
+	a, err := m.ReadAF32("w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(a.V[:8], want) || a.V[8] == a.V[8] {
+		t.Errorf("ReadAF32 = %v, want %v and NaN", a.V, want)
+	}
+}
