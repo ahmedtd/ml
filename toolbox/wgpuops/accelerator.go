@@ -165,7 +165,13 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrNoAdapter, err)
 	}
-	acc.device, err = acc.adapter.RequestDevice(nil)
+	// Ask for everything the adapter supports, not WebGPU's portable
+	// defaults: the default 256 MiB max buffer size is far too small for
+	// large models' weights and activations.
+	acc.device, err = acc.adapter.RequestDevice(&wgpu.DeviceDescriptor{
+		Label:          "wgpuops",
+		RequiredLimits: acc.adapter.Limits(),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("while requesting wgpu device: %w", err)
 	}
