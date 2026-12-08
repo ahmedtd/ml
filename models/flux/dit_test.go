@@ -91,7 +91,7 @@ func TestBF16DiTMatchesComfyUI(t *testing.T) {
 	testDiT(t, "cyberrealisticFlux_v25.safetensors", "flux_dit_fp8.safetensors", true)
 }
 
-func testDiT(t *testing.T, checkpoint, goldenFile string, bf16 bool) {
+func testDiT(t *testing.T, checkpoint, goldenFile string, bf16 bool, loras ...*LoRA) {
 	ref := golden.OpenGolden(t, goldenFile, "dit (python/gen_flux_golden.py, with --checkpoint "+checkpoint+" --out "+goldenFile+")")
 	path := filepath.Join(fluxDir(t), "diffusion_models", checkpoint)
 	if _, err := os.Stat(path); err != nil {
@@ -108,6 +108,9 @@ func testDiT(t *testing.T, checkpoint, goldenFile string, bf16 bool) {
 		t.Fatal(err)
 	}
 	defer d.Close()
+	if err := d.SetLoRAs(loras...); err != nil {
+		t.Fatal(err)
+	}
 
 	read := func(name string) *array.AF32 {
 		a, err := ref.ReadAF32(name)

@@ -355,6 +355,18 @@ func F16ToF32(dst []float32, src []uint16) {
 	}
 }
 
+// F32ToBF16 rounds src to bfloat16 values, to nearest even, into dst.
+func F32ToBF16(dst []uint16, src []float32) {
+	for i, v := range src {
+		if v != v {
+			dst[i] = 0x7fc0 // rounding could turn a NaN into an infinity or 0
+			continue
+		}
+		u := math.Float32bits(v)
+		dst[i] = uint16((u + 0x7fff + u>>16&1) >> 16)
+	}
+}
+
 // BF16ToF32 converts bfloat16 values in src to float32 in dst.  bfloat16 is
 // the top 16 bits of a float32, so this is exact.
 func BF16ToF32(dst []float32, src []uint16) {

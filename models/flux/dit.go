@@ -98,6 +98,8 @@ type DiT struct {
 	kept     map[string]map[string]tensor.Tensor
 	keep     bool // whether to keep more blocks: a whole pass has run with the latest graphs
 
+	loras map[string]loraTensor // by layer and loraDown or loraUp; see SetLoRAs
+
 	ones *autograd.Value // (Hidden) ones, for modulation's 1 + scale
 
 	graphs map[[2]int]*ditGraphs // by (image tokens, text tokens)
@@ -218,6 +220,11 @@ func (d *DiT) Close() {
 // streamed block, other blocks' values are loaded into it with loadBlock.
 func (d *DiT) weight(leaves map[string]*autograd.Value, prefix, suffix string) *autograd.Value {
 	if v, ok := leaves[suffix]; ok {
+		return v
+	}
+	if t, ok := d.loras[prefix+suffix]; ok {
+		v := autograd.Concrete16(tensor.BF16, t.bits, t.shape...)
+		leaves[suffix] = v
 		return v
 	}
 	name := d.prefix + prefix + suffix
@@ -359,11 +366,16 @@ func (d *DiT) allocBlock(leaves map[string]*autograd.Value) (map[string]tensor.T
 	return ts, nil
 }
 
-// uploadBlock uploads the tensors named prefix+suffix into leaves.
+// uploadBlock uploads the tensors named prefix+suffix, and the block's LoRAs,
+// into leaves.
 func (d *DiT) uploadBlock(leaves map[string]*autograd.Value, prefix string) error {
 	for suffix, v := range leaves {
 		name := d.prefix + prefix + suffix
-		if v.Init8 != nil {
+		if t, ok := d.loras[prefix+suffix]; ok {
+			if err := v.Set16(d.acc, t.bits); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		} else if v.Init8 != nil {
 			bits, err := d.file.View8(name)
 			if err != nil {
 				return err
@@ -444,10 +456,7 @@ func (d *DiT) graphsFor(ti, tt int) *ditGraphs {
 	}
 
 	// Embedders.
-	r := func(suffix string) *autograd.Value { return d.weight(d.resident, "", suffix) }
-	linear := func(x *autograd.Value, p string) *autograd.Value {
-		return autograd.Linear(x, r(p+".weight"), r(p+".bias"))
-	}
+	linear := func(x *autograd.Value, p string) *autograd.Value { return d.linear(d.resident, "", p, x) }
 	mlp := func(x *autograd.Value, p string) *autograd.Value {
 		return linear(autograd.Activate(act.SiLU, linear(x, p+".in_layer")), p+".out_layer")
 	}
@@ -528,9 +537,7 @@ func (d *DiT) attention(g *ditGraphs, q, k, v *autograd.Value) *autograd.Value {
 // have their own weights, and attend jointly (text first).
 func (d *DiT) doubleBlock(g *ditGraphs, img, txt, svec *autograd.Value) (imgOut, txtOut *autograd.Value) {
 	w := func(suffix string) *autograd.Value { return d.weight(d.double, "double_blocks.0.", suffix) }
-	linear := func(x *autograd.Value, p string) *autograd.Value {
-		return autograd.Linear(x, w(p+".weight"), w(p+".bias"))
-	}
+	linear := func(x *autograd.Value, p string) *autograd.Value { return d.linear(d.double, "double_blocks.0.", p, x) }
 	type stream struct {
 		q, k, v *autograd.Value
 		mod     []*autograd.Value // shift, scale, gate for attention, then for the MLP
@@ -563,9 +570,7 @@ func (d *DiT) doubleBlock(g *ditGraphs, img, txt, svec *autograd.Value) (imgOut,
 func (d *DiT) singleBlock(g *ditGraphs, x, svec *autograd.Value) *autograd.Value {
 	c := d.Config
 	w := func(suffix string) *autograd.Value { return d.weight(d.single, "single_blocks.0.", suffix) }
-	linear := func(x *autograd.Value, p string) *autograd.Value {
-		return autograd.Linear(x, w(p+".weight"), w(p+".bias"))
-	}
+	linear := func(x *autograd.Value, p string) *autograd.Value { return d.linear(d.single, "single_blocks.0.", p, x) }
 	mod := d.chunks(linear(svec, "modulation.lin"), 3)
 	l1 := linear(d.modulate(x, mod[0], mod[1]), "linear1")
 	parts := autograd.Split(l1, 1, 3*c.Hidden, c.MLPHidden)

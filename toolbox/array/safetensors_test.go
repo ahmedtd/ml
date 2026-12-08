@@ -62,6 +62,32 @@ func TestBF16ToF32(t *testing.T) {
 // TestReadReferenceFixture reads a file written by the Python safetensors
 // library (see python/gen_safetensors_testdata.py) and compares each 16-bit
 // tensor against torch's own conversion to float32.
+// TestF32ToBF16 checks that every bfloat16 value converts back to itself, and
+// the rounding of values between them.
+func TestF32ToBF16(t *testing.T) {
+	back := make([]uint16, 1)
+	for i := range 1 << 16 {
+		f := math.Float32frombits(uint32(i) << 16)
+		F32ToBF16(back, []float32{f})
+		if f != f {
+			if back[0]&0x7fff <= 0x7f80 {
+				t.Fatalf("NaN %#x became %#x", i, back[0])
+			}
+		} else if back[0] != uint16(i) {
+			t.Fatalf("%#x became %#x", i, back[0])
+		}
+	}
+	for _, c := range []struct {
+		bits uint32
+		want uint16
+	}{{0x3f808000, 0x3f80}, {0x3f818000, 0x3f82}, {0x3f808001, 0x3f81}, {0xbf807fff, 0xbf80}, {0x7f7fffff, 0x7f80}} {
+		F32ToBF16(back, []float32{math.Float32frombits(c.bits)})
+		if back[0] != c.want {
+			t.Errorf("%#x became %#x, want %#x", c.bits, back[0], c.want)
+		}
+	}
+}
+
 func TestReadReferenceFixture(t *testing.T) {
 	fh, err := os.Open("testdata/mixed_dtypes.safetensors")
 	if err != nil {

@@ -41,6 +41,14 @@ Subcommands:
           node's shift. Writes testdata/golden/flux_sample.safetensors with
           the noise, sigmas, each step's velocity, and the final latent.
 
+  lora    As dit, for cyberrealisticFlux_v25.safetensors with three LoRAs,
+          which ComfyUI's code loads and merges into the weights in fp32. The
+          LoRAs are random, and made here: flux_lora_kohya.safetensors, for
+          whole layers and CLIP-L, with alphas; flux_lora_diffusers.safetensors,
+          in diffusers' names and shapes; and flux_lora_native.safetensors, in
+          Black Forest Labs' names, for a few layers. Writes those, and
+          flux_dit_lora.safetensors, which also has two merged CLIP-L weights.
+
 Checkpoints are read from $ML_FLUX_DIR (default ~/project/ComfyUI/models):
 diffusion_models/flux1-dev.safetensors and vae/ae.safetensors.
 """
@@ -94,6 +102,8 @@ class BlockLoader:
         p = "model.diffusion_model."
         self.prefix = p if p + "img_in.weight" in self.keys else ""
 
+        self.patches = {}  # by tensor name, as ModelPatcher has them
+
     def load(self, module, prefix):
         sd = {}
         for k in module.state_dict():
@@ -102,6 +112,10 @@ class BlockLoader:
                 # ComfyUI renames the checkpoint's *_norm.scale on load.
                 ck = ck[: -len("weight")] + "scale"
             sd[k] = self.f.get_tensor(ck).to(torch.float32)
+            if prefix + k in self.patches:
+                import comfy.lora
+
+                sd[k] = comfy.lora.calculate_weight(self.patches[prefix + k], sd[k], prefix + k)
         module.load_state_dict(sd, assign=True, strict=True)
 
     @staticmethod
@@ -197,6 +211,124 @@ def cmd_dit(args):
     save = lambda name, t: out.__setitem__(name, t.detach().clone())
     save("out", dit_forward(model, loader, x, context, y, timestep, guidance, save))
     write_golden(args.out, out, {"checkpoint": args.checkpoint, "config": json.dumps(FLUX_DEV)})
+
+
+# The LoRAs of the lora subcommand, and their strengths. Keep in sync with
+# dit_test.go.
+LORAS = [("flux_lora_kohya.safetensors", 0.8), ("flux_lora_diffusers.safetensors", 1.0), ("flux_lora_native.safetensors", -0.5)]
+
+
+def make_loras(shapes):
+    """Writes random LoRAs for weights of the given shapes, by name."""
+    g = torch.Generator().manual_seed(5)
+
+    def pair(out, inp, rank, size=0.005):
+        # The product's elements are about size, a tenth or so of the weights'.
+        return (torch.randn((out, rank), generator=g) * size / rank**0.5, torch.randn((rank, inp), generator=g))
+
+    layers = {k[: -len(".weight")]: s for k, s in shapes.items() if k.endswith(".weight") and len(s) == 2}
+    kohya, diffusers, native = {}, {}, {}
+
+    # Every layer in the blocks, except in some blocks; ranks differ.
+    for name, (out, inp) in layers.items():
+        if "_blocks." not in name or name.split(".")[1] in ("1", "5"):
+            continue
+        rank = 2 if "_mlp" in name else 4
+        k = "lora_unet_" + name.replace(".", "_")
+        up, down = pair(out, inp, rank)
+        kohya[k + ".lora_up.weight"], kohya[k + ".lora_down.weight"] = up.half(), down.half()
+        kohya[k + ".alpha"] = torch.tensor(rank / 2.0)
+    for i in range(12):
+        for l, out, inp in [("mlp_fc1", 3072, 768), ("mlp_fc2", 768, 3072), ("self_attn_q_proj", 768, 768), ("self_attn_out_proj", 768, 768)]:
+            k = "lora_te1_text_model_encoder_layers_%d_%s" % (i, l)
+            kohya[k + ".lora_up.weight"], kohya[k + ".lora_down.weight"] = pair(out, inp, 4)
+            kohya[k + ".alpha"] = torch.tensor(1.0)
+
+    H = FLUX_DEV["hidden_size"]
+    def add(name, out, inp):
+        up, down = pair(out, inp, 3)
+        diffusers["transformer." + name + ".lora_B.weight"] = up.bfloat16()
+        diffusers["transformer." + name + ".lora_A.weight"] = down.bfloat16()
+    for i in range(FLUX_DEV["depth"]):
+        p = "transformer_blocks.%d." % i
+        for n in ["attn.to_q", "attn.to_k", "attn.to_v", "attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj", "attn.to_out.0", "attn.to_add_out"]:
+            add(p + n, H, H)
+        for n in ["ff", "ff_context"]:
+            add(p + n + ".net.0.proj", 4 * H, H)
+            add(p + n + ".net.2", H, 4 * H)
+        add(p + "norm1.linear", 6 * H, H)
+        add(p + "norm1_context.linear", 6 * H, H)
+    for i in range(FLUX_DEV["depth_single_blocks"]):
+        p = "single_transformer_blocks.%d." % i
+        for n in ["attn.to_q", "attn.to_k", "attn.to_v"]:
+            add(p + n, H, H)
+        add(p + "proj_mlp", 4 * H, H)
+        add(p + "proj_out", H, 5 * H)
+        add(p + "norm.linear", 3 * H, H)
+    add("x_embedder", H, 64)
+    add("context_embedder", H, 4096)
+    add("proj_out", 64, H)
+    add("norm_out.linear", 2 * H, H)
+    for n, inp in [("timestep", 256), ("guidance", 256), ("text", 768)]:
+        add("time_text_embed.%s_embedder.linear_1" % n, H, inp)
+        add("time_text_embed.%s_embedder.linear_2" % n, H, H)
+
+    for name in ["double_blocks.3.img_attn.qkv", "double_blocks.1.txt_mlp.0", "single_blocks.37.linear2", "final_layer.linear"]:
+        up, down = pair(*layers[name], 5)
+        native["diffusion_model." + name + ".lora_B.weight"], native["diffusion_model." + name + ".lora_A.weight"] = up, down
+    up, down = pair(3 * H, H, 2)
+    native["diffusion_model.single_blocks.7.linear1_qkv.lora_up.weight"], native["diffusion_model.single_blocks.7.linear1_qkv.lora_down.weight"] = up, down
+
+    for (name, _), sd in zip(LORAS, (kohya, diffusers, native)):
+        save_file(sd, os.path.join(GOLDEN, name))
+
+
+@torch.no_grad()
+def cmd_lora(args):
+    import_comfy()
+    import types
+
+    import comfy.lora
+    import comfy.model_base
+
+    model, loader = load_flux(args.checkpoint)
+    shapes = {k: v.shape for k, v in model.state_dict().items()}
+    make_loras(shapes)
+
+    # Just enough of ComfyUI's model objects to map the LoRAs' names.
+    class FakeFlux(comfy.model_base.Flux):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.model_config = types.SimpleNamespace(unet_config=FLUX_DEV)
+
+        def state_dict(self):
+            return {"diffusion_model." + k: v for k, v in model.state_dict().items()}
+
+    clip = load_file(os.path.join(MODELS, "text_encoders", "clip_l.safetensors"))
+    clip = {"clip_l.transformer." + k: v.float() for k, v in clip.items()}
+    key_map = comfy.lora.model_lora_keys_unet(FakeFlux(), {})
+    key_map = comfy.lora.model_lora_keys_clip(types.SimpleNamespace(state_dict=lambda: clip), key_map)
+    patches = {}
+    for name, strength in LORAS:
+        sd = load_file(os.path.join(GOLDEN, name))
+        loaded = comfy.lora.load_lora(sd, key_map)
+        # As ModelPatcher.add_patches does.
+        for k, v in loaded.items():
+            key, offset, fn = (k, None, None) if isinstance(k, str) else (tuple(k) + (None,))[:3]
+            patches.setdefault(key, []).append((strength, v, 1.0, offset, fn))
+        print("  %s: %d tensors, %d patches" % (name, len(sd), len(loaded)))
+    p = "diffusion_model."
+    loader.patches = {k[len(p) :]: v for k, v in patches.items() if k.startswith(p)}
+
+    inp = load_file(os.path.join(GOLDEN, "flux_dit_fp8.safetensors"))
+    out = {k: inp[k] for k in ["x", "context", "y", "timestep", "guidance"]}
+    save = lambda name, t: out.__setitem__(name, t.detach().clone())
+    save("out", dit_forward(model, loader, inp["x"], inp["context"], inp["y"], inp["timestep"], inp["guidance"], save))
+    print("  the LoRAs change the output by up to %.3g, of %.3g" % ((out["out"] - inp["out"]).abs().max(), inp["out"].abs().max()))
+    for k in ["text_model.encoder.layers.0.mlp.fc1", "text_model.encoder.layers.11.self_attn.q_proj"]:
+        key = "clip_l.transformer." + k + ".weight"
+        out["clip." + k] = comfy.lora.calculate_weight(patches[key], clip[key].clone(), key)
+    write_golden("flux_dit_lora.safetensors", out, {"checkpoint": args.checkpoint, "loras": json.dumps(LORAS)})
 
 
 @torch.no_grad()
@@ -365,6 +497,9 @@ def main():
     d.add_argument("--checkpoint", default="flux1-dev.safetensors")
     d.add_argument("--out", default="flux_dit.safetensors")
     d.set_defaults(fn=cmd_dit)
+    lo = sub.add_parser("lora")
+    lo.add_argument("--checkpoint", default="cyberrealisticFlux_v25.safetensors")
+    lo.set_defaults(fn=cmd_lora)
     v = sub.add_parser("vae")
     v.add_argument("--checkpoint", default="ae.safetensors")
     v.set_defaults(fn=cmd_vae)

@@ -812,3 +812,17 @@ autograd node by finite differences, as in Phase 1.
   - Next, if wanted: splitting q, k and v without copies, softmax, and
     streaming. The first two steps also take 3 s more than the rest, while
     blocks are loaded and kept.
+- 2026-12-07: LoRAs, for inference (`models/flux/lora.go`, `flux-generate
+  -lora FILE[:STRENGTH]`, repeatable). On the DiT they run as extra low-rank
+  layers beside the frozen weights, not merged into them as in ComfyUI, so
+  fp8 weights aren't rounded again, and finetuning can use the same structure.
+  Changes to CLIP-L are merged when it's loaded.
+  - Names: those ComfyUI knows for Flux (kohya, diffusers/PEFT, ai-toolkit,
+    OneTrainer, SimpleTrainer). A file with any tensor that can't be applied is
+    an error. Not supported: T5, biases and norms, DoRA, LoHa, LoKr.
+  - Tested with three made-up LoRAs at once, in different formats, against
+    ComfyUI's merged weights (`python/gen_flux_golden.py lora`): the output's
+    error is 2.3e-4 in fp32, and 2.1e-2 in bf16. **Not yet tried with a real
+    LoRA.**
+  - A rank 4 LoRA on every block layer adds about 0.6 s to a 2.2 s step at
+    1024². That hasn't been profiled.

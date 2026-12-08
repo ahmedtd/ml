@@ -79,8 +79,9 @@ func NewTextEncoders(clipEnc *clip.Encoder, t5Enc *t5.Encoder) (*TextEncoders, e
 
 // LoadTextEncoders loads clip_l.safetensors and t5xxl_fp16.safetensors (or
 // equivalents) onto acc. T5-XXL takes about 9.2 GiB of accelerator memory.
-func LoadTextEncoders(acc toolbox.Accelerator, clipPath, t5Path string) (*TextEncoders, error) {
-	clipEnc, err := loadCLIP(acc, clipPath)
+// Any changes that loras make to CLIP-L are applied.
+func LoadTextEncoders(acc toolbox.Accelerator, clipPath, t5Path string, loras ...*LoRA) (*TextEncoders, error) {
+	clipEnc, err := loadCLIP(acc, clipPath, loras)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +112,7 @@ func openSafeTensors(path string) (*os.File, *array.SafeTensorsFile, error) {
 	return fh, f, nil
 }
 
-func loadCLIP(acc toolbox.Accelerator, path string) (*clip.Encoder, error) {
+func loadCLIP(acc toolbox.Accelerator, path string, loras []*LoRA) (*clip.Encoder, error) {
 	fh, f, err := openSafeTensors(path)
 	if err != nil {
 		return nil, err
@@ -120,6 +121,11 @@ func loadCLIP(acc toolbox.Accelerator, path string) (*clip.Encoder, error) {
 	m, err := clip.Load(f, clip.CLIPL)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	for _, l := range loras {
+		if err := l.applyCLIP(m); err != nil {
+			return nil, err
+		}
 	}
 	return clip.NewEncoder(acc, m)
 }

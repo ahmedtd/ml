@@ -14,6 +14,12 @@
 // and ../vae/ae.safetensors. The models don't all fit in GPU memory at
 // once, so each stage loads its model and frees it before the next.
 //
+// -lora applies a LoRA, and can be repeated. Its value is a file, or the name
+// of one in ../loras from the model's directory, optionally followed by a colon
+// and a strength (1 by default): -lora style.safetensors:0.8. As with
+// ComfyUI's LoraLoader, it applies to the diffusion model and, if the LoRA has
+// changes for it, CLIP-L.
+//
 // On GPUs with tensor cores, sampling multiplies matrices in bf16, which is
 // many times faster; -fp32 turns that off. See wgpuops.Accelerator.SetBF16.
 //
@@ -62,6 +68,11 @@ func main() {
 		fp32     = flag.Bool("fp32", false, "sample in fp32 even if the GPU has fast bf16 hardware (much slower)")
 		quality  = flag.Int("quality", 95, "JPEG quality, 1 to 100")
 	)
+	var loraArgs []string
+	flag.Func("lora", "a LoRA to apply, FILE or FILE:STRENGTH; a file name alone is also looked for in ../loras from -model's directory (repeatable)", func(s string) error {
+		loraArgs = append(loraArgs, s)
+		return nil
+	})
 	flag.Parse()
 	if *model == "" {
 		log.Fatal("-model is required: the diffusion model's .safetensors file")
@@ -101,7 +112,22 @@ func main() {
 		*shift = flux.Shift(width, height, flux.DefaultMaxShift, flux.DefaultBaseShift)
 	}
 
+	var loras []*flux.LoRA
+	for _, arg := range loraArgs {
+		path, strength := parseLoRA(arg)
+		if _, err := os.Stat(path); err != nil && filepath.Base(path) == path {
+			path = filepath.Join(modelsDir, "loras", path)
+		}
+		l, err := flux.LoadLoRA(path, strength, flux.Dev)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("using LoRA %s at strength %g", path, strength)
+		loras = append(loras, l)
+	}
+
 	err = generate(config{
+		loras: loras,
 		model: *model, clip: *clipPath, t5: *t5Path, vae: *vaePath,
 		prompt: *prompt, t5Prompt: *t5Prompt,
 		width: width, height: height, steps: *steps, guidance: float32(*guidance),
@@ -122,6 +148,17 @@ type config struct {
 	shift                float64
 	out                  string
 	fp32                 bool
+	loras                []*flux.LoRA
+}
+
+// parseLoRA splits a -lora argument, FILE or FILE:STRENGTH.
+func parseLoRA(s string) (path string, strength float32) {
+	if i := strings.LastIndexByte(s, ':'); i >= 0 {
+		if v, err := strconv.ParseFloat(s[i+1:], 32); err == nil {
+			return s[:i], float32(v)
+		}
+	}
+	return s, 1
 }
 
 func parseSize(s string) (w, h int, err error) {
@@ -162,6 +199,9 @@ func generate(c config) error {
 	}
 	dit, err := flux.LoadDiT(acc, c.model, flux.Dev)
 	if err != nil {
+		return err
+	}
+	if err := dit.SetLoRAs(c.loras...); err != nil {
 		return err
 	}
 	down := flux.FluxVAE.Downscale()
@@ -208,7 +248,7 @@ func generate(c config) error {
 // it. (The CPU backend is single-threaded, and takes over 10 minutes.)
 func encode(c config, acc toolbox.Accelerator) (*flux.Conditioning, error) {
 	log.Printf("encoding the prompt")
-	enc, err := flux.LoadTextEncoders(acc, c.clip, c.t5)
+	enc, err := flux.LoadTextEncoders(acc, c.clip, c.t5, c.loras...)
 	if err != nil {
 		return nil, fmt.Errorf("loading the text encoders (T5-XXL needs about 10 GB of free GPU memory): %w", err)
 	}
