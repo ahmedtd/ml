@@ -1,11 +1,28 @@
-# Flux in Go: open items
+# Image models in Go: open items
 
 `cmd/flux-generate` generates images with Flux-dev and its finetunes, and
 applies LoRAs. Each stage is tested against ComfyUI. A 20-step 1024×1024 image
 takes 55 s on an RTX 5080; ComfyUI takes about 30 s.
 
+`cmd/zimage-generate` does the same for Z-Image-Turbo, without LoRAs. It hasn't
+been run with the real weights yet; see below.
+
 This file lists only what's left. The plan, design notes, measurements and
 session log are in its history: `git show a3b366f:flux-implementation-tracker.md`.
+
+## Z-Image-Turbo
+
+The tokenizer matches Hugging Face's. The text encoder (`models/qwen3`), and the
+transformer and sampler (`models/zimage`), match ComfyUI on tiny random models,
+whose references are committed. With zeros for weights, a 1024×1024 step takes
+1.5 s on the RTX 5080.
+
+- **To do: check the real weights.** It needs `z_image_turbo_bf16.safetensors`
+  and `qwen_3_4b.safetensors`. Then run `python/gen_zimage_golden.py text`,
+  then `dit`, then the tests in `models/qwen3` and `models/zimage`, and look at
+  some images. The `text` and `dit` subcommands haven't been run either.
+- Not implemented: LoRAs, guidance and negative prompts (which the undistilled
+  Z-Image needs), and editing.
 
 ## wgpu changes to upstream
 
@@ -88,8 +105,8 @@ go test -p 1 -timeout 60m ./...
 ```
 
 They also need reference outputs in `testdata/golden` (gitignored), written by
-`python/gen_text_encoder_golden.py` and `python/gen_flux_golden.py`. Run those
-with `~/project/ComfyUI/venv/bin/python -I`.
+`python/gen_text_encoder_golden.py`, `python/gen_flux_golden.py` and
+`python/gen_zimage_golden.py`. Run those with `~/project/ComfyUI/venv/bin/python -I`.
 
 - **To do:** one command that fetches or generates everything the tests need, so
   that they don't depend on a local ComfyUI install.
