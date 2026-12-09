@@ -1,4 +1,4 @@
-# Image models in Go: open items
+# Image models and LLMs in Go: open items
 
 `cmd/flux-generate` generates images with Flux-dev and its finetunes, and
 applies LoRAs. Each stage is tested against ComfyUI. A 20-step 1024×1024 image
@@ -6,6 +6,11 @@ takes 55 s on an RTX 5080; ComfyUI takes about 30 s.
 
 `cmd/zimage-generate` does the same for Z-Image-Turbo, without LoRAs. An 8-step
 1024×1024 image takes 23 s.
+
+`cmd/qwen-chat` chats with Qwen3-4B (the `qwen_3_4b.safetensors` that Z-Image
+uses), with or without thinking. Greedy generation matches HF transformers
+token for token, with logits within 5e-6 of the largest. It writes about 54
+tokens a second.
 
 This file lists only what's left. The plan, design notes, measurements and
 session log are in its history: `git show a3b366f:flux-implementation-tracker.md`.
@@ -16,12 +21,30 @@ session log are in its history: `git show a3b366f:flux-implementation-tracker.md
   Z-Image needs), and editing.
 - Scaled fp8 checkpoints are rejected, as for Flux.
 
+## Gaps in LLM support
+
+- **Speed.** A token takes 16.7 ms after a short context, 19.2 ms after 900
+  tokens and 28.3 ms after 3800 (`BenchmarkDecode`). Reading the weights takes
+  about 9 ms, so most of the time is the CPU recording about 1300 dispatches,
+  roughly 10 µs each in wgpu. Fusing ops (RMSNorm is two) would cut that.
+  Longer contexts also copy the whole cache each step in `Concat`.
+- **Prompts run at about 100 tokens a second**, in fp32. The bf16 cooperative
+  matrix kernels (`SetBF16`) would be much faster, at some cost in accuracy,
+  and the graph for each chunk is built anew.
+- The key/value cache is fp32, 288 KiB a token. The context defaults to 8192
+  tokens; Qwen3-4B supports 32K.
+- Not implemented: tool calls, stop strings, repetition penalties, and other
+  Qwen3 sizes (only the config is missing for the dense ones).
+- **Next:** Gemma 4 (E2B or E4B), which needs its tokenizer, sliding-window
+  attention, shared keys and values across layers, and per-layer embeddings.
+
 ## wgpu changes to upstream
 
 These are on the `cooperative-matrix` branch of `../go-wgpu`, based on
-gogpu/wgpu v0.35.5 and used through the gitignored `go.work`. The branch
-hasn't been pushed anywhere. On 2026-12-08, none of it was upstream (f90b81e),
-and only a05339f applied there without conflicts.
+gogpu/wgpu v0.35.5, and `buffer-scope-indices` adds one more on top of it.
+That's the branch checked out, used through the gitignored `go.work`. Neither
+branch has been pushed anywhere. On 2026-12-08, none of it was upstream
+(f90b81e), and only a05339f applied there without conflicts.
 
 Suggested pull requests, simplest first:
 
@@ -32,6 +55,7 @@ Suggested pull requests, simplest first:
 | a05339f | Widen barriers after copies, to avoid stale reads with NVIDIA's driver (595.99) | No effect here: `wgpuops/transfer.go` works around it |
 | 7dee46b | Add `Adapter.AvailableDeviceMemory` | Every DiT block is uploaded again at each step |
 | d5218d7, 7611822, 41b458a | Cooperative matrices for SPIR-V shaders, and `Adapter.CooperativeMatrixProperties` | Everything runs in fp32: 24 s per step when last measured, not 2.2 s |
+| e5296da (`buffer-scope-indices`) | Clear and walk a buffer usage scope by the indices it uses, not up to the highest index | Recording a dispatch takes time in proportion to the number of live buffers: Qwen3 steps 16.6 ms instead of 17.3 |
 
 caad815 adds to a test file that c1f988d creates, so move that test if it goes
 first. Once a release has all of these, drop the `go.work`. The workarounds in
@@ -98,8 +122,9 @@ go test -p 1 -timeout 60m ./...
 ```
 
 They also need reference outputs in `testdata/golden` (gitignored), written by
-`python/gen_text_encoder_golden.py`, `python/gen_flux_golden.py` and
-`python/gen_zimage_golden.py`. Run those with `~/project/ComfyUI/venv/bin/python -I`.
+`python/gen_text_encoder_golden.py`, `python/gen_flux_golden.py`,
+`python/gen_zimage_golden.py` and `python/gen_qwen3_golden.py chat`. Run those
+with `~/project/ComfyUI/venv/bin/python -I`.
 
 - **To do:** one command that fetches or generates everything the tests need, so
   that they don't depend on a local ComfyUI install.
