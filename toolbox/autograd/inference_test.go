@@ -519,3 +519,31 @@ func TestConcrete8(t *testing.T) {
 		})
 	}
 }
+
+// TestReleaseAndZeros checks that Release frees only the nodes it's given,
+// and that a Zeros node is zeros, and keeps what's Set into it.
+func TestReleaseAndZeros(t *testing.T) {
+	acc := simdops.Accelerator{}
+	z := Zeros(3)
+	w := Concrete(&array.AF32{V: []float32{1, 2, 3}, Shape: []int{3}})
+	y := Add(w, z)
+	if err := ForwardEvaluate(acc, []*Value{y}); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(t, y).V; got[2] != 3 {
+		t.Errorf("w + zeros = %v, want [1 2 3]", got)
+	}
+	Release(y)
+	if y.Y != nil || w.Y == nil || z.Y == nil {
+		t.Errorf("after Release(y), allocated y, w, z: %v, %v, %v", y.Y != nil, w.Y != nil, z.Y != nil)
+	}
+	if err := z.Set(acc, &array.AF32{V: []float32{1, 1, 1}, Shape: []int{3}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ForwardEvaluate(acc, []*Value{y}); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(t, y).V; got[2] != 4 {
+		t.Errorf("w + ones = %v, want [2 3 4]", got)
+	}
+}

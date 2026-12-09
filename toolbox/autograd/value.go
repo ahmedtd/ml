@@ -581,7 +581,14 @@ func gradientNeeds(order []*Value) map[*Value]bool {
 // accelerator).  Each node's Init is kept, but not updated: a trained
 // parameter's value is lost unless it was downloaded first.
 func Free(roots []*Value) {
-	for _, v := range TopologicalSort(roots) {
+	Release(TopologicalSort(roots)...)
+}
+
+// Release is Free for just the given nodes, not what they depend on: for
+// example, to free a graph's inputs and outputs but not the weights it shares
+// with other graphs.
+func Release(vs ...*Value) {
+	for _, v := range vs {
 		if v.acc == nil {
 			continue
 		}
@@ -592,6 +599,12 @@ func Free(roots []*Value) {
 		}
 		v.acc, v.Y, v.DJDY, v.AdamM, v.AdamV = nil, nil, nil, nil, nil
 	}
+}
+
+// Zeros makes a leaf node like Concrete, which is all zeros when it's
+// allocated, without a host copy of the zeros.
+func Zeros(shape ...int) *Value {
+	return &Value{Op: OpConcrete, Shape: slices.Clone(shape)}
 }
 
 // Set uploads a into the node's value, allocating the node on acc if needed.
