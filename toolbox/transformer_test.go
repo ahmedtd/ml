@@ -135,7 +135,7 @@ func TestBroadcastOps(t *testing.T) {
 
 func TestActivations(t *testing.T) {
 	for accName, acc := range testAccelerators(t) {
-		for _, f := range []act.Activation{act.GELUTanh, act.QuickGELU, act.SiLU} {
+		for _, f := range []act.Activation{act.GELUTanh, act.QuickGELU, act.SiLU, act.Tanh} {
 			t.Run(fmt.Sprintf("%s/%v", accName, f), func(t *testing.T) {
 				r := rand.New(rand.NewSource(2))
 				x := randAF32(r, 5, 67)

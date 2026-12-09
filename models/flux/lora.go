@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ahmedtd/ml/models/clip"
+	"github.com/ahmedtd/ml/models/internal/stream"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
 )
@@ -303,12 +304,6 @@ func (l *LoRA) applyCLIP(m *clip.Model) error {
 // their ranks. A single graph runs all the blocks of a kind, so a layer has the
 // same rank in each, padded with zeros.
 
-// loraTensor is a down or up matrix, in bfloat16.
-type loraTensor struct {
-	bits  []uint16
-	shape []int
-}
-
 const (
 	loraDown = ".lora_down"
 	loraUp   = ".lora_up" // including the scale and strength
@@ -330,7 +325,7 @@ func (d *DiT) SetLoRAs(loras ...*LoRA) error {
 			continue
 		}
 		for layer, ps := range l.dit {
-			info, ok := d.file.Tensors[d.prefix+layer+".weight"]
+			info, ok := d.weights.Info(layer + ".weight")
 			if !ok || len(info.Shape) != 2 {
 				return fmt.Errorf("%s: the model has no layer %s", l.path, layer)
 			}
@@ -353,10 +348,10 @@ func (d *DiT) SetLoRAs(loras ...*LoRA) error {
 		first, _ := d.sameLayers(layer)
 		ranks[first] = max(ranks[first], rank)
 	}
-	tensors := map[string]loraTensor{}
+	tensors := map[string]stream.Tensor16{}
 	for first, rank := range ranks {
-		shape := d.file.Tensors[d.prefix+first+".weight"].Shape
-		out, in := shape[0], shape[1]
+		info, _ := d.weights.Info(first + ".weight")
+		out, in := info.Shape[0], info.Shape[1]
 		zeroDown, zeroUp := make([]uint16, rank*in), make([]uint16, out*rank)
 		_, layers := d.sameLayers(first)
 		for _, layer := range layers {
@@ -377,11 +372,11 @@ func (d *DiT) SetLoRAs(loras ...*LoRA) error {
 					k0 += n
 				}
 			}
-			tensors[layer+loraDown] = loraTensor{down, []int{rank, in}}
-			tensors[layer+loraUp] = loraTensor{up, []int{out, rank}}
+			tensors[layer+loraDown] = stream.Tensor16{Bits: down, Shape: []int{rank, in}}
+			tensors[layer+loraUp] = stream.Tensor16{Bits: up, Shape: []int{out, rank}}
 		}
 	}
-	d.loras = tensors
+	d.weights.Extra = tensors
 	return nil
 }
 
@@ -407,9 +402,9 @@ func (d *DiT) sameLayers(layer string) (first string, all []string) {
 // linear applies the linear layer named prefix+name, with its LoRA if it has
 // one.
 func (d *DiT) linear(leaves map[string]*autograd.Value, prefix, name string, x *autograd.Value) *autograd.Value {
-	w := func(suffix string) *autograd.Value { return d.weight(leaves, prefix, name+suffix) }
+	w := func(suffix string) *autograd.Value { return d.weights.Leaf(leaves, prefix, name+suffix) }
 	y := autograd.Linear(x, w(".weight"), w(".bias"))
-	if _, ok := d.loras[prefix+name+loraUp]; ok {
+	if _, ok := d.weights.Extra[prefix+name+loraUp]; ok {
 		y = autograd.Add(y, autograd.Linear(autograd.Linear(x, w(loraDown), nil), w(loraUp), nil))
 	}
 	return y

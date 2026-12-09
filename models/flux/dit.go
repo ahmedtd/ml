@@ -3,14 +3,12 @@ package flux
 import (
 	"fmt"
 	"math"
-	"slices"
-	"strings"
 
+	"github.com/ahmedtd/ml/models/internal/stream"
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/act"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
-	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
 // DiTConfig describes a Flux transformer (the "diffusion model").
@@ -81,24 +79,13 @@ type DiT struct {
 	// tests. The values may be overwritten after Trace returns.
 	Trace func(name string, v *autograd.Value) error
 
-	acc  toolbox.Accelerator
-	file *array.MappedSafeTensors
-	inf  *autograd.Inferrer
-
-	prefix string // before every tensor name in file
+	acc     toolbox.Accelerator
+	weights *stream.Weights
+	inf     *autograd.Inferrer
 
 	resident map[string]*autograd.Value // embedder and final layer weights
 	double   map[string]*autograd.Value // one double block's weights, by suffix
 	single   map[string]*autograd.Value // one single block's weights, by suffix
-
-	// streamed are the block leaves' own tensors, which blocks are streamed
-	// into. kept are the weights of the blocks that stay on acc, by block
-	// prefix and suffix; a leaf's Y is set to them when that block runs.
-	streamed map[*autograd.Value]tensor.Tensor
-	kept     map[string]map[string]tensor.Tensor
-	keep     bool // whether to keep more blocks: a whole pass has run with the latest graphs
-
-	loras map[string]loraTensor // by layer and loraDown or loraUp; see SetLoRAs
 
 	ones *autograd.Value // (Hidden) ones, for modulation's 1 + scale
 
@@ -111,20 +98,18 @@ type DiT struct {
 // float32. Tensor names are Black Forest Labs', optionally prefixed with
 // "model.diffusion_model.".
 func LoadDiT(acc toolbox.Accelerator, path string, cfg DiTConfig) (*DiT, error) {
-	file, err := array.MapSafeTensors(path)
+	weights, err := stream.Open(acc, path)
 	if err != nil {
 		return nil, err
 	}
 	d := &DiT{
 		Config:   cfg,
 		acc:      acc,
-		file:     file,
+		weights:  weights,
 		inf:      autograd.NewInferrer(acc),
 		resident: map[string]*autograd.Value{},
 		double:   map[string]*autograd.Value{},
 		single:   map[string]*autograd.Value{},
-		streamed: map[*autograd.Value]tensor.Tensor{},
-		kept:     map[string]map[string]tensor.Tensor{},
 		graphs:   map[[2]int]*ditGraphs{},
 	}
 	if err := d.checkTensors(); err != nil {
@@ -139,269 +124,34 @@ func LoadDiT(acc toolbox.Accelerator, path string, cfg DiTConfig) (*DiT, error) 
 	return d, nil
 }
 
-// checkpointPrefix is put before every tensor name by some checkpoints, such
-// as those saved by ComfyUI.
-const checkpointPrefix = "model.diffusion_model."
-
-// checkTensors finds the checkpoint's tensor name prefix, and verifies that
-// it has the configured blocks, in formats that can be loaded.
+// checkTensors verifies that the checkpoint has the configured model, in
+// formats that can be loaded.
 func (d *DiT) checkTensors() error {
-	has := func(name string) bool { _, ok := d.file.Tensors[d.prefix+name]; return ok }
-	if !has("img_in.weight") {
-		d.prefix = checkpointPrefix
-		if !has("img_in.weight") {
-			return fmt.Errorf("not a Flux diffusion model: no tensor img_in.weight or %simg_in.weight", checkpointPrefix)
-		}
+	if !d.weights.FindPrefix("img_in.weight") {
+		return fmt.Errorf("not a Flux diffusion model: no tensor img_in.weight")
 	}
-	if has("guidance_in.in_layer.weight") != d.Config.Guidance {
+	if _, ok := d.weights.Info("guidance_in.in_layer.weight"); ok != d.Config.Guidance {
 		return fmt.Errorf("the checkpoint and the configuration differ on guidance (Flux-dev has guidance_in, Flux-schnell doesn't)")
 	}
-	for name := range d.file.Tensors {
-		// Weights in these files are to be multiplied by a scale stored
-		// beside them, so loading them as they are would be wrong.
-		if strings.HasSuffix(name, "scaled_fp8") || strings.HasSuffix(name, ".scale_weight") || strings.HasSuffix(name, ".comfy_quant") {
-			return fmt.Errorf("scaled or quantized checkpoints aren't supported (it has a tensor %s)", name)
-		}
+	if err := d.weights.CheckFormats(); err != nil {
+		return err
 	}
-	for _, c := range []struct {
-		kind, last string
-		n          int
-	}{{"double_blocks", "img_attn.qkv.weight", d.Config.Depth}, {"single_blocks", "linear1.weight", d.Config.DepthSingle}} {
-		if !has(fmt.Sprintf("%s.%d.%s", c.kind, c.n-1, c.last)) || has(fmt.Sprintf("%s.%d.%s", c.kind, c.n, c.last)) {
-			return fmt.Errorf("checkpoint doesn't have exactly %d %s", c.n, c.kind)
-		}
-		// All blocks of a kind are loaded into the first one's tensors.
-		first := fmt.Sprintf("%s%s.0.", d.prefix, c.kind)
-		for name, info := range d.file.Tensors {
-			suffix, ok := strings.CutPrefix(name, first)
-			if !ok {
-				continue
-			}
-			for i := range c.n {
-				other := fmt.Sprintf("%s%s.%d.%s", d.prefix, c.kind, i, suffix)
-				o, ok := d.file.Tensors[other]
-				if !ok {
-					return fmt.Errorf("no tensor %s", other)
-				}
-				if !slices.Equal(o.Shape, info.Shape) || len(o.Shape) == 2 && o.DType != info.DType {
-					return fmt.Errorf("%s is %s%v, but %s is %s%v", other, o.DType, o.Shape, name, info.DType, info.Shape)
-				}
-			}
-		}
+	if err := d.weights.CheckBlocks("double_blocks", d.Config.Depth); err != nil {
+		return err
 	}
-	for name, info := range d.file.Tensors {
-		if !strings.HasPrefix(name, d.prefix) || len(info.Shape) != 2 {
-			continue
-		}
-		switch info.DType {
-		case "BF16", "F16", "F8_E4M3":
-		default:
-			return fmt.Errorf("%s is %s; only BF16, F16 and F8_E4M3 weights are supported", name, info.DType)
-		}
-	}
-	return nil
+	return d.weights.CheckBlocks("single_blocks", d.Config.DepthSingle)
 }
 
 // Close releases the accelerator memory and unmaps the checkpoint.
 func (d *DiT) Close() {
-	d.freeKept()
+	d.weights.Reset()
 	var roots []*autograd.Value
 	for _, g := range d.graphs {
 		roots = append(roots, g.roots()...)
 	}
 	autograd.Free(roots)
 	d.inf.Close()
-	d.file.Close()
-}
-
-// weight returns the leaf for a checkpoint tensor: as stored (16-bit or
-// 8-bit) for matrices, which are the bulk of the weights, and F32 for vectors (biases and norm
-// scales). Its initial value is the tensor named prefix+suffix; for a
-// streamed block, other blocks' values are loaded into it with loadBlock.
-func (d *DiT) weight(leaves map[string]*autograd.Value, prefix, suffix string) *autograd.Value {
-	if v, ok := leaves[suffix]; ok {
-		return v
-	}
-	if t, ok := d.loras[prefix+suffix]; ok {
-		v := autograd.Concrete16(tensor.BF16, t.bits, t.shape...)
-		leaves[suffix] = v
-		return v
-	}
-	name := d.prefix + prefix + suffix
-	info, ok := d.file.Tensors[name]
-	if !ok {
-		panic(fmt.Sprintf("flux: checkpoint has no tensor %q", name))
-	}
-	var v *autograd.Value
-	if len(info.Shape) == 2 && info.DType == "F8_E4M3" {
-		bits, err := d.file.View8(name)
-		if err != nil {
-			panic(fmt.Sprintf("flux: %v", err))
-		}
-		v = autograd.Concrete8(bits, info.Shape...)
-	} else if len(info.Shape) == 2 {
-		bits, dtype, err := d.file.View16(name)
-		if err != nil {
-			panic(fmt.Sprintf("flux: %v", err))
-		}
-		v = autograd.Concrete16(dtypeOf(dtype), bits, info.Shape...)
-	} else {
-		a, err := d.file.ReadAF32(name)
-		if err != nil {
-			panic(fmt.Sprintf("flux: %v", err))
-		}
-		v = autograd.Concrete(a)
-	}
-	leaves[suffix] = v
-	return v
-}
-
-func dtypeOf(safetensorsDType string) tensor.DType {
-	if safetensorsDType == "BF16" {
-		return tensor.BF16
-	}
-	return tensor.F16
-}
-
-// minAvailable is how much accelerator memory to leave for other programs
-// when keeping blocks.
-const minAvailable = 1 << 30
-
-// canKeep reports whether there's room to keep another block, with the given
-// leaves.
-func (d *DiT) canKeep(leaves map[string]*autograd.Value) bool {
-	m, ok := d.acc.(interface{ AvailableMemory() (uint64, bool) })
-	if !ok || !d.keep {
-		return false
-	}
-	available, ok := m.AvailableMemory()
-	size := uint64(minAvailable)
-	for _, v := range leaves {
-		n := uint64(tensor.Size(v.Shape))
-		switch {
-		case v.Init8 != nil:
-			size += n
-		case v.Init16Type.Is16():
-			size += 2 * n
-		default:
-			size += 4 * n
-		}
-	}
-	return ok && available >= size
-}
-
-// freeKept frees the blocks that were kept on the accelerator.
-func (d *DiT) freeKept() {
-	for v, t := range d.streamed {
-		v.Y = t
-	}
-	for _, ts := range d.kept {
-		for _, t := range ts {
-			d.acc.Free(t)
-		}
-	}
-	clear(d.kept)
-}
-
-// loadBlock sets leaves to the block's weights, the tensors named
-// prefix+suffix: it uploads them, unless they were kept on the accelerator.
-func (d *DiT) loadBlock(leaves map[string]*autograd.Value, prefix string) error {
-	if ts, ok := d.kept[prefix]; ok {
-		for suffix, v := range leaves {
-			v.Y = ts[suffix]
-		}
-		return nil
-	}
-	for _, v := range leaves {
-		v.Y = d.streamed[v]
-	}
-	if !d.canKeep(leaves) {
-		if err := d.uploadBlock(leaves, prefix); err != nil {
-			return err
-		}
-		for _, v := range leaves {
-			d.streamed[v] = v.Y
-		}
-		return nil
-	}
-	ts, err := d.allocBlock(leaves)
-	if err != nil {
-		// There's less room than it seemed, so stream the rest of this pass.
-		d.keep = false
-		return d.uploadBlock(leaves, prefix)
-	}
-	for suffix, v := range leaves {
-		v.Y = ts[suffix]
-	}
-	d.kept[prefix] = ts
-	if err := d.uploadBlock(leaves, prefix); err != nil {
-		d.freeKept() // the block is incomplete
-		return err
-	}
-	return nil
-}
-
-// allocBlock allocates another set of tensors for leaves, by suffix.
-func (d *DiT) allocBlock(leaves map[string]*autograd.Value) (map[string]tensor.Tensor, error) {
-	ts := map[string]tensor.Tensor{}
-	for suffix, v := range leaves {
-		var t tensor.Tensor
-		var err error
-		switch dtype := v.Y.DType(); {
-		case dtype == tensor.F8E4M3:
-			t, err = d.acc.Alloc8(v.Shape...)
-		case dtype.Is16():
-			t, err = d.acc.Alloc16(dtype, v.Shape...)
-		default:
-			t, err = d.acc.Alloc(v.Shape...)
-		}
-		if err != nil {
-			for _, t := range ts {
-				d.acc.Free(t)
-			}
-			return nil, err
-		}
-		ts[suffix] = t
-	}
-	return ts, nil
-}
-
-// uploadBlock uploads the tensors named prefix+suffix, and the block's LoRAs,
-// into leaves.
-func (d *DiT) uploadBlock(leaves map[string]*autograd.Value, prefix string) error {
-	for suffix, v := range leaves {
-		name := d.prefix + prefix + suffix
-		if t, ok := d.loras[prefix+suffix]; ok {
-			if err := v.Set16(d.acc, t.bits); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-		} else if v.Init8 != nil {
-			bits, err := d.file.View8(name)
-			if err != nil {
-				return err
-			}
-			if err := v.Set8(d.acc, bits); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-		} else if v.Init16Type.Is16() {
-			bits, _, err := d.file.View16(name)
-			if err != nil {
-				return err
-			}
-			if err := v.Set16(d.acc, bits); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-		} else {
-			a, err := d.file.ReadAF32(name)
-			if err != nil {
-				return err
-			}
-			if err := v.Set(d.acc, a); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-		}
-	}
-	return nil
+	d.weights.Close()
 }
 
 // ditGraphs are the graphs for one forward pass at one size: the
@@ -441,8 +191,7 @@ func (d *DiT) graphsFor(ti, tt int) *ditGraphs {
 		return g
 	}
 	// The new graphs' tensors need room.
-	d.freeKept()
-	d.keep = false
+	d.weights.Reset()
 	c := d.Config
 	g := &ditGraphs{
 		ti: ti, tt: tt,
@@ -536,7 +285,7 @@ func (d *DiT) attention(g *ditGraphs, q, k, v *autograd.Value) *autograd.Value {
 // doubleBlock builds a DoubleStreamBlock: the text and image streams each
 // have their own weights, and attend jointly (text first).
 func (d *DiT) doubleBlock(g *ditGraphs, img, txt, svec *autograd.Value) (imgOut, txtOut *autograd.Value) {
-	w := func(suffix string) *autograd.Value { return d.weight(d.double, "double_blocks.0.", suffix) }
+	w := func(suffix string) *autograd.Value { return d.weights.Leaf(d.double, "double_blocks.0.", suffix) }
 	linear := func(x *autograd.Value, p string) *autograd.Value { return d.linear(d.double, "double_blocks.0.", p, x) }
 	type stream struct {
 		q, k, v *autograd.Value
@@ -569,7 +318,7 @@ func (d *DiT) doubleBlock(g *ditGraphs, img, txt, svec *autograd.Value) (imgOut,
 // attention and MLP run in parallel from one fused input projection.
 func (d *DiT) singleBlock(g *ditGraphs, x, svec *autograd.Value) *autograd.Value {
 	c := d.Config
-	w := func(suffix string) *autograd.Value { return d.weight(d.single, "single_blocks.0.", suffix) }
+	w := func(suffix string) *autograd.Value { return d.weights.Leaf(d.single, "single_blocks.0.", suffix) }
 	linear := func(x *autograd.Value, p string) *autograd.Value { return d.linear(d.single, "single_blocks.0.", p, x) }
 	mod := d.chunks(linear(svec, "modulation.lin"), 3)
 	l1 := linear(d.modulate(x, mod[0], mod[1]), "linear1")
@@ -653,7 +402,7 @@ func (d *DiT) Forward(img *array.AF32, h, w int, txt, y *array.AF32, timestep, g
 	}
 
 	for i := range c.Depth {
-		if err := d.loadBlock(d.double, fmt.Sprintf("double_blocks.%d.", i)); err != nil {
+		if err := d.weights.LoadBlock(d.double, fmt.Sprintf("double_blocks.%d.", i)); err != nil {
 			return nil, err
 		}
 		if err := d.inf.Infer([]*autograd.Value{g.dImgOut, g.dTxtOut}); err != nil {
@@ -675,7 +424,7 @@ func (d *DiT) Forward(img *array.AF32, h, w int, txt, y *array.AF32, timestep, g
 		return nil, err
 	}
 	for i := range c.DepthSingle {
-		if err := d.loadBlock(d.single, fmt.Sprintf("single_blocks.%d.", i)); err != nil {
+		if err := d.weights.LoadBlock(d.single, fmt.Sprintf("single_blocks.%d.", i)); err != nil {
 			return nil, err
 		}
 		if err := d.inf.Infer([]*autograd.Value{g.sXOut}); err != nil {
@@ -702,7 +451,7 @@ func (d *DiT) Forward(img *array.AF32, h, w int, txt, y *array.AF32, timestep, g
 	if err := g.fOut.Get(out); err != nil {
 		return nil, err
 	}
-	d.keep = true
+	d.weights.PassDone()
 	return out, nil
 }
 

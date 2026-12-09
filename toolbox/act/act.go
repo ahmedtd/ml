@@ -24,6 +24,9 @@ const (
 
 	// SiLU (also called swish) is x σ(x).
 	SiLU
+
+	// Tanh is the hyperbolic tangent.
+	Tanh
 )
 
 // geluC is sqrt(2/π).
@@ -37,6 +40,8 @@ func (a Activation) String() string {
 		return "QuickGELU"
 	case SiLU:
 		return "SiLU"
+	case Tanh:
+		return "Tanh"
 	}
 	return fmt.Sprintf("Activation(%d)", int(a))
 }
@@ -44,7 +49,7 @@ func (a Activation) String() string {
 // Check returns an error if a is not one of the defined activations.
 func (a Activation) Check() error {
 	switch a {
-	case GELUTanh, QuickGELU, SiLU:
+	case GELUTanh, QuickGELU, SiLU, Tanh:
 		return nil
 	}
 	return fmt.Errorf("invalid activation %v", a)
@@ -63,6 +68,8 @@ func (a Activation) F(x float64) float64 {
 		return x * sigmoid(1.702*x)
 	case SiLU:
 		return x * sigmoid(x)
+	case Tanh:
+		return math.Tanh(x)
 	}
 	panic(fmt.Sprintf("invalid activation %v", a))
 }
@@ -80,6 +87,9 @@ func (a Activation) DF(x float64) float64 {
 	case SiLU:
 		s := sigmoid(x)
 		return s * (1 + x*(1-s))
+	case Tanh:
+		t := math.Tanh(x)
+		return 1 - t*t
 	}
 	panic(fmt.Sprintf("invalid activation %v", a))
 }

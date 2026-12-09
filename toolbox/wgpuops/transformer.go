@@ -110,8 +110,11 @@ fn actF(kind: u32, x: f32) -> f32 {
         case 2u: { // QuickGELU
             return x * sigmoid(1.702 * x);
         }
-        default: { // SiLU
+        case 3u: { // SiLU
             return x * sigmoid(x);
+        }
+        default: { // Tanh
+            return stableTanh(x);
         }
     }
 }
@@ -126,9 +129,13 @@ fn actDF(kind: u32, x: f32) -> f32 {
             let s = sigmoid(1.702 * x);
             return s + 1.702 * x * s * (1.0 - s);
         }
-        default: { // SiLU
+        case 3u: { // SiLU
             let s = sigmoid(x);
             return s * (1.0 + x * (1.0 - s));
+        }
+        default: { // Tanh
+            let t = stableTanh(x);
+            return 1.0 - t * t;
         }
     }
 }

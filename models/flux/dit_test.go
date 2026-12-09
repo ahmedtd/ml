@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/stream"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
 	"github.com/ahmedtd/ml/toolbox/tensor"
@@ -185,12 +186,12 @@ func testDiT(t *testing.T, checkpoint, goldenFile string, bf16 bool, loras ...*L
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("%s forward pass took %v, with %d of %d blocks on the GPU", pass, time.Since(start), len(d.kept), Dev.Depth+Dev.DepthSingle)
+		t.Logf("%s forward pass took %v, with %d of %d blocks on the GPU", pass, time.Since(start), d.weights.Kept(), Dev.Depth+Dev.DepthSingle)
 		if !slices.Equal(again.V, out.V) {
 			t.Errorf("the %s pass's output differs from the first's", pass)
 		}
 	}
-	if _, ok := acc.AvailableMemory(); ok && len(d.kept) == 0 {
+	if _, ok := acc.AvailableMemory(); ok && d.weights.Kept() == 0 {
 		t.Error("no blocks were kept on the GPU")
 	}
 
@@ -224,7 +225,7 @@ func TestCheckTensors(t *testing.T) {
 		wantErr             string // "" if it should load
 	}{
 		{name: "BF16", dtype: "BF16"},
-		{name: "prefixed fp8", prefix: checkpointPrefix, dtype: "F8_E4M3"},
+		{name: "prefixed fp8", prefix: "model.diffusion_model.", dtype: "F8_E4M3"},
 		{name: "F32", dtype: "F32", wantErr: "only BF16, F16 and F8_E4M3"},
 		{name: "unknown prefix", prefix: "x.", dtype: "BF16", wantErr: "not a Flux diffusion model"},
 		{name: "schnell", dtype: "BF16", wantErr: "guidance", change: func(m map[string]array.SafeTensorInfo) {
@@ -236,7 +237,7 @@ func TestCheckTensors(t *testing.T) {
 		{name: "mixed blocks", dtype: "BF16", wantErr: "double_blocks.1.img_attn.qkv.weight is F16", change: func(m map[string]array.SafeTensorInfo) {
 			m["double_blocks.1.img_attn.qkv.weight"] = info("F16", 4, 4)
 		}},
-		{name: "missing block", dtype: "BF16", wantErr: "exactly 2 single_blocks", change: func(m map[string]array.SafeTensorInfo) {
+		{name: "missing block", dtype: "BF16", wantErr: "no tensor single_blocks.1.linear1.weight", change: func(m map[string]array.SafeTensorInfo) {
 			delete(m, "single_blocks.1.linear1.weight")
 		}},
 		{name: "missing tensor", dtype: "BF16", wantErr: "no tensor double_blocks.1.img_attn.qkv.bias", change: func(m map[string]array.SafeTensorInfo) {
@@ -252,7 +253,7 @@ func TestCheckTensors(t *testing.T) {
 			if c.change != nil {
 				c.change(m)
 			}
-			d := &DiT{Config: cfg, file: &array.MappedSafeTensors{SafeTensorsFile: &array.SafeTensorsFile{Tensors: m}}}
+			d := &DiT{Config: cfg, weights: stream.New(nil, &array.MappedSafeTensors{SafeTensorsFile: &array.SafeTensorsFile{Tensors: m}})}
 			err := d.checkTensors()
 			if c.wantErr == "" && err != nil || c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)) {
 				t.Errorf("error %v, want %q", err, c.wantErr)
