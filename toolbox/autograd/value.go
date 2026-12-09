@@ -404,11 +404,16 @@ func MatMul(a, b *Value, p matmul.Params) *Value {
 
 // Permute constructs an OpPermute node: axis d of the result is axis perm[d]
 // of x.  For example, Permute(x, 0, 2, 1, 3) turns (B, T, H, D) into
-// (B, H, T, D).
+// (B, H, T, D).  If the permutation keeps the order of the axes longer than
+// 1, as when T is 1 in that example, the elements stay in order, so it's a
+// Reshape.
 func Permute(x *Value, perm ...int) *Value {
 	shape, err := tensor.PermuteShape(x.Shape, perm)
 	if err != nil {
 		panic(fmt.Sprintf("Permute: %v", err))
+	}
+	if keepsOrder(x.Shape, perm) {
+		return Reshape(x, shape...)
 	}
 	return &Value{
 		Op:    OpPermute,
@@ -416,6 +421,22 @@ func Permute(x *Value, perm ...int) *Value {
 		Shape: shape,
 		Perm:  slices.Clone(perm),
 	}
+}
+
+// keepsOrder reports whether permuting shape by perm leaves the axes longer
+// than 1 in the same order.
+func keepsOrder(shape, perm []int) bool {
+	last := -1
+	for _, a := range perm {
+		if shape[a] == 1 {
+			continue
+		}
+		if a < last {
+			return false
+		}
+		last = a
+	}
+	return true
 }
 
 // Softmax constructs an OpSoftmax node, a softmax over x's last axis.
@@ -832,6 +853,20 @@ func (in *Inferrer) Infer(roots []*Value) error {
 
 	for _, cur := range order {
 		var y toolbox.Tensor
+		if inp := firstInput(cur); cur.Op == OpReshape && needsTensor(cur) && recycled[inp] && pending[inp] == 1 {
+			// The reshape is the last reader of its input, so it can have
+			// the input's tensor, without copying it.
+			y, err := acc.Reshape(inp.Y, cur.Shape...)
+			if err != nil {
+				return err
+			}
+			demand[key(cur.Shape)]--
+			inp.acc, inp.Y = nil, nil
+			pending[inp], recycled[inp] = 0, false
+			cur.acc, cur.Y = acc, y
+			recycled[cur] = true
+			continue
+		}
 		if needsTensor(cur) {
 			k := key(cur.Shape)
 			demand[k]--
@@ -1173,4 +1208,12 @@ func matMulBackprop(acc toolbox.Accelerator, cur *Value, needsGrad map[*Value]bo
 		return acc.MatMul(cur.DJDY, a.Y, b.DJDY, matmul.Params{TransA: true, TransB: p.TransA, Scale: s, Accumulate: true})
 	}
 	return nil
+}
+
+// firstInput returns v's first input, or nil if it has none.
+func firstInput(v *Value) *Value {
+	if len(v.X) == 0 {
+		return nil
+	}
+	return v.X[0]
 }

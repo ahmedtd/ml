@@ -547,3 +547,22 @@ func TestReleaseAndZeros(t *testing.T) {
 		t.Errorf("w + ones = %v, want [2 3 4]", got)
 	}
 }
+
+// TestPermuteOfSingletonAxesIsReshape checks that a permute that only moves
+// axes of length 1 becomes a reshape, and one that doesn't stays a permute.
+func TestPermuteOfSingletonAxesIsReshape(t *testing.T) {
+	x := Concrete(array.MakeAF32(2, 1, 3, 1))
+	for _, c := range []struct {
+		perm []int
+		op   OpType
+	}{
+		{[]int{1, 0, 2, 3}, OpReshape},
+		{[]int{0, 2, 1, 3}, OpReshape},
+		{[]int{3, 0, 1, 2}, OpReshape},
+		{[]int{2, 1, 0, 3}, OpPermute},
+	} {
+		if got := Permute(x, c.perm...); got.Op != c.op {
+			t.Errorf("Permute(%v, %v) is op %v, want %v", x.Shape, c.perm, got.Op, c.op)
+		}
+	}
+}
