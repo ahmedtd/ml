@@ -24,7 +24,7 @@ type DiTConfig struct {
 	VecIn          int // width of the pooled text vector (CLIP-L)
 	ContextIn      int // width of the text tokens (T5-XXL)
 
-	AxesDim  []int   // RoPE dimensions per position axis; they sum to the head size
+	AxesDim  [3]int  // RoPE dimensions per position axis; they sum to the head size
 	Theta    float64 // RoPE base
 	Guidance bool    // whether the model takes a guidance value (Flux-dev)
 }
@@ -40,7 +40,7 @@ var Dev = DiTConfig{
 	PatchSize:      2,
 	VecIn:          768,
 	ContextIn:      4096,
-	AxesDim:        []int{16, 56, 56},
+	AxesDim:        [3]int{16, 56, 56},
 	Theta:          10000,
 	Guidance:       true,
 }
@@ -197,8 +197,8 @@ func (d *DiT) graphsFor(ti, tt int) *ditGraphs {
 		ti: ti, tt: tt,
 		img:  input(ti, c.PatchFeatures()),
 		txt:  input(tt, c.ContextIn),
-		temb: input(1, timestepDim),
-		gemb: input(1, timestepDim),
+		temb: input(1, TimestepDim),
+		gemb: input(1, TimestepDim),
 		y:    input(1, c.VecIn),
 		cos:  input(tt+ti, c.headDim()/2),
 		sin:  input(tt+ti, c.headDim()/2),
@@ -362,8 +362,8 @@ func (d *DiT) Forward(img *array.AF32, h, w int, txt, y *array.AF32, timestep, g
 	}{
 		{g.img, img},
 		{g.txt, txt},
-		{g.temb, &array.AF32{V: timestepEmbedding(timestep), Shape: []int{1, timestepDim}}},
-		{g.gemb, &array.AF32{V: timestepEmbedding(guidance), Shape: []int{1, timestepDim}}},
+		{g.temb, &array.AF32{V: TimestepEmbedding(timestep), Shape: []int{1, TimestepDim}}},
+		{g.gemb, &array.AF32{V: TimestepEmbedding(guidance), Shape: []int{1, TimestepDim}}},
 		{g.y, &array.AF32{V: y.V, Shape: []int{1, c.VecIn}}},
 		{g.cos, cos},
 		{g.sin, sin},

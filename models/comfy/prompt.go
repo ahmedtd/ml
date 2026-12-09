@@ -142,8 +142,8 @@ const maxWordLength = 8
 // separately, and the segments are packed into chunks of at most MaxLength
 // tokens, each with the start and end tokens.
 func Tokenize(text string, c TokenizerConfig) ([][]Token, error) {
-	if strings.HasPrefix(text, "embedding:") || strings.Contains(text, " embedding:") || strings.Contains(text, "\nembedding:") {
-		return nil, fmt.Errorf("comfy: embedding: references aren't supported")
+	if err := checkEmbeddings(text); err != nil {
+		return nil, err
 	}
 	var groups [][]Token
 	for _, seg := range ParseWeights(text) {
@@ -216,6 +216,23 @@ func Tokenize(text string, c TokenizerConfig) ([][]Token, error) {
 		batch = pad(batch, c.MinLength-len(batch))
 	}
 	return append(chunks, batch), nil
+}
+
+// Unweighted returns the text that ComfyUI tokenizes for a prompt when the model
+// doesn't support weights (disable_weights): parentheses are literal, with or
+// without a backslash.
+func Unweighted(text string) (string, error) {
+	if err := checkEmbeddings(text); err != nil {
+		return "", err
+	}
+	return strings.NewReplacer(`\)`, ")", `\(`, "(").Replace(text), nil
+}
+
+func checkEmbeddings(text string) error {
+	if strings.HasPrefix(text, "embedding:") || strings.Contains(text, " embedding:") || strings.Contains(text, "\nembedding:") {
+		return fmt.Errorf("comfy: embedding: references aren't supported")
+	}
+	return nil
 }
 
 // IDs returns the token ids of a chunk.

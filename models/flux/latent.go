@@ -7,16 +7,16 @@ import (
 	"github.com/ahmedtd/ml/toolbox/array"
 )
 
-// timestepDim is the width of the sinusoidal embeddings of the timestep and
+// TimestepDim is the width of the sinusoidal embeddings of the timestep and
 // guidance values.
-const timestepDim = 256
+const TimestepDim = 256
 
-// timestepEmbedding is ComfyUI's timestep_embedding(t, 256) for one value,
+// TimestepEmbedding is ComfyUI's timestep_embedding(t, 256) for one value,
 // computed in float32 as it is there: [cos(1000 t f_i), sin(1000 t f_i)]
 // with frequencies f_i = exp(-ln(10000) i / 128).
-func timestepEmbedding(t float32) []float32 {
-	const half = timestepDim / 2
-	out := make([]float32, timestepDim)
+func TimestepEmbedding(t float32) []float32 {
+	const half = TimestepDim / 2
+	out := make([]float32, TimestepDim)
 	t *= 1000
 	logPeriod := float32(-math.Log(10000))
 	for i := range half {
@@ -30,28 +30,36 @@ func timestepEmbedding(t float32) []float32 {
 
 // ropeTables returns the cos and sin tables, (tt + h*w, headDim/2), for the
 // rotary embeddings of tt text tokens followed by an h x w grid of image
-// tokens, as ComfyUI's EmbedND computes them. Each token has a position
-// along each of len(AxesDim) axes: text tokens are at 0 on every axis, and
-// image token (r, c) is at (0, r, c). Axis a contributes AxesDim[a]/2
-// rotation angles pos * theta^(-2j/AxesDim[a]), computed in float64.
+// tokens: text tokens are at position 0 on every axis, and image token (r, c)
+// is at (0, r, c).
 func ropeTables(c DiTConfig, tt, h, w int) (cos, sin *array.AF32) {
-	half := c.headDim() / 2
-	n := tt + h*w
-	cos, sin = array.MakeAF32(n, half), array.MakeAF32(n, half)
-	for t := range n {
-		pos := make([]float64, len(c.AxesDim))
-		if t >= tt && len(pos) >= 3 {
-			pos[1], pos[2] = float64((t-tt)/w), float64((t-tt)%w)
+	pos := make([][3]float64, tt+h*w)
+	for i := range h * w {
+		pos[tt+i] = [3]float64{0, float64(i / w), float64(i % w)}
+	}
+	return RopeTables(c.AxesDim, c.Theta, pos)
+}
+
+// RopeTables returns the cos and sin tables, (len(pos), sum(axesDim)/2), for
+// the rotary embeddings of tokens with the given positions along each of 3
+// axes, as ComfyUI's EmbedND computes them. Axis a contributes axesDim[a]/2
+// rotation angles pos[a] * theta^(-2j/axesDim[a]), computed in float64.
+func RopeTables(axesDim [3]int, theta float64, pos [][3]float64) (cos, sin *array.AF32) {
+	var omegas []float64
+	var axes []int
+	for a, dim := range axesDim {
+		for k := range dim / 2 {
+			// torch.linspace(0, (dim-2)/dim, dim/2): 2k/dim.
+			omegas = append(omegas, 1/math.Pow(theta, float64(2*k)/float64(dim)))
+			axes = append(axes, a)
 		}
-		j := 0
-		for a, dim := range c.AxesDim {
-			for k := range dim / 2 {
-				// torch.linspace(0, (dim-2)/dim, dim/2): 2k/dim.
-				omega := 1 / math.Pow(c.Theta, float64(2*k)/float64(dim))
-				angle := pos[a] * omega
-				cos.V[t*half+j], sin.V[t*half+j] = float32(math.Cos(angle)), float32(math.Sin(angle))
-				j++
-			}
+	}
+	half := len(omegas)
+	cos, sin = array.MakeAF32(len(pos), half), array.MakeAF32(len(pos), half)
+	for t, p := range pos {
+		for j, omega := range omegas {
+			angle := p[axes[j]] * omega
+			cos.V[t*half+j], sin.V[t*half+j] = float32(math.Cos(angle)), float32(math.Sin(angle))
 		}
 	}
 	return cos, sin
