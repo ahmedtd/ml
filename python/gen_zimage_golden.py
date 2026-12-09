@@ -10,6 +10,16 @@ Subcommands:
           prompts. Small JSON files that are committed to the repo:
           bpe/testdata/qwen_tokens.json and
           models/zimage/testdata/prompt_tokens.json.
+
+  tiny    Small models with random weights, and what ComfyUI's modules compute
+          with them in fp32. Committed to the repo, so that the models can be
+          tested without their checkpoints: models/qwen3/testdata/tiny.safetensors.
+
+  text    ComfyUI's Z-Image text encoding (fp32 on the CPU) of TEXT_PROMPTS,
+          written to testdata/golden/zimage_text.safetensors (gitignored).
+
+Checkpoints are read from $ML_FLUX_DIR (default ~/project/ComfyUI/models), in
+ComfyUI's layout.
 """
 
 import argparse
@@ -17,8 +27,13 @@ import json
 import os
 import sys
 
+import torch
+from safetensors.torch import save_file
+
 COMFY = os.path.expanduser("~/project/ComfyUI")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODELS = os.environ.get("ML_FLUX_DIR", os.path.join(COMFY, "models"))
+GOLDEN = os.path.join(REPO, "testdata/golden")
 
 TOKENIZER_PROMPTS = [
     "",
@@ -52,6 +67,14 @@ COMFY_PROMPTS = [
 ]
 
 
+TEXT_PROMPTS = [
+    "a photo of a cat",
+    "A cyberpunk city at night, neon lights reflecting on rain-soaked streets, a sign that says \"\u4f60\u597d\", highly detailed. "
+    * 4,
+    "",
+]
+
+
 def write_json(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -63,6 +86,73 @@ def write_json(path, obj):
 def import_comfy():
     sys.argv = [sys.argv[0], "--cpu"]
     sys.path.insert(0, COMFY)
+
+
+def write_tensors(path, out):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    save_file({k: v.contiguous() for k, v in out.items()}, path)
+    print("wrote", path)
+    for k, v in out.items():
+        print("  %-16s %s max |v| %.4g" % (k, tuple(v.shape), v.abs().max().item()))
+
+
+def randomize(module, seed):
+    """Gives module random bf16 weights, and returns them. The module computes
+    with them in fp32."""
+    g = torch.Generator().manual_seed(seed)
+    sd = {}
+    for k, v in module.state_dict().items():
+        # Matrices keep activations near 1; norms are around 1.
+        w = torch.randn(v.shape, generator=g)
+        w = w / v.shape[-1] ** 0.5 if v.dim() == 2 else 1 + 0.3 * w
+        sd[k] = w.to(torch.bfloat16)
+    module.load_state_dict({k: v.float() for k, v in sd.items()}, assign=True, strict=True)
+    return sd
+
+
+def tiny_qwen3():
+    import comfy.ops
+    from comfy.text_encoders.llama import Llama2_, Qwen3_4BConfig
+
+    # Keep in sync with models/qwen3/qwen3_test.go.
+    cfg = Qwen3_4BConfig(
+        vocab_size=50, hidden_size=24, intermediate_size=40, num_hidden_layers=3, num_attention_heads=6, num_key_value_heads=2
+    )
+    cfg.head_dim = 8
+    model = Llama2_(cfg, device="cpu", dtype=torch.float32, ops=comfy.ops.disable_weight_init)
+    out = {"model." + k: v for k, v in randomize(model, 0).items()}
+    tokens = torch.randint(0, 50, (1, 11), generator=torch.Generator().manual_seed(1))
+    out["tokens"] = tokens[0].to(torch.int32)
+    for i in range(3):
+        _, h, *_ = model(tokens, intermediate_output=i, final_layer_norm_intermediate=False, dtype=torch.float32)
+        out["hidden.%d" % (i + 1)] = h
+    write_tensors(os.path.join(REPO, "models/qwen3/testdata/tiny.safetensors"), out)
+
+
+@torch.no_grad()
+def cmd_tiny(args):
+    import_comfy()
+    tiny_qwen3()
+
+
+@torch.no_grad()
+def cmd_text(args):
+    import_comfy()
+    import comfy.sd
+
+    clip = comfy.sd.load_clip(
+        [os.path.join(MODELS, "text_encoders/qwen_3_4b.safetensors")], clip_type=comfy.sd.CLIPType.LUMINA2
+    )
+    clip.cond_stage_model.to(torch.float32)
+    print(type(clip.cond_stage_model).__mro__[1], type(clip.tokenizer))
+    out = {}
+    for i, p in enumerate(TEXT_PROMPTS):
+        tokens = clip.tokenize(p)
+        [[txt, _]] = clip.encode_from_tokens_scheduled(tokens)
+        [chunk] = tokens["qwen3_4b"]
+        out["tokens.%d" % i] = torch.tensor([t for t, _ in chunk], dtype=torch.int32)
+        out["txt.%d" % i] = txt[0].float()
+    write_tensors(os.path.join(GOLDEN, "zimage_text.safetensors"), out)
 
 
 def cmd_tokens(args):
@@ -87,6 +177,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("tokens").set_defaults(fn=cmd_tokens)
+    sub.add_parser("tiny").set_defaults(fn=cmd_tiny)
+    sub.add_parser("text").set_defaults(fn=cmd_text)
     args = p.parse_args()
     args.fn(args)
 
