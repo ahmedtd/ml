@@ -51,8 +51,9 @@ Possible further work upstream:
 
 ## Gaps in Flux support
 
-- **LoRAs haven't been tried with a real file**, only made-up ones. DoRA, LoHa,
-  LoKr, and changes to T5, biases or norms are rejected with an error.
+- **Some LoRAs are rejected with an error:** DoRA, LoHa, LoKr, and those that
+  change T5, biases or norms. One real LoRA has been checked against ComfyUI
+  (`2000analogcore_v3`, kohya names, rank 16).
 - **Scaled fp8 checkpoints** (such as `flux1-krea-dev_fp8_scaled`) are rejected.
 - **T5-XXL needs about 10 GB of free VRAM.** Streaming its blocks, as the DiT
   does, would fix that.
@@ -81,8 +82,8 @@ A 1024×1024 step takes 2.2 s. Timing each kernel alone: Dense 0.75 s, attention
 17 of the 57 blocks are also uploaded at each step, partly overlapping that.
 
 - Split q, k and v without copying them, then speed up softmax and uploads.
-- A rank 4 LoRA on nearly every block layer adds 0.6 s per step. That hasn't
-  been profiled.
+- A LoRA on nearly every block layer adds 0.6 s per step at rank 4, and 0.7 s at
+  rank 16. That hasn't been profiled.
 - `simdops` (the CPU backend) is single-threaded, so it's only practical for
   tests.
 

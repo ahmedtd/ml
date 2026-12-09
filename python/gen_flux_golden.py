@@ -17,7 +17,7 @@ Subcommands:
           inputs, the RoPE tables, the embedder outputs, the activations
           after a few blocks, and the output. For another checkpoint, pass
           --checkpoint and --out; the fp8 test uses
-              dit --checkpoint cyberrealisticFlux_v25.safetensors \\
+              dit --checkpoint x \\
                   --out flux_dit_fp8.safetensors
 
   vae     The Flux VAE decoder, in fp32 on the CPU, using ComfyUI's Decoder,
@@ -41,7 +41,7 @@ Subcommands:
           node's shift. Writes testdata/golden/flux_sample.safetensors with
           the noise, sigmas, each step's velocity, and the final latent.
 
-  lora    As dit, for cyberrealisticFlux_v25.safetensors with three LoRAs,
+  lora    As dit, for x with three LoRAs,
           which ComfyUI's code loads and merges into the weights in fp32. The
           LoRAs are random, and made here: flux_lora_kohya.safetensors, for
           whole layers and CLIP-L, with alphas; flux_lora_diffusers.safetensors,
@@ -498,7 +498,7 @@ def main():
     d.add_argument("--out", default="flux_dit.safetensors")
     d.set_defaults(fn=cmd_dit)
     lo = sub.add_parser("lora")
-    lo.add_argument("--checkpoint", default="cyberrealisticFlux_v25.safetensors")
+    lo.add_argument("--checkpoint", default="")
     lo.set_defaults(fn=cmd_lora)
     v = sub.add_parser("vae")
     v.add_argument("--checkpoint", default="ae.safetensors")

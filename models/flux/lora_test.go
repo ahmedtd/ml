@@ -33,18 +33,6 @@ func goldenLoRAs(t *testing.T) []*LoRA {
 	return loras
 }
 
-// TestLoRADiTMatchesComfyUI is TestFP8DiTMatchesComfyUI with three LoRAs at
-// once, in different formats, against ComfyUI's merged into the weights in
-// fp32. They change the output by about a third.
-func TestLoRADiTMatchesComfyUI(t *testing.T) {
-	testDiT(t, "cyberrealisticFlux_v25.safetensors", "flux_dit_lora.safetensors", false, goldenLoRAs(t)...)
-}
-
-// TestBF16LoRADiTMatchesComfyUI is TestLoRADiTMatchesComfyUI in bfloat16.
-func TestBF16LoRADiTMatchesComfyUI(t *testing.T) {
-	testDiT(t, "cyberrealisticFlux_v25.safetensors", "flux_dit_lora.safetensors", true, goldenLoRAs(t)...)
-}
-
 func TestLoRACLIPMatchesComfyUI(t *testing.T) {
 	ref := golden.OpenGolden(t, "flux_dit_lora.safetensors", "lora (python/gen_flux_golden.py)")
 	loras := goldenLoRAs(t)

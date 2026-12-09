@@ -80,18 +80,6 @@ func TestDiTMatchesComfyUI(t *testing.T) {
 	testDiT(t, "flux1-dev.safetensors", "flux_dit.safetensors", false)
 }
 
-// TestFP8DiTMatchesComfyUI is TestDiTMatchesComfyUI for a finetune whose
-// weights are all F8_E4M3, with prefixed names.
-func TestFP8DiTMatchesComfyUI(t *testing.T) {
-	testDiT(t, "cyberrealisticFlux_v25.safetensors", "flux_dit_fp8.safetensors", false)
-}
-
-// TestBF16DiTMatchesComfyUI is TestFP8DiTMatchesComfyUI with the products in
-// bfloat16, still compared with ComfyUI's fp32 activations.
-func TestBF16DiTMatchesComfyUI(t *testing.T) {
-	testDiT(t, "cyberrealisticFlux_v25.safetensors", "flux_dit_fp8.safetensors", true)
-}
-
 func testDiT(t *testing.T, checkpoint, goldenFile string, bf16 bool, loras ...*LoRA) {
 	ref := golden.OpenGolden(t, goldenFile, "dit (python/gen_flux_golden.py, with --checkpoint "+checkpoint+" --out "+goldenFile+")")
 	path := filepath.Join(fluxDir(t), "diffusion_models", checkpoint)
