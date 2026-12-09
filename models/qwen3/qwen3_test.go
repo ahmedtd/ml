@@ -25,7 +25,7 @@ func TestTinyMatchesComfyUI(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer e.Close()
-			g, err := e.run(tokens, 1, 2, 3)
+			g, err := e.encode(tokens, 1, 2, 3)
 			if err != nil {
 				t.Fatal(err)
 			}

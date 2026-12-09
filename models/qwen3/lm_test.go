@@ -1,0 +1,264 @@
+package qwen3
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/ahmedtd/ml/bpe"
+	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/toolbox/array"
+)
+
+// tinyLM is the configuration of testdata/tiny_lm.safetensors, which has a
+// model with random weights, and greedy generation from it by HF
+// transformers. It's written by python/gen_qwen3_golden.py tiny.
+var tinyLM = func() Config {
+	c := tiny
+	c.Head = true
+	return c
+}()
+
+// compareLogits checks one step's logits against the reference, relative to
+// their largest magnitude.
+func compareLogits(t *testing.T, name string, got, want []float32, rtol float64) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: %d logits, want %d", name, len(got), len(want))
+	}
+	var maxErr, maxAbs float64
+	for i := range want {
+		maxErr = max(maxErr, math.Abs(float64(got[i]-want[i])))
+		maxAbs = max(maxAbs, math.Abs(float64(want[i])))
+	}
+	if maxErr > rtol*maxAbs || math.IsNaN(maxErr) {
+		t.Errorf("%s: max |err| %.3g, max |logit| %.3g", name, maxErr, maxAbs)
+	}
+}
+
+// rows splits a (steps, vocab) reference into steps.
+func rows(t *testing.T, f *array.SafeTensorsFile, name string) [][]float32 {
+	t.Helper()
+	a, err := f.ReadAF32(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out [][]float32
+	for i := range a.Shape[0] {
+		out = append(out, a.V[i*a.Shape[1]:(i+1)*a.Shape[1]])
+	}
+	return out
+}
+
+// TestTinyLMMatchesHF checks greedy generation, a token at a time after the
+// prompt, against HF's.
+func TestTinyLMMatchesHF(t *testing.T) {
+	const path = "testdata/tiny_lm.safetensors"
+	ref := golden.Open(t, path)
+	tokens, _ := golden.Ints(t, ref, "tokens")
+	gen, _ := golden.Ints(t, ref, "generated")
+	want := rows(t, ref, "logits")
+	for name, acc := range golden.Accelerators(t) {
+		t.Run(name, func(t *testing.T) {
+			m, err := Load(acc, path, tinyLM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			next := tokens
+			for i, w := range want {
+				logits, err := m.Append(next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				compareLogits(t, fmt.Sprintf("step %d", i), logits, w, 1e-5)
+				if got := argmax(logits); got != gen[i] {
+					t.Errorf("step %d: greedy token %d, HF %d", i, got, gen[i])
+				}
+				next = gen[i : i+1]
+			}
+			if got, want := m.Len(), len(tokens)+len(gen)-1; got != want {
+				t.Errorf("Len() = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func argmax(xs []float32) int {
+	best := 0
+	for i, x := range xs {
+		if x > xs[best] {
+			best = i
+		}
+	}
+	return best
+}
+
+// TestCacheMatchesRecomputing checks that appending tokens in pieces, which
+// grows the cache twice, gives what appending them all at once does.
+func TestCacheMatchesRecomputing(t *testing.T) {
+	const path = "testdata/tiny_lm.safetensors"
+	r := rand.New(rand.NewPCG(1, 2))
+	tokens := make([]int, 700)
+	for i := range tokens {
+		tokens[i] = r.IntN(tinyLM.VocabSize)
+	}
+	// The pieces: a prompt, then tokens one at a time past the first cache
+	// size (256), then a long piece past the second (512), then one more.
+	pieces := [][2]int{{0, 100}}
+	for i := 100; i < 300; i++ {
+		pieces = append(pieces, [2]int{i, i + 1})
+	}
+	pieces = append(pieces, [2]int{300, 699}, [2]int{699, 700})
+	for name, acc := range golden.Accelerators(t) {
+		t.Run(name, func(t *testing.T) {
+			cfg := tinyLM
+			cfg.MaxContext = 700
+			m, err := Load(acc, path, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			whole, err := Load(acc, path, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer whole.Close()
+			for _, p := range pieces {
+				got, err := m.Append(tokens[p[0]:p[1]])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if p[1]%50 != 0 && p[1] < 690 {
+					continue
+				}
+				whole.Truncate(0)
+				want, err := whole.Append(tokens[:p[1]])
+				if err != nil {
+					t.Fatal(err)
+				}
+				compareLogits(t, fmt.Sprintf("after %d tokens", p[1]), got, want, 1e-5)
+			}
+			if _, err := m.Append(tokens[:1]); err == nil {
+				t.Error("Append past MaxContext succeeded")
+			}
+
+			// Going back and continuing differently.
+			m.Truncate(10)
+			got, err := m.Append(tokens[20:30])
+			if err != nil {
+				t.Fatal(err)
+			}
+			whole.Truncate(0)
+			want, err := whole.Append(slices.Concat(tokens[:10], tokens[20:30]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			compareLogits(t, "after Truncate", got, want, 1e-5)
+		})
+	}
+}
+
+func TestAppendErrors(t *testing.T) {
+	acc := golden.Accelerators(t)["simd"]
+	enc, err := Load(acc, "testdata/tiny.safetensors", tiny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	if _, err := enc.Append([]int{1}); err == nil {
+		t.Error("Append without Head succeeded")
+	}
+	m, err := Load(acc, "testdata/tiny_lm.safetensors", tinyLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tokens := range [][]int{nil, {50}, {-1}} {
+		if _, err := m.Append(tokens); err == nil {
+			t.Errorf("Append(%v) succeeded", tokens)
+		}
+	}
+	m.Close()
+	if _, err := m.Append([]int{1}); err == nil {
+		t.Error("Append succeeded after Close")
+	}
+}
+
+// TestChatMatchesHF checks Qwen3-4B against HF transformers (fp32 on the
+// CPU), on the GPU: the prompts' tokens, and the logits of each step of
+// greedy generation, given HF's tokens so far.
+func TestChatMatchesHF(t *testing.T) {
+	dir := os.Getenv("ML_TEXT_ENCODERS_DIR")
+	if dir == "" {
+		t.Skip("ML_TEXT_ENCODERS_DIR not set")
+	}
+	path := filepath.Join(dir, "qwen_3_4b.safetensors")
+	if _, err := os.Stat(path); err != nil {
+		t.Skip(err)
+	}
+	refPath := filepath.Join(golden.Dir(), "qwen3_chat.safetensors")
+	if _, err := os.Stat(refPath); err != nil {
+		t.Skipf("%v; run python/gen_qwen3_golden.py chat", err)
+	}
+	ref := golden.Open(t, refPath)
+	data, err := os.ReadFile(filepath.Join(golden.Dir(), "qwen3_chat.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var texts []struct{ Prompt, Reply string }
+	if err := json.Unmarshal(data, &texts); err != nil {
+		t.Fatal(err)
+	}
+	acc, ok := golden.Accelerators(t)["wgpu"]
+	if !ok {
+		t.Skip("no GPU")
+	}
+	tok, err := bpe.NewQwenTokenizer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := Load(acc, path, Qwen3_4B)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	for i, text := range texts {
+		tokens, _ := golden.Ints(t, ref, fmt.Sprintf("tokens.%d", i))
+		gen, _ := golden.Ints(t, ref, fmt.Sprintf("generated.%d", i))
+		want := rows(t, ref, fmt.Sprintf("logits.%d", i))
+		if got := tok.Encode(text.Prompt); !slices.Equal(got, tokens) {
+			t.Errorf("case %d: tokens %v, HF %v", i, got, tokens)
+		}
+		if got := string(tok.Decode(gen)); got != text.Reply {
+			t.Errorf("case %d: decoded reply %q, HF %q", i, got, text.Reply)
+		}
+		m.Truncate(0)
+		next := tokens
+		var worst float64
+		for j, w := range want {
+			logits, err := m.Append(next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compareLogits(t, fmt.Sprintf("case %d step %d", i, j), logits, w, 1e-4)
+			var maxErr, maxAbs float64
+			for k := range w {
+				maxErr = max(maxErr, math.Abs(float64(logits[k]-w[k])))
+				maxAbs = max(maxAbs, math.Abs(float64(w[k])))
+			}
+			worst = max(worst, maxErr/maxAbs)
+			// Greedy choices agree unless HF's top two are within the
+			// error.
+			if got := argmax(logits); got != gen[j] && w[gen[j]]-w[got] > float32(2*maxErr) {
+				t.Errorf("case %d step %d: greedy token %d, HF %d", i, j, got, gen[j])
+			}
+			next = gen[j : j+1]
+		}
+		t.Logf("case %d: %d steps, worst relative error %.1e; reply %q", i, len(want), worst, text.Reply)
+	}
+}

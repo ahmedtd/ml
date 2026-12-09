@@ -1,6 +1,7 @@
-// Package qwen3 runs the Qwen3 language model as a text encoder, as Z-Image
-// uses it (Qwen3-4B, qwen_3_4b.safetensors): it returns a layer's hidden
-// states, not predictions of the next token.
+// Package qwen3 runs the Qwen3 language model (Qwen3-4B,
+// qwen_3_4b.safetensors): as a text encoder, as Z-Image uses it, which returns
+// a layer's hidden states, or to predict the next token, keeping the keys and
+// values of the tokens before it in a cache.
 package qwen3
 
 import (
@@ -27,6 +28,21 @@ type Config struct {
 	Layers    int     // layers to load and run; fewer than the checkpoint has is fine
 	Theta     float64 // RoPE base
 	Eps       float32 // RMSNorm epsilon
+
+	// Head adds the final norm and the output layer, whose weights are the
+	// token embeddings, to predict the next token: see Model.Append.
+	Head bool
+	// MaxContext is the most tokens that Append can hold, 8192 if 0. Their
+	// keys and values take Layers*KVHeads*HeadDim*8 bytes each on the
+	// accelerator: 288 KiB for Qwen3-4B.
+	MaxContext int
+}
+
+func (c Config) maxContext() int {
+	if c.MaxContext == 0 {
+		return 8192
+	}
+	return c.MaxContext
 }
 
 // ZImage is the part of Qwen3-4B that Z-Image uses: all but the last of its 36
@@ -43,6 +59,13 @@ var ZImage = Config{
 	Eps:       1e-6,
 }
 
+// Qwen3_4B is the whole of Qwen3-4B, to predict the next token.
+var Qwen3_4B = func() Config {
+	c := ZImage
+	c.Layers, c.Head = 36, true
+	return c
+}()
+
 // layer is one layer's weights. The linear weights are in PyTorch's (out, in)
 // layout, and have no biases.
 type layer struct {
@@ -56,18 +79,30 @@ func (l *layer) values() []*autograd.Value {
 	return []*autograd.Value{l.attnNorm, l.ffNorm, l.q, l.k, l.v, l.o, l.qNorm, l.kNorm, l.gate, l.up, l.down}
 }
 
-// Encoder runs a Qwen3 model on an accelerator, which holds its layers'
-// weights. The token embeddings stay in the memory-mapped checkpoint, since
-// each prompt uses few of them. It's safe for concurrent use; calls are
-// serialized.
-type Encoder struct {
+// Model runs a Qwen3 model on an accelerator, which holds its layers'
+// weights. The token embeddings are looked up in the memory-mapped
+// checkpoint, since each step uses few of them; with Config.Head, they're also
+// on the accelerator, as the output layer.
+//
+// A model holds one context, the tokens given to Append so far. It's safe for
+// concurrent use; calls are serialized.
+type Model struct {
 	Config Config
 
 	mu     sync.Mutex
 	acc    toolbox.Accelerator
 	file   *array.MappedSafeTensors // nil once closed
 	layers []layer
-	graphs map[int]*graph // by number of tokens
+	norm   *autograd.Value // (Width), with Head
+	out    *autograd.Value // (VocabSize, Width), with Head
+
+	// in runs the graphs for one token, keeping their tensors between
+	// tokens.
+	in *autograd.Inferrer
+	// steps are the graphs for one token after others, by cache size.
+	steps map[int]*graph
+	cache *kvCache // nil until the first Append
+	pos   int      // tokens in the context
 }
 
 const embedding = "model.embed_tokens.weight"
@@ -76,12 +111,15 @@ const embedding = "model.embed_tokens.weight"
 // (model.layers.0.self_attn.q_proj.weight, ...) and uploads its first
 // cfg.Layers layers to acc. Its weights must be BF16 or F16. Matrices are
 // stored that way on acc too; the computation is in float32.
-func Load(acc toolbox.Accelerator, path string, cfg Config) (*Encoder, error) {
+func Load(acc toolbox.Accelerator, path string, cfg Config) (*Model, error) {
+	if cfg.Heads%cfg.KVHeads != 0 {
+		return nil, fmt.Errorf("qwen3: %d query heads don't share %d key heads evenly", cfg.Heads, cfg.KVHeads)
+	}
 	file, err := array.MapSafeTensors(path)
 	if err != nil {
 		return nil, err
 	}
-	e := &Encoder{Config: cfg, acc: acc, file: file, graphs: map[int]*graph{}}
+	e := &Model{Config: cfg, acc: acc, file: file, in: autograd.NewInferrer(acc), steps: map[int]*graph{}}
 	if err := e.load(); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -89,7 +127,7 @@ func Load(acc toolbox.Accelerator, path string, cfg Config) (*Encoder, error) {
 	return e, nil
 }
 
-func (e *Encoder) load() error {
+func (e *Model) load() error {
 	cfg := e.Config
 	l := loader{file: e.file}
 	l.check(embedding, cfg.VocabSize, cfg.Width)
@@ -110,9 +148,16 @@ func (e *Encoder) load() error {
 			down:     l.matrix(p+"mlp.down_proj.weight", cfg.Width, cfg.FF),
 		})
 	}
+	if cfg.Head {
+		e.norm = l.vector("model.norm.weight", cfg.Width)
+		e.out = l.matrix(embedding, cfg.VocabSize, cfg.Width)
+		if _, untied := e.file.Tensors["lm_head.weight"]; untied && l.err == nil {
+			l.err = fmt.Errorf("the checkpoint has a separate lm_head.weight, which isn't supported")
+		}
+	}
 	if l.err != nil {
 		// Some values are nil, and none are on acc.
-		e.layers = nil
+		e.layers, e.norm, e.out = nil, nil, nil
 		return l.err
 	}
 	if err := autograd.AllocateValues(e.acc, e.parameters()); err != nil {
@@ -126,10 +171,13 @@ func (e *Encoder) load() error {
 	return nil
 }
 
-func (e *Encoder) parameters() []*autograd.Value {
+func (e *Model) parameters() []*autograd.Value {
 	var ps []*autograd.Value
 	for i := range e.layers {
 		ps = append(ps, e.layers[i].values()...)
+	}
+	if e.norm != nil {
+		ps = append(ps, e.norm, e.out)
 	}
 	return ps
 }
@@ -183,20 +231,69 @@ func (l *loader) matrix(name string, out, in int) *autograd.Value {
 	return autograd.Concrete16(tensor.F16, bits, out, in)
 }
 
-// graph is the model applied to one sequence of a fixed length.
-type graph struct {
-	// hidden[i] is the input to layer i, (1, T, Width). hidden[0] is the
-	// tokens' embeddings, which are set for each sequence, and
-	// hidden[Layers] is the last layer's output.
-	hidden []*autograd.Value
+// kvCache holds the keys and values of the tokens in the context, for each
+// layer: (1, size, KVHeads*HeadDim), with the keys after RoPE.
+type kvCache struct {
+	size int
+	k, v []*autograd.Value
 }
 
-func (e *Encoder) build(t int) *graph {
+func (c *kvCache) values() []*autograd.Value { return append(slices.Clone(c.k), c.v...) }
+
+// graph is the model applied to n tokens that follow cache tokens of the
+// context, whose keys and values are in a kvCache of that size: those at
+// positions from pos up, which is set at each run, are ignored.
+type graph struct {
+	n, cache int
+
+	// hidden[i] is the input to layer i, (1, n, Width). hidden[0] is the
+	// tokens' embeddings, and hidden[Layers] is the last layer's output.
+	hidden []*autograd.Value
+	// The rotations of the tokens' positions, (n, HeadDim/2).
+	cos, sin *autograd.Value
+	// mask hides keys from queries, (G*n, cache+n) with G =
+	// Heads/KVHeads: see build.
+	mask *autograd.Value
+	// k[i] and v[i] are layer i's keys and values of the tokens, (1, n,
+	// KVHeads*HeadDim), to add to the cache.
+	k, v []*autograd.Value
+	// logits are the scores of the token after the last one, (1, 1,
+	// VocabSize), with Head.
+	logits *autograd.Value
+}
+
+// owned are the graph's values that aren't shared with other graphs.
+func (g *graph) owned() []*autograd.Value {
+	vs := slices.Concat(g.hidden, []*autograd.Value{g.cos, g.sin, g.mask}, g.k, g.v)
+	if g.logits != nil {
+		vs = append(vs, g.logits)
+	}
+	return vs
+}
+
+// build makes the graph for n tokens after a cache of the given size, which
+// is c's (unused if 0).
+//
+// Grouped-query attention: each key head serves G = Heads/KVHeads query
+// heads, query head h using key head h/G. Rather than repeating the keys and
+// values for each query head, the queries that share a key head are stacked:
+// attention runs over KVHeads heads, with G*n queries each, query t*G+j
+// being token t's query head (key head)*G+j.
+func (e *Model) build(n int, c *kvCache) *graph {
 	cfg := e.Config
-	x := autograd.Concrete(array.MakeAF32(1, t, cfg.Width))
-	g := &graph{hidden: []*autograd.Value{x}}
-	cos, sin := autograd.RopeAngles(ropeAngles(cfg, t), t, cfg.HeadDim/2)
-	mask := autograd.CausalMask(t)
+	cache := 0
+	if c != nil {
+		cache = c.size
+	}
+	G, kv := cfg.Heads/cfg.KVHeads, cfg.KVHeads*cfg.HeadDim
+	g := &graph{
+		n:      n,
+		cache:  cache,
+		hidden: []*autograd.Value{autograd.Zeros(1, n, cfg.Width)},
+		cos:    autograd.Zeros(n, cfg.HeadDim/2),
+		sin:    autograd.Zeros(n, cfg.HeadDim/2),
+		mask:   autograd.Zeros(G*n, cache+n),
+	}
 	scale := float32(1 / math.Sqrt(float64(cfg.HeadDim)))
 
 	linear := func(x, w *autograd.Value) *autograd.Value { return autograd.Linear(x, w, nil) }
@@ -204,56 +301,116 @@ func (e *Encoder) build(t int) *graph {
 		// Qwen rotates features j and j + HeadDim/2 together, and Rope
 		// adjacent ones. The features can stay in Rope's order, since
 		// attention only uses dot products of queries and keys.
-		x = autograd.Permute(autograd.Reshape(x, 1, t*heads, 2, cfg.HeadDim/2), 0, 1, 3, 2)
-		return autograd.Rope(autograd.Reshape(x, 1, t, heads, cfg.HeadDim), cos, sin)
+		x = autograd.Permute(autograd.Reshape(x, 1, n*heads, 2, cfg.HeadDim/2), 0, 1, 3, 2)
+		return autograd.Rope(autograd.Reshape(x, 1, n, heads, cfg.HeadDim), g.cos, g.sin)
 	}
-	// shareHeads repeats each of the KVHeads heads for the query heads that
-	// share it: (1, T, KVHeads, HeadDim) to (1, T, Heads*HeadDim).
-	shareHeads := func(x *autograd.Value) *autograd.Value {
-		x = autograd.Reshape(x, 1, t, cfg.KVHeads, 1, cfg.HeadDim)
-		return autograd.Reshape(autograd.Concat(3, slices.Repeat([]*autograd.Value{x}, cfg.Heads/cfg.KVHeads)...), 1, t, cfg.Heads*cfg.HeadDim)
+	// stack swaps the token and query head axes of (1, n, KVHeads, G,
+	// HeadDim) to (1, n, G, KVHeads, HeadDim).
+	stack := func(x *autograd.Value) *autograd.Value {
+		return autograd.Permute(autograd.Reshape(x, 1, n, cfg.KVHeads, G, cfg.HeadDim), 0, 1, 3, 2, 4)
 	}
-	for _, l := range e.layers {
+	unstack := func(x *autograd.Value) *autograd.Value {
+		return autograd.Permute(autograd.Reshape(x, 1, n, G, cfg.KVHeads, cfg.HeadDim), 0, 1, 3, 2, 4)
+	}
+	x := g.hidden[0]
+	for i, l := range e.layers {
 		h := autograd.RMSNorm(x, l.attnNorm, cfg.Eps)
-		q := autograd.RMSNorm(autograd.Reshape(linear(h, l.q), 1, t, cfg.Heads, cfg.HeadDim), l.qNorm, cfg.Eps)
-		k := autograd.RMSNorm(autograd.Reshape(linear(h, l.k), 1, t, cfg.KVHeads, cfg.HeadDim), l.kNorm, cfg.Eps)
-		q = autograd.Reshape(rope(q, cfg.Heads), 1, t, cfg.Heads*cfg.HeadDim)
-		k = shareHeads(rope(k, cfg.KVHeads))
-		v := shareHeads(linear(h, l.v))
-		x = autograd.Add(x, linear(autograd.Attention(q, k, v, cfg.Heads, scale, mask), l.o))
+		q := autograd.RMSNorm(autograd.Reshape(linear(h, l.q), 1, n, cfg.Heads, cfg.HeadDim), l.qNorm, cfg.Eps)
+		k := autograd.RMSNorm(autograd.Reshape(linear(h, l.k), 1, n, cfg.KVHeads, cfg.HeadDim), l.kNorm, cfg.Eps)
+		k = autograd.Reshape(rope(k, cfg.KVHeads), 1, n, kv)
+		v := linear(h, l.v)
+		g.k, g.v = append(g.k, k), append(g.v, v)
+		if c != nil {
+			k, v = autograd.Concat(1, c.k[i], k), autograd.Concat(1, c.v[i], v)
+		}
+		q = autograd.Reshape(stack(rope(q, cfg.Heads)), 1, G*n, kv)
+		a := autograd.Attention(q, k, v, cfg.KVHeads, scale, g.mask)
+		a = autograd.Reshape(unstack(a), 1, n, cfg.Heads*cfg.HeadDim)
+		x = autograd.Add(x, linear(a, l.o))
 
 		h = autograd.RMSNorm(x, l.ffNorm, cfg.Eps)
 		gated := autograd.Mul(autograd.Activate(act.SiLU, linear(h, l.gate)), linear(h, l.up))
 		x = autograd.Add(x, linear(gated, l.down))
 		g.hidden = append(g.hidden, x)
 	}
+	if cfg.Head {
+		if n > 1 {
+			x = autograd.Slice(x, 1, n-1, 1)
+		}
+		g.logits = linear(autograd.RMSNorm(x, e.norm, cfg.Eps), e.out)
+	}
 	return g
 }
 
-// ropeAngles returns the rotation angles of positions 0 to t-1, (t,
-// HeadDim/2): pos * theta^(-2j/HeadDim), rounded to float32 at each step as
-// PyTorch does.
-func ropeAngles(cfg Config, t int) []float64 {
-	half := cfg.HeadDim / 2
-	angles := make([]float64, t*half)
-	for j := range half {
-		freq := 1 / float32(math.Pow(cfg.Theta, float64(float32(2*j)/float32(cfg.HeadDim))))
-		for pos := range t {
-			angles[pos*half+j] = float64(freq * float32(pos))
+// set uploads the graph's inputs for tokens at positions from pos up.
+func (e *Model) set(g *graph, tokens []int, pos int) error {
+	if len(tokens) != g.n {
+		panic(fmt.Sprintf("qwen3: %d tokens for a graph of %d", len(tokens), g.n))
+	}
+	x, err := e.embed(tokens)
+	if err != nil {
+		return err
+	}
+	cos, sin := ropeTables(e.Config, pos, g.n)
+	G := e.Config.Heads / e.Config.KVHeads
+	for _, in := range []struct {
+		v *autograd.Value
+		a *array.AF32
+	}{{g.hidden[0], x}, {g.cos, cos}, {g.sin, sin}, {g.mask, mask(G, g.n, g.cache, pos)}} {
+		if err := in.v.Set(e.acc, in.a); err != nil {
+			return err
 		}
 	}
-	return angles
+	return nil
+}
+
+// mask returns the attention mask of a graph: query t*G+j, of the token at
+// position pos+t, sees the cached keys before pos, and the graph's tokens up
+// to itself.
+func mask(G, n, cache, pos int) *array.AF32 {
+	keys := cache + n
+	m := array.MakeAF32(G*n, keys)
+	for t := range n {
+		row := make([]float32, keys)
+		for j := range row {
+			if j < cache && j >= pos || j >= cache && j-cache > t {
+				row[j] = autograd.MaskedScore
+			}
+		}
+		for i := range G {
+			copy(m.V[(t*G+i)*keys:], row)
+		}
+	}
+	return m
+}
+
+// ropeTables returns the cosines and sines of the rotation angles of
+// positions pos to pos+n-1, (n, HeadDim/2): p * theta^(-2j/HeadDim), rounded
+// to float32 at each step as PyTorch does.
+func ropeTables(cfg Config, pos, n int) (cos, sin *array.AF32) {
+	half := cfg.HeadDim / 2
+	cos, sin = array.MakeAF32(n, half), array.MakeAF32(n, half)
+	for j := range half {
+		freq := 1 / float32(math.Pow(cfg.Theta, float64(float32(2*j)/float32(cfg.HeadDim))))
+		for t := range n {
+			a := float64(freq * float32(pos+t))
+			cos.V[t*half+j], sin.V[t*half+j] = float32(math.Cos(a)), float32(math.Sin(a))
+		}
+	}
+	return cos, sin
 }
 
 // Encode returns the output of the last loaded layer, (len(tokens), Width).
-// Each token attends only to itself and those before it.
-func (e *Encoder) Encode(tokens []int) (*array.AF32, error) {
+// Each token attends only to itself and those before it. It doesn't use or
+// change the context of Append.
+func (e *Model) Encode(tokens []int) (*array.AF32, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	g, err := e.run(tokens, e.Config.Layers)
+	g, err := e.encode(tokens, e.Config.Layers)
 	if err != nil {
 		return nil, err
 	}
+	defer autograd.Release(g.owned()...)
 	last := g.hidden[e.Config.Layers]
 	out := array.MakeAF32(last.Shape...)
 	if err := last.Get(out); err != nil {
@@ -263,35 +420,160 @@ func (e *Encoder) Encode(tokens []int) (*array.AF32, error) {
 	return out, nil
 }
 
-// run evaluates the hidden states with the given indices.
-func (e *Encoder) run(tokens []int, hidden ...int) (*graph, error) {
-	if e.file == nil {
-		return nil, fmt.Errorf("qwen3: encoder is closed")
-	}
-	if len(tokens) == 0 {
-		return nil, fmt.Errorf("qwen3: nothing to encode")
-	}
-	x, err := e.embed(tokens)
-	if err != nil {
+// encode evaluates the hidden states with the given indices, in a graph that
+// the caller must release.
+func (e *Model) encode(tokens []int, hidden ...int) (*graph, error) {
+	if err := e.check(tokens); err != nil {
 		return nil, err
 	}
-	g, ok := e.graphs[len(tokens)]
-	if !ok {
-		g = e.build(len(tokens))
-		e.graphs[len(tokens)] = g
-	}
-	if err := g.hidden[0].Set(e.acc, x); err != nil {
+	g := e.build(len(tokens), nil)
+	if err := e.set(g, tokens, 0); err != nil {
+		autograd.Release(g.owned()...)
 		return nil, err
 	}
 	var roots []*autograd.Value
 	for _, i := range hidden {
 		roots = append(roots, g.hidden[i])
 	}
-	return g, autograd.Infer(e.acc, roots)
+	if err := autograd.Infer(e.acc, roots); err != nil {
+		autograd.Release(g.owned()...)
+		return nil, err
+	}
+	return g, nil
+}
+
+func (e *Model) check(tokens []int) error {
+	if e.file == nil {
+		return fmt.Errorf("qwen3: the model is closed")
+	}
+	if len(tokens) == 0 {
+		return fmt.Errorf("qwen3: no tokens")
+	}
+	return nil
+}
+
+// Append adds tokens to the context, and returns the scores (logits) of the
+// token that follows them, (VocabSize). The model must have Config.Head.
+//
+// The keys and values of the tokens are cached, so each token is only run
+// through the model once. The cache grows in steps, each twice the size of
+// the last, to Config.MaxContext tokens.
+func (e *Model) Append(tokens []int) ([]float32, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cfg := e.Config
+	if !cfg.Head {
+		return nil, fmt.Errorf("qwen3: the model has no output layer (Config.Head)")
+	}
+	if err := e.check(tokens); err != nil {
+		return nil, err
+	}
+	n := len(tokens)
+	if e.pos+n > cfg.maxContext() {
+		return nil, fmt.Errorf("qwen3: %d more tokens would exceed the context of %d (with %d already)", n, cfg.maxContext(), e.pos)
+	}
+	if err := e.reserve(e.pos + n); err != nil {
+		return nil, err
+	}
+
+	// With no context, the cache can be left out.
+	var c *kvCache
+	if e.pos > 0 {
+		c = e.cache
+	}
+	g, in := e.steps[e.cache.size], e.in
+	if n > 1 || c == nil {
+		g, in = e.build(n, c), autograd.NewInferrer(e.acc)
+		defer autograd.Release(g.owned()...)
+		defer in.Close()
+	} else if g == nil {
+		g = e.build(1, c)
+		e.steps[c.size] = g
+	}
+	if err := e.set(g, tokens, e.pos); err != nil {
+		return nil, err
+	}
+	roots := slices.Concat(g.k, g.v, []*autograd.Value{g.logits})
+	if err := in.Infer(roots); err != nil {
+		return nil, err
+	}
+	for i := range e.layers {
+		if err := e.acc.SliceInto(g.k[i].Y, e.cache.k[i].Y, 1, e.pos, false); err != nil {
+			return nil, err
+		}
+		if err := e.acc.SliceInto(g.v[i].Y, e.cache.v[i].Y, 1, e.pos, false); err != nil {
+			return nil, err
+		}
+	}
+	e.pos += n
+	logits := array.MakeAF32(g.logits.Shape...)
+	if err := g.logits.Get(logits); err != nil {
+		return nil, err
+	}
+	return logits.V, nil
+}
+
+// reserve makes the cache hold at least n tokens, keeping its contents.
+func (e *Model) reserve(n int) error {
+	if e.cache != nil && e.cache.size >= n {
+		return nil
+	}
+	size := 256
+	for size < n {
+		size *= 2
+	}
+	size = min(size, e.Config.maxContext())
+	c := &kvCache{size: size}
+	kv := e.Config.KVHeads * e.Config.HeadDim
+	for range e.layers {
+		c.k = append(c.k, autograd.Zeros(1, size, kv))
+		c.v = append(c.v, autograd.Zeros(1, size, kv))
+	}
+	if err := autograd.AllocateValues(e.acc, c.values()); err != nil {
+		autograd.Release(c.values()...)
+		return fmt.Errorf("while allocating the key/value cache for %d tokens: %w", size, err)
+	}
+	if old := e.cache; old != nil {
+		if e.pos > 0 {
+			for i := range e.layers {
+				for _, kv := range [][2]*autograd.Value{{old.k[i], c.k[i]}, {old.v[i], c.v[i]}} {
+					if err := e.acc.SliceInto(kv[0].Y, kv[1].Y, 1, 0, false); err != nil {
+						autograd.Release(c.values()...)
+						return err
+					}
+				}
+			}
+		}
+		autograd.Release(old.values()...)
+		for size, g := range e.steps {
+			autograd.Release(g.owned()...)
+			delete(e.steps, size)
+		}
+	}
+	e.cache = c
+	return nil
+}
+
+// Len returns the number of tokens in the context.
+func (e *Model) Len() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pos
+}
+
+// Truncate drops the context after its first n tokens, so that the next
+// Append continues from there. Truncate(0) starts a new context.
+func (e *Model) Truncate(n int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if n < 0 || n > e.pos {
+		panic(fmt.Sprintf("qwen3: can't truncate a context of %d tokens to %d", e.pos, n))
+	}
+	e.pos = n
 }
 
 // embed looks up the tokens' embeddings, (1, len(tokens), Width).
-func (e *Encoder) embed(tokens []int) (*array.AF32, error) {
+func (e *Model) embed(tokens []int) (*array.AF32, error) {
 	bits, dtype, err := e.file.View16(embedding)
 	if err != nil {
 		return nil, err
@@ -311,19 +593,24 @@ func (e *Encoder) embed(tokens []int) (*array.AF32, error) {
 	return x, nil
 }
 
-// Close releases everything the encoder holds on the accelerator, and unmaps
+// Close releases everything the model holds on the accelerator, and unmaps
 // the checkpoint.
-func (e *Encoder) Close() {
+func (e *Model) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.file == nil {
 		return
 	}
-	for _, g := range e.graphs {
-		autograd.Free(g.hidden)
+	for _, g := range e.steps {
+		autograd.Release(g.owned()...)
 	}
-	autograd.Free(e.parameters())
-	e.graphs, e.layers = nil, nil
+	if e.cache != nil {
+		autograd.Release(e.cache.values()...)
+	}
+	e.in.Close()
+	autograd.Release(e.parameters()...)
+	e.steps, e.cache, e.pos = nil, nil, 0
+	e.layers, e.norm, e.out = nil, nil, nil
 	e.file.Close()
 	e.file = nil
 }

@@ -13,7 +13,7 @@ import (
 
 // TextEncoder turns prompts into what the DiT is conditioned on.
 type TextEncoder struct {
-	enc *qwen3.Encoder
+	enc *qwen3.Model
 }
 
 // LoadTextEncoder loads Qwen3-4B (qwen_3_4b.safetensors) onto acc, where it
