@@ -20,6 +20,8 @@ type byteLevel struct {
 	byteRunes [256]string
 	// endOfWord is appended to a piece's last symbol.  It may be empty.
 	endOfWord string
+	// tokens[id] is the bytes of the token with that id, for decoding.
+	tokens [][]byte
 
 	mu    sync.Mutex
 	cache map[string][]int
@@ -60,16 +62,41 @@ func newByteLevel(vocabJSON, mergesTxt []byte, endOfWord string) (*byteLevel, er
 		return nil, err
 	}
 
+	runeBytes := map[rune]byte{}
 	for b, r := range gpt2ByteRunes() {
 		t.byteRunes[b] = string(r)
+		runeBytes[r] = byte(b)
 		for _, sym := range []string{string(r), string(r) + endOfWord} {
 			if _, ok := t.vocab[sym]; !ok {
 				return nil, fmt.Errorf("vocab is missing byte symbol %q", sym)
 			}
 		}
 	}
+
+	t.tokens = make([][]byte, len(t.vocab))
+	for sym, id := range t.vocab {
+		if id < 0 || id >= len(t.vocab) || t.tokens[id] != nil {
+			return nil, fmt.Errorf("vocab ids aren't 0 to %d", len(t.vocab)-1)
+		}
+		var bs []byte
+		for _, r := range strings.TrimSuffix(sym, endOfWord) {
+			b, ok := runeBytes[r]
+			if !ok {
+				return nil, fmt.Errorf("vocab symbol %q has %q, which isn't a byte", sym, r)
+			}
+			bs = append(bs, b)
+		}
+		if endOfWord != "" && strings.HasSuffix(sym, endOfWord) {
+			bs = append(bs, ' ')
+		}
+		t.tokens[id] = bs
+	}
 	return t, nil
 }
+
+// decode returns the bytes of a token in the vocab. A token with the
+// end-of-word marker ends in a space.
+func (t *byteLevel) decode(id int) []byte { return t.tokens[id] }
 
 // gpt2ByteRunes is GPT-2's bytes_to_unicode: printable Latin-1 bytes stand
 // for themselves, and the rest map, in order, to code points from 256 up.

@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -103,6 +104,33 @@ func (t *QwenTokenizer) Encode(text string) []int {
 		}
 	}
 	return ids
+}
+
+// Decode returns the text of tokens. It's the bytes the tokens stand for,
+// which needn't be valid UTF-8: a character can be split between tokens.
+// Added tokens, such as <|im_end|>, are written out; ids that are neither in
+// the vocab nor added, such as the padding at the end of Qwen3's embeddings,
+// are skipped.
+func (t *QwenTokenizer) Decode(tokens []int) []byte {
+	var out []byte
+	for _, id := range tokens {
+		switch {
+		case 0 <= id && id < QwenEndOfText:
+			out = append(out, t.bpe.decode(id)...)
+		case QwenEndOfText <= id && id < QwenEndOfText+len(qwenAdded):
+			out = append(out, qwenAdded[id-QwenEndOfText]...)
+		}
+	}
+	return out
+}
+
+// QwenToken returns the id of an added token, such as "<|im_end|>".
+func QwenToken(name string) (int, bool) {
+	i := slices.Index(qwenAdded, name)
+	if i < 0 {
+		return 0, false
+	}
+	return QwenEndOfText + i, true
 }
 
 // qwenSplit returns the length of the first piece of s, which must not be
