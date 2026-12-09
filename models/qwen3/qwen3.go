@@ -104,6 +104,13 @@ type Model struct {
 	steps map[int]*graph
 	cache *kvCache // nil until the first Append
 	pos   int      // tokens in the context
+	// written is how many positions of the cache may hold keys and
+	// values: at least pos, and more after Truncate. Those after it are
+	// zero.
+	written int
+	// slots are the cache rows of a token's keys and values, (1, KVHeads,
+	// 1), for writing them; see write.
+	slots *autograd.Value
 }
 
 const embedding = "model.embed_tokens.weight"
@@ -544,6 +551,9 @@ func (e *Model) append(tokens []int) ([]float32, error) {
 		return nil, err
 	}
 	n := len(tokens)
+	if err := e.clearAfter(e.pos); err != nil {
+		return nil, err
+	}
 	if err := e.reserve(e.pos + n); err != nil {
 		return nil, err
 	}
@@ -569,20 +579,86 @@ func (e *Model) append(tokens []int) ([]float32, error) {
 	if err := in.Infer(roots); err != nil {
 		return nil, err
 	}
-	for i := range e.layers {
-		if err := e.acc.SliceInto(g.k[i].Y, e.cache.k[i].Y, 2, e.pos, false); err != nil {
-			return nil, err
-		}
-		if err := e.acc.SliceInto(g.v[i].Y, e.cache.v[i].Y, 2, e.pos, false); err != nil {
-			return nil, err
-		}
+	if err := e.write(g); err != nil {
+		return nil, err
 	}
 	e.pos += n
+	e.written = e.pos
 	logits := array.MakeAF32(g.logits.Shape...)
 	if err := g.logits.Get(logits); err != nil {
 		return nil, err
 	}
 	return logits.V, nil
+}
+
+// write copies the keys and values of a graph's tokens into the cache, at
+// e.pos.
+//
+// For one token, the position changes at every step, and wgpuops sets up a
+// SliceInto for each start it's given, which would take longer than the
+// step. So the keys and values are added into their cache rows, which are
+// zero, with EmbeddingBackpropDjdw, which takes the rows as data: each
+// cache, (1, KVHeads, size, HeadDim), is briefly reshaped to (KVHeads*size,
+// HeadDim) for it, without copying.
+func (e *Model) write(g *graph) error {
+	if g.n > 1 {
+		for i := range e.layers {
+			if err := e.acc.SliceInto(g.k[i].Y, e.cache.k[i].Y, 2, e.pos, false); err != nil {
+				return err
+			}
+			if err := e.acc.SliceInto(g.v[i].Y, e.cache.v[i].Y, 2, e.pos, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	cfg, size := e.Config, e.cache.size
+	if e.slots == nil {
+		e.slots = autograd.Zeros(1, cfg.KVHeads, 1)
+	}
+	slots := array.MakeAF32(e.slots.Shape...)
+	for h := range cfg.KVHeads {
+		slots.V[h] = float32(h*size + e.pos)
+	}
+	if err := e.slots.Set(e.acc, slots); err != nil {
+		return err
+	}
+	for i := range e.layers {
+		for _, kv := range [][2]*autograd.Value{{g.k[i], e.cache.k[i]}, {g.v[i], e.cache.v[i]}} {
+			rows, err := e.acc.Reshape(kv[1].Y, cfg.KVHeads*size, cfg.HeadDim)
+			if err != nil {
+				return err
+			}
+			kv[1].Y = rows
+			if err := e.acc.EmbeddingBackpropDjdw(e.slots.Y, kv[0].Y, rows); err != nil {
+				return err
+			}
+			if kv[1].Y, err = e.acc.Reshape(rows, 1, cfg.KVHeads, size, cfg.HeadDim); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// clearAfter zeroes the cache's positions from pos to e.written.
+func (e *Model) clearAfter(pos int) error {
+	if e.written <= pos {
+		return nil
+	}
+	cfg := e.Config
+	zeros, err := e.acc.Alloc(1, cfg.KVHeads, e.written-pos, cfg.HeadDim)
+	if err != nil {
+		return err
+	}
+	defer e.acc.Free(zeros)
+	for _, t := range e.cache.values() {
+		if err := e.acc.SliceInto(zeros, t.Y, 2, pos, false); err != nil {
+			return err
+		}
+	}
+	e.written = pos
+	return nil
 }
 
 // reserve makes the cache hold at least n tokens, keeping its contents.
@@ -679,9 +755,12 @@ func (e *Model) Close() {
 	if e.cache != nil {
 		autograd.Release(e.cache.values()...)
 	}
+	if e.slots != nil {
+		autograd.Release(e.slots)
+	}
 	e.in.Close()
 	autograd.Release(e.parameters()...)
-	e.steps, e.cache, e.pos = nil, nil, 0
+	e.steps, e.cache, e.pos, e.written, e.slots = nil, nil, 0, 0, nil
 	e.layers, e.norm, e.out = nil, nil, nil
 	e.file.Close()
 	e.file = nil

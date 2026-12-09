@@ -160,6 +160,22 @@ func TestCacheMatchesRecomputing(t *testing.T) {
 				t.Fatal(err)
 			}
 			compareLogits(t, "after Truncate", got, want, 1e-5)
+
+			// And a token at a time, from the start and after Truncate,
+			// which must leave no trace of what it dropped.
+			for _, start := range []int{0, 5} {
+				m.Truncate(start)
+				for i := start; i < 15; i++ {
+					if got, err = m.Append(tokens[i : i+1]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				whole.Truncate(0)
+				if want, err = whole.Append(tokens[:15]); err != nil {
+					t.Fatal(err)
+				}
+				compareLogits(t, fmt.Sprintf("a token at a time from %d", start), got, want, 1e-5)
+			}
 		})
 	}
 }
@@ -264,7 +280,8 @@ func TestChatMatchesHF(t *testing.T) {
 }
 
 // BenchmarkDecode times Qwen3-4B's steps of one token on the GPU, after
-// contexts of several lengths.
+// contexts of several lengths. Run it with -benchtime of a few tens of
+// steps (30x), since each adds to the context.
 func BenchmarkDecode(b *testing.B) {
 	dir := os.Getenv("ML_TEXT_ENCODERS_DIR")
 	if dir == "" {
@@ -287,7 +304,8 @@ func BenchmarkDecode(b *testing.B) {
 		}
 		return ts
 	}
-	for _, n := range []int{16, 300, 1000, 4000} {
+	// Away from the cache sizes (powers of 2), so that it doesn't grow.
+	for _, n := range []int{16, 300, 900, 3800} {
 		b.Run(fmt.Sprintf("context=%d", n), func(b *testing.B) {
 			m.Truncate(0)
 			if _, err := m.Append(tokens(n)); err != nil {
@@ -297,9 +315,9 @@ func BenchmarkDecode(b *testing.B) {
 			if _, err := m.Append(tokens(1)); err != nil {
 				b.Fatal(err)
 			}
+			// Each step is at the next position, as in generation.
 			b.ResetTimer()
 			for range b.N {
-				m.Truncate(n)
 				if _, err := m.Append(tokens(1)); err != nil {
 					b.Fatal(err)
 				}
