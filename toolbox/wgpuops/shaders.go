@@ -388,6 +388,11 @@ var (
 		"    _pad0: u32,\n    _pad1: u32,\n    _pad2: u32,\n",
 		"        dst[i] = dst[i] + src[i];")
 
+	copyWGSL = elementwiseWGSL(
+		[]string{"read> src: array<f32>", "read_write> dst: array<f32>"},
+		"    _pad0: u32,\n    _pad1: u32,\n    _pad2: u32,\n",
+		"        dst[i] = src[i];")
+
 	reluWGSL = elementwiseWGSL(
 		[]string{"read> x: array<f32>", "read_write> y: array<f32>"},
 		"    _pad0: u32,\n    _pad1: u32,\n    _pad2: u32,\n",

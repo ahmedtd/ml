@@ -81,15 +81,19 @@ func Test8BitWeights(t *testing.T) {
 			t.Run("Dense", func(t *testing.T) {
 				const in, out = 37, 19
 				wq, wf := up8(t, acc, rand8(r, out*in), out, in)
-				x, b := up(t, acc, randAF32(r, 2, 5, in)), up(t, acc, randAF32(r, out))
-				yq, yf := alloc(t, acc, 2, 5, out), alloc(t, acc, 2, 5, out)
-				if err := acc.Dense(wq, x, b, yq); err != nil {
-					t.Fatalf("Dense(8-bit w): %v", err)
+				b := up(t, acc, randAF32(r, out))
+				// Batches of 10 and 1 (the GPU's matrix-vector kernel).
+				for _, batch := range [][]int{{2, 5}, {1}} {
+					x := up(t, acc, randAF32(r, append(batch, in)...))
+					yq, yf := alloc(t, acc, append(batch, out)...), alloc(t, acc, append(batch, out)...)
+					if err := acc.Dense(wq, x, b, yq); err != nil {
+						t.Fatalf("Dense(8-bit w): %v", err)
+					}
+					if err := acc.Dense(wf, x, b, yf); err != nil {
+						t.Fatal(err)
+					}
+					checkEqual(t, "Dense(8-bit w)", down(t, acc, yq), down(t, acc, yf))
 				}
-				if err := acc.Dense(wf, x, b, yf); err != nil {
-					t.Fatal(err)
-				}
-				checkEqual(t, "Dense(8-bit w)", down(t, acc, yq), down(t, acc, yf))
 			})
 
 			t.Run("BackpropDjdx", func(t *testing.T) {

@@ -117,6 +117,10 @@ func TestAcceleratorConformance(t *testing.T) {
 		{8, 32, 16},
 		{33, 65, 17},
 		{64, 784, 256},
+		// Few rows: the GPU's matrix-vector kernel.
+		{1, 2560, 9},
+		{2, 1029, 21},
+		{4, 37, 1000},
 	}
 
 	for accName, acc := range testAccelerators(t) {

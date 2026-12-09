@@ -58,6 +58,10 @@ type Accelerator struct {
 	denseF8          *kernel
 	djdxF8           *kernel
 	embeddingF8      *kernel
+	gemvF32          *kernel
+	gemvF16          *kernel
+	gemvBF16         *kernel
+	gemvF8           *kernel
 	djdw             *kernel
 	djdx             *kernel
 	colSumAccumulate *kernel
@@ -67,6 +71,7 @@ type Accelerator struct {
 	conv2dDjdx       *kernel
 	add              *kernel
 	addInto          *kernel
+	copy             *kernel
 	relu             *kernel
 	reluBackprop     *kernel
 	crossEntropyGrad *kernel
@@ -104,6 +109,10 @@ type Accelerator struct {
 
 	// enc is the pending command encoder, or nil if nothing is pending.
 	enc *wgpu.CommandEncoder
+	// pass is the compute pass open in enc, or nil. Consecutive dispatches
+	// share a pass, which costs wgpu much less to record than a pass each;
+	// it ends before anything else is recorded.
+	pass *wgpu.ComputePassEncoder
 
 	// dispatches counts the dispatches recorded in enc, and transfers is
 	// whether any copies or clears were.
@@ -225,6 +234,10 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		bindings []gputypes.BufferBindingType
 	}{
 		{&acc.dense, "dense", denseWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.gemvF32, "gemv", gemvWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.gemvF16, "gemv-f16", gemvF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.gemvBF16, "gemv-bf16", gemvBF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.gemvF8, "gemv-f8", gemvF8WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
 		{&acc.denseF16, "dense-f16", denseF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
 		{&acc.djdxF16, "djdx-f16", djdxF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.embeddingF16, "embedding-f16", embeddingF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
@@ -243,6 +256,7 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		{&acc.conv2dDjdx, "conv2d-djdx", conv2dDjdxWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.add, "add", addWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.addInto, "add-into", addIntoWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
+		{&acc.copy, "copy", copyWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
 		{&acc.relu, "relu", reluWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
 		{&acc.reluBackprop, "relu-backprop", reluBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.crossEntropyGrad, "cross-entropy-grad", crossEntropyGradWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
@@ -290,7 +304,8 @@ func (acc *Accelerator) kernels() []*kernel {
 		acc.denseF16, acc.djdxF16, acc.embeddingF16,
 		acc.denseBF16, acc.djdxBF16, acc.embeddingBF16,
 		acc.denseF8, acc.djdxF8, acc.embeddingF8,
-		acc.slice, acc.rope,
+		acc.gemvF32, acc.gemvF16, acc.gemvBF16, acc.gemvF8,
+		acc.slice, acc.rope, acc.copy,
 	)
 }
 
@@ -547,6 +562,9 @@ func (acc *Accelerator) buffers(names []string, ts ...tensor.Tensor) ([]*buffer,
 
 // encoder returns the pending command encoder, creating it if needed.
 func (acc *Accelerator) encoder() (*wgpu.CommandEncoder, error) {
+	if err := acc.endPass(); err != nil {
+		return nil, err
+	}
 	if acc.enc == nil {
 		enc, err := acc.device.CreateCommandEncoder(nil)
 		if err != nil {
@@ -557,8 +575,42 @@ func (acc *Accelerator) encoder() (*wgpu.CommandEncoder, error) {
 	return acc.enc, nil
 }
 
+// computePass returns the open compute pass, beginning one if needed.
+func (acc *Accelerator) computePass() (*wgpu.ComputePassEncoder, error) {
+	if acc.pass != nil {
+		return acc.pass, nil
+	}
+	enc, err := acc.encoder()
+	if err != nil {
+		return nil, err
+	}
+	pass, err := enc.BeginComputePass(nil)
+	if err != nil {
+		return nil, fmt.Errorf("while beginning compute pass: %w", err)
+	}
+	acc.pass = pass
+	return pass, nil
+}
+
+// endPass ends the open compute pass, if any.
+func (acc *Accelerator) endPass() error {
+	if acc.pass == nil {
+		return nil
+	}
+	pass := acc.pass
+	acc.pass = nil
+	if err := pass.End(); err != nil {
+		return fmt.Errorf("while ending compute pass: %w", err)
+	}
+	return nil
+}
+
 // flush submits the pending commands, if any, without waiting for them.
 func (acc *Accelerator) flush() error {
+	if err := acc.endPass(); err != nil {
+		acc.discard()
+		return err
+	}
 	if acc.enc == nil {
 		return nil
 	}
@@ -588,6 +640,10 @@ func (acc *Accelerator) sync() error {
 
 // discard abandons the pending commands after an error while recording.
 func (acc *Accelerator) discard() {
+	if acc.pass != nil {
+		_ = acc.pass.End()
+		acc.pass = nil
+	}
 	if acc.enc != nil {
 		acc.enc.DiscardEncoding()
 		acc.enc = nil
@@ -741,14 +797,13 @@ func (acc *Accelerator) run(k *kernel, g grid, bufs []*buffer, params []uint32, 
 		}
 	}
 
-	enc, err := acc.encoder()
+	pass, err := acc.computePass()
 	if err != nil {
 		return err
 	}
-	if err := dispatch(enc, k, e.bg, g); err != nil {
-		acc.discard()
-		return err
-	}
+	pass.SetPipeline(k.pipeline)
+	pass.SetBindGroup(0, e.bg, nil)
+	pass.Dispatch(g.x, g.y, g.z)
 	// Submit now and then, so that the GPU starts on the commands while more
 	// are recorded.
 	if acc.dispatches++; acc.dispatches >= maxPendingDispatches {
@@ -785,20 +840,6 @@ func (acc *Accelerator) tiledGrid(label string, wgX, wgY int) (grid, error) {
 // elements; the kernels grid-stride over anything beyond it.
 func elementwiseGrid(n int) grid {
 	return grid{uint32(min(ceilDiv(n, elementwiseWorkgroupSize), elementwiseMaxWorkgroups)), 1, 1}
-}
-
-func dispatch(enc *wgpu.CommandEncoder, k *kernel, bg *wgpu.BindGroup, g grid) error {
-	pass, err := enc.BeginComputePass(nil)
-	if err != nil {
-		return fmt.Errorf("while beginning %s compute pass: %w", k.label, err)
-	}
-	pass.SetPipeline(k.pipeline)
-	pass.SetBindGroup(0, bg, nil)
-	pass.Dispatch(g.x, g.y, g.z)
-	if err := pass.End(); err != nil {
-		return fmt.Errorf("while ending %s compute pass: %w", k.label, err)
-	}
-	return nil
 }
 
 // readback maps staging (which must hold at least len(dst) float32s) and

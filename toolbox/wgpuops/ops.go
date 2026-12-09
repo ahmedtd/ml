@@ -27,7 +27,10 @@ func (acc *Accelerator) Copy(dst, src tensor.Tensor) error {
 	if b[0].n == 0 || b[0].id == b[1].id {
 		return nil
 	}
-	return acc.copyBuffer(b[0].buf, b[1].buf, uint64(b[0].n)*4)
+	// A kernel rather than a buffer copy: it can share the compute pass with
+	// the kernels around it, and needn't wait out the earlier copies (see
+	// transfer.go).
+	return acc.run(acc.copy, elementwiseGrid(b[0].n), []*buffer{b[1], b[0]}, []uint32{uint32(b[0].n)}, false)
 }
 
 // elementwise runs one of the elementwise kernels over tensors ts, which
@@ -141,6 +144,9 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	}
 	if err := tensor.CheckBatchShape("y", y, x, outputSize); err != nil {
 		return err
+	}
+	if batchSize <= gemvMaxRows {
+		return acc.gemv(w, bufs[0], bufs[1], bufs[2], batchSize, inputSize, outputSize)
 	}
 	if acc.useCoop(batchSize) {
 		return acc.denseCoop(w, x, bufs[1], bufs[2], batchSize, inputSize, outputSize)
