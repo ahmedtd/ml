@@ -54,3 +54,15 @@ func TestSample(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkSample(b *testing.B) {
+	r := rand.New(rand.NewPCG(1, 2))
+	logits := make([]float32, 151936)
+	for i := range logits {
+		logits[i] = float32(r.NormFloat64() * 3)
+	}
+	s := Sampler{Temperature: 0.7, TopK: 20, TopP: 0.8, Rand: r}
+	for range b.N {
+		s.Sample(logits)
+	}
+}

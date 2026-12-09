@@ -14,6 +14,7 @@ import (
 	"github.com/ahmedtd/ml/toolbox/act"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/matmul"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
@@ -137,12 +138,12 @@ func (e *Model) load() error {
 		e.layers = append(e.layers, layer{
 			attnNorm: l.vector(p+"input_layernorm.weight", cfg.Width),
 			ffNorm:   l.vector(p+"post_attention_layernorm.weight", cfg.Width),
-			q:        l.matrix(p+"self_attn.q_proj.weight", inner, cfg.Width),
-			k:        l.matrix(p+"self_attn.k_proj.weight", kvInner, cfg.Width),
+			q:        l.ropeMatrix(p+"self_attn.q_proj.weight", cfg.Heads, cfg.HeadDim, cfg.Width),
+			k:        l.ropeMatrix(p+"self_attn.k_proj.weight", cfg.KVHeads, cfg.HeadDim, cfg.Width),
 			v:        l.matrix(p+"self_attn.v_proj.weight", kvInner, cfg.Width),
 			o:        l.matrix(p+"self_attn.o_proj.weight", cfg.Width, inner),
-			qNorm:    l.vector(p+"self_attn.q_norm.weight", cfg.HeadDim),
-			kNorm:    l.vector(p+"self_attn.k_norm.weight", cfg.HeadDim),
+			qNorm:    l.ropeVector(p+"self_attn.q_norm.weight", cfg.HeadDim),
+			kNorm:    l.ropeVector(p+"self_attn.k_norm.weight", cfg.HeadDim),
 			gate:     l.matrix(p+"mlp.gate_proj.weight", cfg.FF, cfg.Width),
 			up:       l.matrix(p+"mlp.up_proj.weight", cfg.FF, cfg.Width),
 			down:     l.matrix(p+"mlp.down_proj.weight", cfg.Width, cfg.FF),
@@ -232,13 +233,69 @@ func (l *loader) matrix(name string, out, in int) *autograd.Value {
 }
 
 // kvCache holds the keys and values of the tokens in the context, for each
-// layer: (1, size, KVHeads*HeadDim), with the keys after RoPE.
+// layer: (1, KVHeads, size, HeadDim), with the keys after RoPE.
 type kvCache struct {
 	size int
 	k, v []*autograd.Value
 }
 
 func (c *kvCache) values() []*autograd.Value { return append(slices.Clone(c.k), c.v...) }
+
+// Qwen's RoPE rotates features j and j + HeadDim/2 of each head together,
+// and Rope adjacent ones. So the rows of the query and key weights, and their
+// norms' weights, are reordered as they're loaded, putting feature j +
+// HeadDim/2 after feature j: queries and keys come out ready for Rope.
+// Attention only uses dot products of queries with keys, which the order
+// doesn't change.
+
+// ropeOrder returns the old index of each feature of a head, in the new
+// order: 0, HeadDim/2, 1, HeadDim/2+1, ...
+func ropeOrder(headDim int) []int {
+	order := make([]int, headDim)
+	for j := range headDim / 2 {
+		order[2*j], order[2*j+1] = j, j+headDim/2
+	}
+	return order
+}
+
+// ropeMatrix is matrix for a query or key weight, (heads*headDim, in), with
+// each head's rows in RoPE order.
+func (l *loader) ropeMatrix(name string, heads, headDim, in int) *autograd.Value {
+	if !l.check(name, heads*headDim, in) {
+		return nil
+	}
+	bits, dtype, err := l.file.View16(name)
+	if err != nil {
+		l.err = err
+		return nil
+	}
+	out := make([]uint16, len(bits))
+	order := ropeOrder(headDim)
+	for h := range heads {
+		for j, old := range order {
+			copy(out[(h*headDim+j)*in:(h*headDim+j+1)*in], bits[(h*headDim+old)*in:])
+		}
+	}
+	if dtype == "BF16" {
+		return autograd.Concrete16(tensor.BF16, out, heads*headDim, in)
+	}
+	return autograd.Concrete16(tensor.F16, out, heads*headDim, in)
+}
+
+// ropeVector is vector for a query or key norm's weight, (headDim), in RoPE
+// order.
+func (l *loader) ropeVector(name string, headDim int) *autograd.Value {
+	v := l.vector(name, headDim)
+	if v == nil {
+		return nil
+	}
+	old := v.Init.V
+	v.Init.V = make([]float32, headDim)
+	for j, o := range ropeOrder(headDim) {
+		v.Init.V[j] = old[o]
+	}
+	return v
+}
 
 // graph is the model applied to n tokens that follow cache tokens of the
 // context, whose keys and values are in a kvCache of that size: those at
@@ -254,8 +311,8 @@ type graph struct {
 	// mask hides keys from queries, (G*n, cache+n) with G =
 	// Heads/KVHeads: see build.
 	mask *autograd.Value
-	// k[i] and v[i] are layer i's keys and values of the tokens, (1, n,
-	// KVHeads*HeadDim), to add to the cache.
+	// k[i] and v[i] are layer i's keys and values of the tokens, (1,
+	// KVHeads, n, HeadDim), to add to the cache.
 	k, v []*autograd.Value
 	// logits are the scores of the token after the last one, (1, 1,
 	// VocabSize), with Head.
@@ -279,54 +336,54 @@ func (g *graph) owned() []*autograd.Value {
 // values for each query head, the queries that share a key head are stacked:
 // attention runs over KVHeads heads, with G*n queries each, query t*G+j
 // being token t's query head (key head)*G+j.
+//
+// The keys and values are kept by head, (1, KVHeads, tokens, HeadDim), as
+// attention uses them, so that the cache needn't be rearranged at each step.
 func (e *Model) build(n int, c *kvCache) *graph {
 	cfg := e.Config
 	cache := 0
 	if c != nil {
 		cache = c.size
 	}
-	G, kv := cfg.Heads/cfg.KVHeads, cfg.KVHeads*cfg.HeadDim
+	G, dh := cfg.Heads/cfg.KVHeads, cfg.HeadDim
 	g := &graph{
 		n:      n,
 		cache:  cache,
 		hidden: []*autograd.Value{autograd.Zeros(1, n, cfg.Width)},
-		cos:    autograd.Zeros(n, cfg.HeadDim/2),
-		sin:    autograd.Zeros(n, cfg.HeadDim/2),
+		cos:    autograd.Zeros(n, dh/2),
+		sin:    autograd.Zeros(n, dh/2),
 		mask:   autograd.Zeros(G*n, cache+n),
 	}
-	scale := float32(1 / math.Sqrt(float64(cfg.HeadDim)))
+	scale := float32(1 / math.Sqrt(float64(dh)))
 
 	linear := func(x, w *autograd.Value) *autograd.Value { return autograd.Linear(x, w, nil) }
-	rope := func(x *autograd.Value, heads int) *autograd.Value {
-		// Qwen rotates features j and j + HeadDim/2 together, and Rope
-		// adjacent ones. The features can stay in Rope's order, since
-		// attention only uses dot products of queries and keys.
-		x = autograd.Permute(autograd.Reshape(x, 1, n*heads, 2, cfg.HeadDim/2), 0, 1, 3, 2)
-		return autograd.Rope(autograd.Reshape(x, 1, n, heads, cfg.HeadDim), g.cos, g.sin)
+	// heads splits (1, n, heads*HeadDim) into heads, normalizes them, and
+	// rotates them: (1, n, heads, HeadDim).
+	heads := func(x, norm *autograd.Value, heads int) *autograd.Value {
+		x = autograd.RMSNorm(autograd.Reshape(x, 1, n, heads, dh), norm, cfg.Eps)
+		return autograd.Rope(x, g.cos, g.sin)
 	}
-	// stack swaps the token and query head axes of (1, n, KVHeads, G,
-	// HeadDim) to (1, n, G, KVHeads, HeadDim).
-	stack := func(x *autograd.Value) *autograd.Value {
-		return autograd.Permute(autograd.Reshape(x, 1, n, cfg.KVHeads, G, cfg.HeadDim), 0, 1, 3, 2, 4)
-	}
-	unstack := func(x *autograd.Value) *autograd.Value {
-		return autograd.Permute(autograd.Reshape(x, 1, n, G, cfg.KVHeads, cfg.HeadDim), 0, 1, 3, 2, 4)
+	// With one token, these permutes are reshapes.
+	byHead := func(x *autograd.Value) *autograd.Value { // (1, n, KVHeads, HeadDim) to (1, KVHeads, n, HeadDim)
+		return autograd.Permute(x, 0, 2, 1, 3)
 	}
 	x := g.hidden[0]
 	for i, l := range e.layers {
 		h := autograd.RMSNorm(x, l.attnNorm, cfg.Eps)
-		q := autograd.RMSNorm(autograd.Reshape(linear(h, l.q), 1, n, cfg.Heads, cfg.HeadDim), l.qNorm, cfg.Eps)
-		k := autograd.RMSNorm(autograd.Reshape(linear(h, l.k), 1, n, cfg.KVHeads, cfg.HeadDim), l.kNorm, cfg.Eps)
-		k = autograd.Reshape(rope(k, cfg.KVHeads), 1, n, kv)
-		v := linear(h, l.v)
+		// The queries, stacked: (1, KVHeads, n*G, HeadDim).
+		q := autograd.Reshape(heads(linear(h, l.q), l.qNorm, cfg.Heads), 1, n, cfg.KVHeads, G, dh)
+		q = autograd.Reshape(autograd.Permute(q, 0, 2, 1, 3, 4), 1, cfg.KVHeads, n*G, dh)
+		k := byHead(heads(linear(h, l.k), l.kNorm, cfg.KVHeads))
+		v := byHead(autograd.Reshape(linear(h, l.v), 1, n, cfg.KVHeads, dh))
 		g.k, g.v = append(g.k, k), append(g.v, v)
 		if c != nil {
-			k, v = autograd.Concat(1, c.k[i], k), autograd.Concat(1, c.v[i], v)
+			k, v = autograd.Concat(2, c.k[i], k), autograd.Concat(2, c.v[i], v)
 		}
-		q = autograd.Reshape(stack(rope(q, cfg.Heads)), 1, G*n, kv)
-		a := autograd.Attention(q, k, v, cfg.KVHeads, scale, g.mask)
-		a = autograd.Reshape(unstack(a), 1, n, cfg.Heads*cfg.HeadDim)
-		x = autograd.Add(x, linear(a, l.o))
+		scores := autograd.MatMul(q, k, matmul.Params{TransB: true, Scale: scale})
+		a := autograd.MatMul(autograd.Softmax(autograd.Add(scores, g.mask)), v, matmul.Params{})
+		// (1, KVHeads, n, G, HeadDim) to (1, n, Heads*HeadDim).
+		a = autograd.Permute(autograd.Reshape(a, 1, cfg.KVHeads, n, G, dh), 0, 2, 1, 3, 4)
+		x = autograd.Add(x, linear(autograd.Reshape(a, 1, n, cfg.Heads*dh), l.o))
 
 		h = autograd.RMSNorm(x, l.ffNorm, cfg.Eps)
 		gated := autograd.Mul(autograd.Activate(act.SiLU, linear(h, l.gate)), linear(h, l.up))
@@ -457,10 +514,28 @@ func (e *Model) check(tokens []int) error {
 //
 // The keys and values of the tokens are cached, so each token is only run
 // through the model once. The cache grows in steps, each twice the size of
-// the last, to Config.MaxContext tokens.
+// the last, to Config.MaxContext tokens. Many tokens are run in chunks of
+// appendChunk, so that their attention scores fit in memory.
 func (e *Model) Append(tokens []int) ([]float32, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.pos+len(tokens) > e.Config.maxContext() {
+		return nil, fmt.Errorf("qwen3: %d more tokens would exceed the context of %d (with %d already)", len(tokens), e.Config.maxContext(), e.pos)
+	}
+	for len(tokens) > appendChunk {
+		if _, err := e.append(tokens[:appendChunk]); err != nil {
+			return nil, err
+		}
+		tokens = tokens[appendChunk:]
+	}
+	return e.append(tokens)
+}
+
+// appendChunk is the most tokens that run through the model at once. For
+// Qwen3-4B with 8192 tokens of context, their attention scores take 285 MB.
+const appendChunk = 256
+
+func (e *Model) append(tokens []int) ([]float32, error) {
 	cfg := e.Config
 	if !cfg.Head {
 		return nil, fmt.Errorf("qwen3: the model has no output layer (Config.Head)")
@@ -469,9 +544,6 @@ func (e *Model) Append(tokens []int) ([]float32, error) {
 		return nil, err
 	}
 	n := len(tokens)
-	if e.pos+n > cfg.maxContext() {
-		return nil, fmt.Errorf("qwen3: %d more tokens would exceed the context of %d (with %d already)", n, cfg.maxContext(), e.pos)
-	}
 	if err := e.reserve(e.pos + n); err != nil {
 		return nil, err
 	}
@@ -498,10 +570,10 @@ func (e *Model) Append(tokens []int) ([]float32, error) {
 		return nil, err
 	}
 	for i := range e.layers {
-		if err := e.acc.SliceInto(g.k[i].Y, e.cache.k[i].Y, 1, e.pos, false); err != nil {
+		if err := e.acc.SliceInto(g.k[i].Y, e.cache.k[i].Y, 2, e.pos, false); err != nil {
 			return nil, err
 		}
-		if err := e.acc.SliceInto(g.v[i].Y, e.cache.v[i].Y, 1, e.pos, false); err != nil {
+		if err := e.acc.SliceInto(g.v[i].Y, e.cache.v[i].Y, 2, e.pos, false); err != nil {
 			return nil, err
 		}
 	}
@@ -524,10 +596,10 @@ func (e *Model) reserve(n int) error {
 	}
 	size = min(size, e.Config.maxContext())
 	c := &kvCache{size: size}
-	kv := e.Config.KVHeads * e.Config.HeadDim
+	cfg := e.Config
 	for range e.layers {
-		c.k = append(c.k, autograd.Zeros(1, size, kv))
-		c.v = append(c.v, autograd.Zeros(1, size, kv))
+		c.k = append(c.k, autograd.Zeros(1, cfg.KVHeads, size, cfg.HeadDim))
+		c.v = append(c.v, autograd.Zeros(1, cfg.KVHeads, size, cfg.HeadDim))
 	}
 	if err := autograd.AllocateValues(e.acc, c.values()); err != nil {
 		autograd.Release(c.values()...)
@@ -537,7 +609,7 @@ func (e *Model) reserve(n int) error {
 		if e.pos > 0 {
 			for i := range e.layers {
 				for _, kv := range [][2]*autograd.Value{{old.k[i], c.k[i]}, {old.v[i], c.v[i]}} {
-					if err := e.acc.SliceInto(kv[0].Y, kv[1].Y, 1, 0, false); err != nil {
+					if err := e.acc.SliceInto(kv[0].Y, kv[1].Y, 2, 0, false); err != nil {
 						autograd.Release(c.values()...)
 						return err
 					}

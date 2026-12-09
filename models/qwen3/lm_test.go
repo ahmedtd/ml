@@ -262,3 +262,48 @@ func TestChatMatchesHF(t *testing.T) {
 		t.Logf("case %d: %d steps, worst relative error %.1e; reply %q", i, len(want), worst, text.Reply)
 	}
 }
+
+// BenchmarkDecode times Qwen3-4B's steps of one token on the GPU, after
+// contexts of several lengths.
+func BenchmarkDecode(b *testing.B) {
+	dir := os.Getenv("ML_TEXT_ENCODERS_DIR")
+	if dir == "" {
+		b.Skip("ML_TEXT_ENCODERS_DIR not set")
+	}
+	acc, ok := golden.Accelerators(b)["wgpu"]
+	if !ok {
+		b.Skip("no GPU")
+	}
+	m, err := Load(acc, filepath.Join(dir, "qwen_3_4b.safetensors"), Qwen3_4B)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer m.Close()
+	r := rand.New(rand.NewPCG(1, 2))
+	tokens := func(n int) []int {
+		ts := make([]int, n)
+		for i := range ts {
+			ts[i] = r.IntN(150000)
+		}
+		return ts
+	}
+	for _, n := range []int{16, 300, 1000, 4000} {
+		b.Run(fmt.Sprintf("context=%d", n), func(b *testing.B) {
+			m.Truncate(0)
+			if _, err := m.Append(tokens(n)); err != nil {
+				b.Fatal(err)
+			}
+			// Warm up: the step's graph, and the cache of its size.
+			if _, err := m.Append(tokens(1)); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for range b.N {
+				m.Truncate(n)
+				if _, err := m.Append(tokens(1)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
