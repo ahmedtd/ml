@@ -1,0 +1,61 @@
+package gemma4
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"testing"
+	"time"
+
+	"github.com/ahmedtd/ml/models/internal/golden"
+)
+
+// BenchmarkDecode times a step of generation, a token after a context of
+// each size, with the 12B model.  It reports the time to run the context
+// too, as prompt-tok/s.
+func BenchmarkDecode(b *testing.B) {
+	dir, err := DefaultDir()
+	if err != nil {
+		b.Skip(err)
+	}
+	acc, ok := golden.Accelerators(b)["wgpu"]
+	if !ok {
+		b.Skip("no GPU")
+	}
+	m, err := Load(acc, dir, Options{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer m.Close()
+	r := rand.New(rand.NewPCG(1, 2))
+	tokens := func(n int) []int {
+		ts := make([]int, n)
+		for i := range ts {
+			ts[i] = r.IntN(m.Config.VocabSize)
+		}
+		return ts
+	}
+	// Away from the global caches' sizes (powers of 2), so that they don't
+	// grow.
+	for _, n := range []int{16, 900, 3800} {
+		b.Run(fmt.Sprintf("context=%d", n), func(b *testing.B) {
+			m.Truncate(0)
+			start := time.Now()
+			if _, err := m.Append(tokens(n)); err != nil {
+				b.Fatal(err)
+			}
+			prompt := time.Since(start)
+			// Warm up: the step's graph, and the cache of its size.
+			if _, err := m.Append(tokens(1)); err != nil {
+				b.Fatal(err)
+			}
+			// Each step is at the next position, as in generation.
+			b.ResetTimer()
+			for range b.N {
+				if _, err := m.Append(tokens(1)); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(n)/prompt.Seconds(), "prompt-tok/s")
+		})
+	}
+}

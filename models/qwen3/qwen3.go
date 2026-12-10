@@ -96,6 +96,10 @@ type Model struct {
 	layers []layer
 	norm   *autograd.Value // (Width), with Head
 	out    *autograd.Value // (VocabSize, Width), with Head
+	// zeros are the linear layers' biases, by size, shared by the graphs:
+	// autograd.Linear would make new ones for each graph, which would stay
+	// on the accelerator.
+	zeros map[int]*autograd.Value
 
 	// in runs the graphs for one token, keeping their tensors between
 	// tokens.
@@ -127,7 +131,7 @@ func Load(acc toolbox.Accelerator, path string, cfg Config) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Model{Config: cfg, acc: acc, file: file, in: autograd.NewInferrer(acc), steps: map[int]*graph{}}
+	e := &Model{Config: cfg, acc: acc, file: file, in: autograd.NewInferrer(acc), steps: map[int]*graph{}, zeros: map[int]*autograd.Value{}}
 	if err := e.load(); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -186,6 +190,9 @@ func (e *Model) parameters() []*autograd.Value {
 	}
 	if e.norm != nil {
 		ps = append(ps, e.norm, e.out)
+	}
+	for _, z := range e.zeros {
+		ps = append(ps, z)
 	}
 	return ps
 }
@@ -363,7 +370,14 @@ func (e *Model) build(n int, c *kvCache) *graph {
 	}
 	scale := float32(1 / math.Sqrt(float64(dh)))
 
-	linear := func(x, w *autograd.Value) *autograd.Value { return autograd.Linear(x, w, nil) }
+	linear := func(x, w *autograd.Value) *autograd.Value {
+		b, ok := e.zeros[w.Shape[0]]
+		if !ok {
+			b = autograd.Concrete(array.MakeAF32(w.Shape[0]))
+			e.zeros[w.Shape[0]] = b
+		}
+		return autograd.Linear(x, w, b)
+	}
 	// heads splits (1, n, heads*HeadDim) into heads, normalizes them, and
 	// rotates them: (1, n, heads, HeadDim).
 	heads := func(x, norm *autograd.Value, heads int) *autograd.Value {
@@ -761,7 +775,7 @@ func (e *Model) Close() {
 	e.in.Close()
 	autograd.Release(e.parameters()...)
 	e.steps, e.cache, e.pos, e.written, e.slots = nil, nil, 0, 0, nil
-	e.layers, e.norm, e.out = nil, nil, nil
+	e.layers, e.norm, e.out, e.zeros = nil, nil, nil, nil
 	e.file.Close()
 	e.file = nil
 }

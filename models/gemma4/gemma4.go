@@ -87,6 +87,10 @@ type Model struct {
 	layers []layer
 	norm   *autograd.Value // (Width)
 	out    matrix          // (VocabSize, Width), its scales divided by Softcap
+	// zeros are the linear layers' biases, by size, shared by the graphs:
+	// autograd.Linear would make new ones for each graph, which would stay
+	// on the accelerator.
+	zeros map[int]*autograd.Value
 
 	// chunk is the most tokens that run through the model at once, so
 	// that their attention scores fit in memory; tests make it small.
@@ -137,7 +141,10 @@ func Load(acc toolbox.Accelerator, dir string, opts Options) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Model{Config: cfg, acc: acc, file: file, opts: opts, chunk: 256, in: autograd.NewInferrer(acc), steps: map[int]*graph{}}
+	m := &Model{
+		Config: cfg, acc: acc, file: file, opts: opts, chunk: 256,
+		in: autograd.NewInferrer(acc), steps: map[int]*graph{}, zeros: map[int]*autograd.Value{},
+	}
 	if err := m.load(); err != nil {
 		m.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -231,6 +238,9 @@ func (m *Model) parameters() []*autograd.Value {
 	}
 	if m.norm != nil {
 		ps = append(ps, m.norm)
+	}
+	for _, z := range m.zeros {
+		ps = append(ps, z)
 	}
 	return append(ps, m.out.values()...)
 }
@@ -429,7 +439,13 @@ func (m *Model) build(n int, c *kvCache) *graph {
 
 	norm := func(x, w *autograd.Value) *autograd.Value { return autograd.RMSNorm(x, w, cfg.Eps) }
 	linear := func(x *autograd.Value, w matrix) *autograd.Value {
-		return autograd.Mul(autograd.Linear(x, w.w, nil), w.scale)
+		out := w.w.Shape[0]
+		b, ok := m.zeros[out]
+		if !ok {
+			b = autograd.Concrete(array.MakeAF32(out))
+			m.zeros[out] = b
+		}
+		return autograd.Mul(autograd.Linear(x, w.w, b), w.scale)
 	}
 	// With one token, these permutes are reshapes.
 	byHead := func(x *autograd.Value) *autograd.Value { // (1, n, KVHeads, HeadDim) to (1, KVHeads, n, HeadDim)
@@ -954,7 +970,7 @@ func (m *Model) Close() {
 	autograd.Release(m.parameters()...)
 	m.steps, m.cache, m.tokens, m.pos, m.written, m.base = nil, nil, nil, 0, 0, 0
 	m.slotsSliding, m.slotsGlobal = nil, nil
-	m.layers, m.norm, m.out = nil, nil, matrix{}
+	m.layers, m.norm, m.out, m.zeros = nil, nil, matrix{}, nil
 	m.file.Close()
 	m.file = nil
 }
