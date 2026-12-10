@@ -275,3 +275,57 @@ func TestLayersMatchHF(t *testing.T) {
 		}
 	}
 }
+
+// TestChatMatchesHF runs the whole model on chat prompts, and checks its
+// predictions against HF's, which runs in bf16 with the same rounded weights:
+// written by python/gen_gemma4_golden.py chat.  Each step is given HF's
+// token, so that one disagreement doesn't change what follows, until the
+// end of the turn.  bf16 is only roughly what this package computes in
+// fp32, so the logits agree to about 2%, and the chosen tokens where
+// HF's choice is clear.
+func TestChatMatchesHF(t *testing.T) {
+	dir, err := DefaultDir()
+	if err != nil {
+		t.Skip(err)
+	}
+	ref := golden.OpenGolden(t, "gemma4_chat.safetensors", "chat")
+	acc := golden.Accelerators(t)["wgpu"]
+	if acc == nil {
+		t.Skip("no GPU")
+	}
+	m, err := Load(acc, dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	const endOfTurn = 106
+	for i := 0; ; i++ {
+		if _, ok := ref.Tensors[fmt.Sprintf("prompt%d", i)]; !ok {
+			if i == 0 {
+				t.Fatal("no prompts")
+			}
+			break
+		}
+		prompt, _ := golden.Ints(t, ref, fmt.Sprintf("prompt%d", i))
+		gen, _ := golden.Ints(t, ref, fmt.Sprintf("generated%d", i))
+		want := rows(t, ref, fmt.Sprintf("logits%d", i))
+		m.Truncate(0)
+		next := prompt
+		for j, w := range want {
+			got, err := m.Append(next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := fmt.Sprintf("chat %d, step %d", i, j)
+			compareLogits(t, name, got, w, 0.03)
+			sorted := slices.Sorted(slices.Values(w))
+			if margin := sorted[len(sorted)-1] - sorted[len(sorted)-2]; margin > 1 && argmax(got) != gen[j] {
+				t.Errorf("%s: token %d, HF %d by a margin of %.2f", name, argmax(got), gen[j], margin)
+			}
+			if gen[j] == endOfTurn {
+				break
+			}
+			next = gen[j : j+1]
+		}
+	}
+}

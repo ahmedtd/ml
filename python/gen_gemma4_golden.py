@@ -22,6 +22,13 @@ Subcommands:
           tokens after them. Written to testdata/golden/gemma4_layers.safetensors
           (gitignored).
 
+  chat    The whole model in bf16 on the CPU, with matrices rounded as the
+          Go model rounds them, and greedy generation from the chat prompts
+          in CHATS: the tokens, and the logits of each. Written to
+          testdata/golden/gemma4_chat.safetensors (gitignored). bf16 is
+          what fits in memory; the Go model computes in fp32, so they agree
+          only loosely.
+
 The Go model stores matrices in F8_E4M3 with a scale per row, so the
 reference runs in fp32 with matrices that went through that rounding (see
 fp8_rows), and the bf16 embeddings for the input.
@@ -282,12 +289,88 @@ def cmd_layers(args):
     )
 
 
+# Chat prompts, as Gemma's chat template writes them, and how many tokens to
+# generate from each.
+CHATS = [
+    ("<bos><|turn>user\nWhat is the capital of France? Answer in one sentence.<turn|>\n"
+     "<|turn>model\n<|channel>thought\n<channel|>", 16),
+    ("<bos><|turn>system\nYou are a helpful assistant.<turn|>\n"
+     "<|turn>user\nWrite a haiku about rain on a tin roof.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>", 24),
+]
+
+
+def cmd_chat(args):
+    from safetensors import safe_open
+    from transformers import AutoTokenizer
+    from transformers.models.gemma4_unified.configuration_gemma4_unified import Gemma4UnifiedTextConfig
+    from transformers.models.gemma4_unified.modeling_gemma4_unified import Gemma4UnifiedForCausalLM
+
+    d = model_dir()
+    with open(os.path.join(d, "config.json")) as f:
+        text = json.load(f)["text_config"]
+    for k in ("model_type", "vocab_size_per_layer_input", "hidden_size_per_layer_input", "enable_moe_block",
+              "num_experts", "top_k_experts", "moe_intermediate_size"):
+        text.pop(k, None)
+    cfg = Gemma4UnifiedTextConfig(**text)
+    cfg.tie_word_embeddings = False
+    cfg._attn_implementation = "eager"
+    with torch.device("meta"):
+        model = Gemma4UnifiedForCausalLM(cfg)
+    p = "model.language_model."
+    sd = {}
+    with safe_open(os.path.join(d, "model.safetensors"), "pt") as f:
+        for k in f.keys():
+            if not k.startswith(p):
+                continue
+            v = f.get_tensor(k)
+            name = "model." + k[len(p) :]
+            if v.dim() == 2 and "embed_tokens" not in k:
+                v = fp8_rows(v)
+            sd[name] = v.to(torch.bfloat16)
+            if "embed_tokens" in k:
+                sd["lm_head.weight"] = fp8_rows(v).to(torch.bfloat16)
+    missing, unexpected = model.load_state_dict(sd, strict=False, assign=True)
+    assert not unexpected and all("rotary" in k for k in missing), (missing, unexpected)
+    del sd
+    # The buffers that aren't in the checkpoint are still on the meta device:
+    # make them again, for real.
+    from transformers.models.gemma4_unified.modeling_gemma4_unified import Gemma4UnifiedTextRotaryEmbedding
+
+    model.model.rotary_emb = Gemma4UnifiedTextRotaryEmbedding(cfg)
+    model.model.embed_tokens.embed_scale = torch.tensor(cfg.hidden_size**0.5)
+    meta = [n for n, b in model.named_buffers() if b.is_meta] + [n for n, q in model.named_parameters() if q.is_meta]
+    assert not meta, meta
+    model.eval()
+
+    tok = AutoTokenizer.from_pretrained(d)
+    out = {}
+    for i, (prompt, steps) in enumerate(CHATS):
+        ids = tok(prompt, add_special_tokens=False)["input_ids"]
+        seq, gen, logits = list(ids), [], []
+        with torch.no_grad():
+            past = None
+            x = torch.tensor([seq])
+            for _ in range(steps):
+                o = model(x, past_key_values=past, use_cache=True)
+                past = o.past_key_values
+                l = o.logits[0, -1].float()
+                logits.append(l)
+                gen.append(int(l.argmax()))
+                x = torch.tensor([[gen[-1]]])
+        print(repr(tok.decode(gen)))
+        out[f"prompt{i}"] = torch.tensor(ids, dtype=torch.int32)
+        out[f"generated{i}"] = torch.tensor(gen, dtype=torch.int32)
+        out[f"logits{i}"] = torch.stack(logits)
+    write_tensors(os.path.join(GOLDEN, "gemma4_chat.safetensors"), out)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("tokens").set_defaults(fn=cmd_tokens)
     sub.add_parser("tiny").set_defaults(fn=cmd_tiny)
     sub.add_parser("layers").set_defaults(fn=cmd_layers)
+    sub.add_parser("chat").set_defaults(fn=cmd_chat)
     args = p.parse_args()
     args.fn(args)
 
