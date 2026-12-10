@@ -1,0 +1,957 @@
+// Package gemma4 runs Gemma 4 language models (google/gemma-4-12B-it): it
+// predicts the next token, keeping the keys and values of the tokens before
+// it in a cache.  The weights are read from the model's BF16 checkpoint and
+// stored in F8_E4M3, with a scale per row, so that the 12B model fits in 16
+// GB.
+//
+// A Gemma 4 layer is a Gemma 2-style "sandwich": RMSNorms before and after
+// attention and the feed-forward network, each added into the residual,
+// which is then scaled by the layer's scalar.  Most layers attend to the last
+// Window tokens (sliding attention); every sixth attends to all of them
+// (full, or global, attention), with larger heads, one key head whose keys
+// are also the values, and RoPE on only a quarter of each head.  Queries,
+// keys and values are RMS-normalized per head, so attention scores aren't
+// scaled.  The logits are soft-capped.
+package gemma4
+
+import (
+	"fmt"
+	"math"
+	"path/filepath"
+	"slices"
+	"sync"
+
+	"github.com/ahmedtd/ml/toolbox"
+	"github.com/ahmedtd/ml/toolbox/act"
+	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/matmul"
+)
+
+// Options are choices about how a model runs, as opposed to its Config.
+type Options struct {
+	// Layers runs only the first Layers layers, all if 0.  For tests: the
+	// logits of a truncated model mean nothing.
+	Layers int
+	// MaxContext is the most tokens that Append can hold, 8192 if 0.  The
+	// global layers keep the keys and values of all of them: 32 KiB per
+	// token for the 12B model.  The sliding layers keep Window+256
+	// positions: 840 MiB for the 12B model.
+	MaxContext int
+}
+
+// layer is one layer's weights.  The linear weights are F8_E4M3 in
+// PyTorch's (out, in) layout, with no biases, and each has a scale per
+// output feature: see linear.
+type layer struct {
+	global                                  bool
+	inNorm, postAttnNorm, preFF, postFFNorm *autograd.Value // (Width)
+	q, k, v, o                              matrix          // v is zero for a global layer with KEqV
+	qNorm, kNorm                            *autograd.Value // (HeadDim)
+	gate, up, down                          matrix
+	scalar                                  *autograd.Value // (Width), all the layer's scalar
+}
+
+// matrix is a weight w (out, in) in F8_E4M3 and its row scales (out).
+type matrix struct{ w, scale *autograd.Value }
+
+func (m matrix) values() []*autograd.Value {
+	if m.w == nil {
+		return nil
+	}
+	return []*autograd.Value{m.w, m.scale}
+}
+
+func (l *layer) values() []*autograd.Value {
+	vs := []*autograd.Value{l.inNorm, l.postAttnNorm, l.preFF, l.postFFNorm, l.qNorm, l.kNorm, l.scalar}
+	for _, m := range []matrix{l.q, l.k, l.v, l.o, l.gate, l.up, l.down} {
+		vs = append(vs, m.values()...)
+	}
+	return vs
+}
+
+// Model runs a Gemma 4 model on an accelerator, which holds its weights.  The
+// token embeddings are looked up in the memory-mapped checkpoint, since each
+// step uses few of them; they're also on the accelerator, as the output
+// layer.
+//
+// A model holds one context, the tokens given to Append so far.  It's safe
+// for concurrent use; calls are serialized.
+type Model struct {
+	Config Config
+
+	mu     sync.Mutex
+	acc    toolbox.Accelerator
+	file   *array.MappedSafeTensors // nil once closed
+	opts   Options
+	layers []layer
+	norm   *autograd.Value // (Width)
+	out    matrix          // (VocabSize, Width), its scales divided by Softcap
+
+	// chunk is the most tokens that run through the model at once, so
+	// that their attention scores fit in memory; tests make it small.
+	chunk int
+	// in runs the graphs for one token, keeping their tensors between
+	// tokens.
+	in *autograd.Inferrer
+	// steps are the graphs for one token after others, by global cache
+	// size.
+	steps map[int]*graph
+	cache *kvCache // nil until the first Append
+	// tokens are the context.
+	tokens []int
+	pos    int // tokens in the context
+	// written is how many positions of the global caches may hold keys
+	// and values: at least pos, and more after Truncate.  Those after it
+	// are zero, as are the sliding caches' slots after written-base.
+	written int
+	// base is the position in slot 0 of the sliding caches.
+	base int
+	// slots are the cache rows of a token's keys and values, (1, KVHeads,
+	// 1) for each kind of layer, for writing them; see write.
+	slotsSliding, slotsGlobal *autograd.Value
+}
+
+const prefix = "model.language_model."
+
+// Load reads a Gemma 4 model from a directory with HF's config.json and
+// model.safetensors, as google/gemma-4-12B-it has them, and uploads its
+// weights to acc.  The checkpoint's matrices must be BF16; they're
+// converted to F8_E4M3 with a scale per row (see
+// array.QuantizeF8E4M3Rows).  The computation is in float32.
+func Load(acc toolbox.Accelerator, dir string, opts Options) (*Model, error) {
+	cfg, err := LoadConfig(dir)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Layers > 0 && opts.Layers < cfg.Layers() {
+		cfg.Global = cfg.Global[:opts.Layers]
+	}
+	if opts.MaxContext == 0 {
+		opts.MaxContext = 8192
+	}
+	path := filepath.Join(dir, "model.safetensors")
+	file, err := array.MapSafeTensors(path)
+	if err != nil {
+		return nil, err
+	}
+	m := &Model{Config: cfg, acc: acc, file: file, opts: opts, chunk: 256, in: autograd.NewInferrer(acc), steps: map[int]*graph{}}
+	if err := m.load(); err != nil {
+		m.Close()
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return m, nil
+}
+
+const embedding = prefix + "embed_tokens.weight"
+
+func (m *Model) load() error {
+	cfg := m.Config
+	l := loader{file: m.file}
+	l.check(embedding, cfg.VocabSize, cfg.Width)
+	for i, global := range cfg.Global {
+		a := cfg.attention(global)
+		p := fmt.Sprintf("%slayers.%d.", prefix, i)
+		inner := cfg.Heads * a.HeadDim
+		kv := a.KVHeads * a.HeadDim
+		ly := layer{
+			global:       global,
+			inNorm:       l.vector(p+"input_layernorm.weight", cfg.Width),
+			postAttnNorm: l.vector(p+"post_attention_layernorm.weight", cfg.Width),
+			preFF:        l.vector(p+"pre_feedforward_layernorm.weight", cfg.Width),
+			postFFNorm:   l.vector(p+"post_feedforward_layernorm.weight", cfg.Width),
+			q:            l.matrix(p+"self_attn.q_proj.weight", cfg.Heads*a.HeadDim, cfg.Width, ropeRows(cfg.Heads, a.HeadDim), nil, 1),
+			k:            l.matrix(p+"self_attn.k_proj.weight", kv, cfg.Width, ropeRows(a.KVHeads, a.HeadDim), nil, 1),
+			qNorm:        l.ropeVector(p+"self_attn.q_norm.weight", a.HeadDim),
+			kNorm:        l.ropeVector(p+"self_attn.k_norm.weight", a.HeadDim),
+			gate:         l.matrix(p+"mlp.gate_proj.weight", cfg.FF, cfg.Width, nil, nil, 1),
+			up:           l.matrix(p+"mlp.up_proj.weight", cfg.FF, cfg.Width, nil, nil, 1),
+			down:         l.matrix(p+"mlp.down_proj.weight", cfg.Width, cfg.FF, nil, nil, 1),
+		}
+		if global && cfg.KEqV {
+			// The values are the keys' projection, whose rows are in RoPE
+			// order, so the output projection's columns are put in it too.
+			ly.o = l.matrix(p+"self_attn.o_proj.weight", cfg.Width, inner, nil, ropeRows(cfg.Heads, a.HeadDim), 1)
+		} else {
+			ly.v = l.matrix(p+"self_attn.v_proj.weight", kv, cfg.Width, nil, nil, 1)
+			ly.o = l.matrix(p+"self_attn.o_proj.weight", cfg.Width, inner, nil, nil, 1)
+		}
+		if s := l.vector(p+"layer_scalar", 1); s != nil {
+			v := s.Init.V[0]
+			full := array.MakeAF32(cfg.Width)
+			for j := range full.V {
+				full.V[j] = v
+			}
+			ly.scalar = autograd.Concrete(full)
+		}
+		if l.err != nil {
+			return l.err
+		}
+		if err := m.upload(ly.values()); err != nil {
+			return err
+		}
+		m.layers = append(m.layers, ly)
+	}
+	m.norm = l.vector(prefix+"norm.weight", cfg.Width)
+	// The logits are divided by Softcap before the tanh: that's done by
+	// the output layer's scales.
+	softcap := cfg.Softcap
+	if softcap == 0 {
+		softcap = 1
+	}
+	m.out = l.matrix(embedding, cfg.VocabSize, cfg.Width, nil, nil, 1/softcap)
+	if _, untied := m.file.Tensors["lm_head.weight"]; untied && l.err == nil {
+		l.err = fmt.Errorf("the checkpoint has a separate lm_head.weight, which isn't supported")
+	}
+	if l.err != nil {
+		return l.err
+	}
+	return m.upload(append(m.out.values(), m.norm))
+}
+
+// upload puts values on the accelerator, and drops their host copies.
+func (m *Model) upload(vs []*autograd.Value) error {
+	if err := autograd.AllocateValues(m.acc, vs); err != nil {
+		return fmt.Errorf("while uploading weights: %w", err)
+	}
+	for _, v := range vs {
+		if err := v.DropInit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Model) parameters() []*autograd.Value {
+	var ps []*autograd.Value
+	for i := range m.layers {
+		ps = append(ps, m.layers[i].values()...)
+	}
+	if m.norm != nil {
+		ps = append(ps, m.norm)
+	}
+	return append(ps, m.out.values()...)
+}
+
+// loader reads tensors, remembering the first error.
+type loader struct {
+	file *array.MappedSafeTensors
+	err  error
+}
+
+func (l *loader) check(name string, shape ...int) bool {
+	if l.err != nil {
+		return false
+	}
+	info, ok := l.file.Tensors[name]
+	switch {
+	case !ok:
+		l.err = fmt.Errorf("no tensor named %q", name)
+	case !slices.Equal(info.Shape, shape):
+		l.err = fmt.Errorf("tensor %q has shape %v, want %v", name, info.Shape, shape)
+	case info.DType != "BF16":
+		l.err = fmt.Errorf("tensor %q is %s; only BF16 is supported", name, info.DType)
+	}
+	return l.err == nil
+}
+
+func (l *loader) vector(name string, n int) *autograd.Value {
+	if !l.check(name, n) {
+		return nil
+	}
+	a, err := l.file.ReadAF32(name)
+	if err != nil {
+		l.err = err
+		return nil
+	}
+	return autograd.Concrete(a)
+}
+
+// matrix reads a (out, in) weight, reordering its rows and columns if rows
+// and cols aren't nil (row i of the result is row rows[i] of the weight),
+// and converts it to F8_E4M3 with row scales, which are multiplied by
+// scale.
+func (l *loader) matrix(name string, out, in int, rows, cols []int, scale float32) matrix {
+	if !l.check(name, out, in) {
+		return matrix{}
+	}
+	bits, _, err := l.file.View16(name)
+	if err != nil {
+		l.err = err
+		return matrix{}
+	}
+	if rows != nil || cols != nil {
+		perm := make([]uint16, len(bits))
+		for i := range out {
+			src := i
+			if rows != nil {
+				src = rows[i]
+			}
+			row, dst := bits[src*in:(src+1)*in], perm[i*in:(i+1)*in]
+			if cols == nil {
+				copy(dst, row)
+				continue
+			}
+			for j, c := range cols {
+				dst[j] = row[c]
+			}
+		}
+		bits = perm
+	}
+	q, s := array.QuantizeF8E4M3Rows(bits, out, in)
+	for i := range s {
+		s[i] *= scale
+	}
+	return matrix{
+		w:     autograd.Concrete8(q, out, in),
+		scale: autograd.Concrete(&array.AF32{Shape: []int{out}, V: s}),
+	}
+}
+
+// Gemma's RoPE, like Qwen's, rotates features j and j + HeadDim/2 of each
+// head together, and Rope adjacent ones.  So the rows of the query and key
+// weights, and their norms' weights, are reordered as they're loaded, putting
+// feature j + HeadDim/2 after feature j: queries and keys come out ready for
+// Rope.  Attention only uses dot products of queries with keys, which the
+// order doesn't change.
+
+// ropeOrder returns the old index of each feature of a head, in the new
+// order: 0, HeadDim/2, 1, HeadDim/2+1, ...
+func ropeOrder(headDim int) []int {
+	order := make([]int, headDim)
+	for j := range headDim / 2 {
+		order[2*j], order[2*j+1] = j, j+headDim/2
+	}
+	return order
+}
+
+// ropeRows is ropeOrder for each of heads heads.
+func ropeRows(heads, headDim int) []int {
+	var rows []int
+	for h := range heads {
+		for _, j := range ropeOrder(headDim) {
+			rows = append(rows, h*headDim+j)
+		}
+	}
+	return rows
+}
+
+// ropeVector is vector for a query or key norm's weight, (headDim), in RoPE
+// order.
+func (l *loader) ropeVector(name string, headDim int) *autograd.Value {
+	v := l.vector(name, headDim)
+	if v == nil {
+		return nil
+	}
+	old := v.Init.V
+	v.Init.V = make([]float32, headDim)
+	for j, o := range ropeOrder(headDim) {
+		v.Init.V[j] = old[o]
+	}
+	return v
+}
+
+// kvCache holds the keys and values of the tokens in the context, for each
+// layer: (1, KVHeads, size, HeadDim), with the keys after RoPE.  A global
+// layer's cache has positions 0 to size-1.  A sliding layer's has
+// slidingSize slots, slot s holding position Model.base+s.
+type kvCache struct {
+	size        int // of the global layers' caches
+	slidingSize int
+	k, v        []*autograd.Value
+}
+
+func (c *kvCache) values() []*autograd.Value { return append(slices.Clone(c.k), c.v...) }
+
+// slidingSize is the number of positions that the sliding layers' caches
+// hold: the window, and room for a chunk of new tokens.  When they're full,
+// the oldest chunk is dropped (see shift), which is then outside the window
+// of the tokens to come.
+func (m *Model) slidingSize() int { return m.Config.Window + m.chunk }
+
+// graph is the model applied to n tokens that follow others in the context,
+// whose keys and values are in a kvCache whose global caches have the given
+// size (0 for no cache).
+type graph struct {
+	n, cache int
+
+	// embeddings are the tokens', (1, n, Width).
+	embeddings *autograd.Value
+	// The rotations of the tokens' positions, (n, HeadDim/2), for each
+	// kind of layer.
+	cosSliding, sinSliding, cosGlobal, sinGlobal *autograd.Value
+	// The masks hide keys from queries, (G*n, keys) with G =
+	// Heads/KVHeads: see build.
+	maskSliding, maskGlobal *autograd.Value
+	// k[i] and v[i] are layer i's keys and values of the tokens, (1,
+	// KVHeads, n, HeadDim), to add to the cache.
+	k, v []*autograd.Value
+	// logits are the scores of the token after the last one, divided by
+	// Softcap and passed through tanh if there's a Softcap, (1, 1,
+	// VocabSize).
+	logits *autograd.Value
+}
+
+// owned are the graph's values that aren't shared with other graphs.
+func (g *graph) owned() []*autograd.Value {
+	return slices.Concat([]*autograd.Value{g.embeddings, g.cosSliding, g.sinSliding, g.cosGlobal, g.sinGlobal,
+		g.maskSliding, g.maskGlobal, g.logits}, g.k, g.v)
+}
+
+// build makes the graph for n tokens after those in cache c (none if nil).
+//
+// Grouped-query attention: each key head serves G = Heads/KVHeads query
+// heads, query head h using key head h/G.  Rather than repeating the keys and
+// values for each query head, the queries that share a key head are stacked:
+// attention runs over KVHeads heads, with G*n queries each, query t*G+j
+// being token t's query head (key head)*G+j.
+func (m *Model) build(n int, c *kvCache) *graph {
+	cfg := m.Config
+	cache, sliding := 0, 0
+	if c != nil {
+		cache, sliding = c.size, c.slidingSize
+	}
+	gs := cfg.Heads / cfg.Sliding.KVHeads
+	gg := cfg.Heads / cfg.Full.KVHeads
+	g := &graph{
+		n:           n,
+		cache:       cache,
+		embeddings:  autograd.Zeros(1, n, cfg.Width),
+		cosSliding:  autograd.Zeros(n, cfg.Sliding.HeadDim/2),
+		sinSliding:  autograd.Zeros(n, cfg.Sliding.HeadDim/2),
+		cosGlobal:   autograd.Zeros(n, cfg.Full.HeadDim/2),
+		sinGlobal:   autograd.Zeros(n, cfg.Full.HeadDim/2),
+		maskSliding: autograd.Zeros(gs*n, sliding+n),
+		maskGlobal:  autograd.Zeros(gg*n, cache+n),
+	}
+
+	norm := func(x, w *autograd.Value) *autograd.Value { return autograd.RMSNorm(x, w, cfg.Eps) }
+	linear := func(x *autograd.Value, w matrix) *autograd.Value {
+		return autograd.Mul(autograd.Linear(x, w.w, nil), w.scale)
+	}
+	// With one token, these permutes are reshapes.
+	byHead := func(x *autograd.Value) *autograd.Value { // (1, n, KVHeads, HeadDim) to (1, KVHeads, n, HeadDim)
+		return autograd.Permute(x, 0, 2, 1, 3)
+	}
+	x := g.embeddings
+	for i, l := range m.layers {
+		a := cfg.attention(l.global)
+		G, dh := cfg.Heads/a.KVHeads, a.HeadDim
+		cos, sin, mask := g.cosSliding, g.sinSliding, g.maskSliding
+		if l.global {
+			cos, sin, mask = g.cosGlobal, g.sinGlobal, g.maskGlobal
+		}
+
+		h := norm(x, l.inNorm)
+		// The queries, stacked: (1, KVHeads, n*G, HeadDim).
+		q := autograd.Reshape(linear(h, l.q), 1, n, cfg.Heads, dh)
+		q = autograd.Reshape(autograd.Rope(norm(q, l.qNorm), cos, sin), 1, n, a.KVHeads, G, dh)
+		q = autograd.Reshape(autograd.Permute(q, 0, 2, 1, 3, 4), 1, a.KVHeads, n*G, dh)
+		kp := autograd.Reshape(linear(h, l.k), 1, n, a.KVHeads, dh)
+		k := byHead(autograd.Rope(norm(kp, l.kNorm), cos, sin))
+		vp := kp
+		if l.v.w != nil {
+			vp = autograd.Reshape(linear(h, l.v), 1, n, a.KVHeads, dh)
+		}
+		v := byHead(autograd.Normalize(vp, cfg.Eps, false))
+		g.k, g.v = append(g.k, k), append(g.v, v)
+		if c != nil {
+			k, v = autograd.Concat(2, c.k[i], k), autograd.Concat(2, c.v[i], v)
+		}
+		scores := autograd.MatMul(q, k, matmul.Params{TransB: true, Scale: 1})
+		att := autograd.MatMul(autograd.Softmax(autograd.Add(scores, mask)), v, matmul.Params{})
+		// (1, KVHeads, n, G, HeadDim) to (1, n, Heads*HeadDim).
+		att = autograd.Permute(autograd.Reshape(att, 1, a.KVHeads, n, G, dh), 0, 2, 1, 3, 4)
+		x = autograd.Add(x, norm(linear(autograd.Reshape(att, 1, n, cfg.Heads*dh), l.o), l.postAttnNorm))
+
+		h = norm(x, l.preFF)
+		gated := autograd.Mul(autograd.Activate(act.GELUTanh, linear(h, l.gate)), linear(h, l.up))
+		x = autograd.Mul(autograd.Add(x, norm(linear(gated, l.down), l.postFFNorm)), l.scalar)
+	}
+	if n > 1 {
+		x = autograd.Slice(x, 1, n-1, 1)
+	}
+	g.logits = linear(norm(x, m.norm), m.out)
+	if cfg.Softcap != 0 {
+		g.logits = autograd.Activate(act.Tanh, g.logits)
+	}
+	return g
+}
+
+// set uploads the graph's inputs for tokens at positions from pos up.
+func (m *Model) set(g *graph, tokens []int, pos int) error {
+	if len(tokens) != g.n {
+		panic(fmt.Sprintf("gemma4: %d tokens for a graph of %d", len(tokens), g.n))
+	}
+	cfg := m.Config
+	x, err := m.embed(tokens)
+	if err != nil {
+		return err
+	}
+	cosS, sinS := ropeTables(cfg.Sliding, pos, g.n)
+	cosG, sinG := ropeTables(cfg.Full, pos, g.n)
+	slots := 0
+	if g.cache > 0 {
+		slots = m.cache.slidingSize
+	}
+	maskS := slidingMask(cfg.Heads/cfg.Sliding.KVHeads, g.n, slots, m.base, pos, cfg.Window)
+	maskG := globalMask(cfg.Heads/cfg.Full.KVHeads, g.n, g.cache, pos)
+	for _, in := range []struct {
+		v *autograd.Value
+		a *array.AF32
+	}{
+		{g.embeddings, x}, {g.cosSliding, cosS}, {g.sinSliding, sinS}, {g.cosGlobal, cosG}, {g.sinGlobal, sinG},
+		{g.maskSliding, maskS}, {g.maskGlobal, maskG},
+	} {
+		if err := in.v.Set(m.acc, in.a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// globalMask returns the attention mask of a global layer: query t*G+j, of
+// the token at position pos+t, sees the cached keys before pos, and the
+// graph's tokens up to itself.
+func globalMask(G, n, cache, pos int) *array.AF32 {
+	keys := cache + n
+	out := array.MakeAF32(G*n, keys)
+	for t := range n {
+		row := out.V[t*G*keys : (t*G+1)*keys]
+		for j := range row {
+			if j < cache && j >= pos || j >= cache && j-cache > t {
+				row[j] = autograd.MaskedScore
+			}
+		}
+		for i := 1; i < G; i++ {
+			copy(out.V[(t*G+i)*keys:], row)
+		}
+	}
+	return out
+}
+
+// slidingMask returns the attention mask of a sliding layer, whose cache
+// has slots slots, slot s holding position base+s: the token at position
+// pos+t sees the keys of positions before it, back to window-1 before it.
+func slidingMask(G, n, slots, base, pos, window int) *array.AF32 {
+	keys := slots + n
+	out := array.MakeAF32(G*n, keys)
+	for t := range n {
+		q := pos + t
+		row := out.V[t*G*keys : (t*G+1)*keys]
+		for j := range row {
+			k := base + j // a cached key's position
+			if j >= slots {
+				k = pos + j - slots
+			}
+			if k > q || q-k >= window || j < slots && k >= pos {
+				row[j] = autograd.MaskedScore
+			}
+		}
+		for i := 1; i < G; i++ {
+			copy(out.V[(t*G+i)*keys:], row)
+		}
+	}
+	return out
+}
+
+// ropeTables returns the cosines and sines of the rotation angles of
+// positions pos to pos+n-1, (n, HeadDim/2): p * theta^(-2j/HeadDim) for the
+// rotated pairs, 0 for the rest, rounded to float32 at each step as PyTorch
+// does.
+func ropeTables(a Attention, pos, n int) (cos, sin *array.AF32) {
+	half := a.HeadDim / 2
+	cos, sin = array.MakeAF32(n, half), array.MakeAF32(n, half)
+	for j := range half {
+		var freq float32
+		if j < a.Rotated {
+			freq = 1 / float32(math.Pow(a.Theta, float64(float32(2*j)/float32(a.HeadDim))))
+		}
+		for t := range n {
+			x := float64(freq * float32(pos+t))
+			cos.V[t*half+j], sin.V[t*half+j] = float32(math.Cos(x)), float32(math.Sin(x))
+		}
+	}
+	return cos, sin
+}
+
+// Append adds tokens to the context, and returns the scores (logits) of the
+// token that follows them, (VocabSize).
+//
+// The keys and values of the tokens are cached, so each token is only run
+// through the model once.  The global layers' caches grow in steps, each
+// twice the size of the last, to Options.MaxContext tokens.  Many tokens are
+// run in chunks, so that their attention scores fit in memory.
+func (m *Model) Append(tokens []int) ([]float32, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.check(tokens); err != nil {
+		return nil, err
+	}
+	if m.pos+len(tokens) > m.opts.MaxContext {
+		return nil, fmt.Errorf("gemma4: %d more tokens would exceed the context of %d (with %d already)", len(tokens), m.opts.MaxContext, m.pos)
+	}
+	for _, id := range tokens {
+		if id < 0 || id >= m.Config.VocabSize {
+			return nil, fmt.Errorf("gemma4: token %d is not in the vocabulary", id)
+		}
+	}
+	if err := m.rewind(); err != nil {
+		return nil, err
+	}
+	// rewind may have moved back to replay tokens of the context.
+	tokens = slices.Concat(m.tokens[m.pos:], tokens)
+	m.tokens = m.tokens[:m.pos]
+	if err := m.clearAfter(m.pos); err != nil {
+		return nil, err
+	}
+	var logits []float32
+	for len(tokens) > 0 {
+		if m.cache != nil && m.pos-m.base == m.cache.slidingSize {
+			if err := m.shift(); err != nil {
+				return nil, err
+			}
+		}
+		n := min(len(tokens), m.chunk)
+		if m.cache != nil {
+			n = min(n, m.cache.slidingSize-(m.pos-m.base))
+		}
+		var err error
+		if logits, err = m.append(tokens[:n]); err != nil {
+			return nil, err
+		}
+		tokens = tokens[n:]
+	}
+	softcap := m.Config.Softcap
+	if softcap == 0 {
+		softcap = 1
+	}
+	for i := range logits {
+		logits[i] *= softcap
+	}
+	return logits, nil
+}
+
+func (m *Model) check(tokens []int) error {
+	if m.file == nil {
+		return fmt.Errorf("gemma4: the model is closed")
+	}
+	if len(tokens) == 0 {
+		return fmt.Errorf("gemma4: no tokens")
+	}
+	return nil
+}
+
+// rewind makes sure that the sliding caches hold the window before m.pos,
+// which they might not after Truncate.  If they don't, it moves m.pos back
+// to 0, keeping m.tokens, so that Append runs the whole context again.
+// Replaying only the window wouldn't do: a sliding layer's keys at a position
+// depend on the window before it in every layer below, so on all of the
+// tokens before it.
+func (m *Model) rewind() error {
+	if m.cache == nil || m.pos-(m.Config.Window-1) >= m.base {
+		return nil
+	}
+	for i, l := range m.layers {
+		if l.global {
+			continue
+		}
+		for _, t := range []*autograd.Value{m.cache.k[i], m.cache.v[i]} {
+			if err := m.acc.Zero(t.Y); err != nil {
+				return err
+			}
+		}
+	}
+	m.pos, m.base = 0, 0
+	return nil
+}
+
+func (m *Model) append(tokens []int) ([]float32, error) {
+	n := len(tokens)
+	if err := m.reserve(m.pos + n); err != nil {
+		return nil, err
+	}
+
+	// With no context, the cache can be left out.
+	var c *kvCache
+	if m.pos > 0 {
+		c = m.cache
+	}
+	g, in := m.steps[m.cache.size], m.in
+	if n > 1 || c == nil {
+		g, in = m.build(n, c), autograd.NewInferrer(m.acc)
+		defer autograd.Release(g.owned()...)
+		defer in.Close()
+	} else if g == nil {
+		g = m.build(1, c)
+		m.steps[c.size] = g
+	}
+	if err := m.set(g, tokens, m.pos); err != nil {
+		return nil, err
+	}
+	roots := slices.Concat(g.k, g.v, []*autograd.Value{g.logits})
+	if err := in.Infer(roots); err != nil {
+		return nil, err
+	}
+	if err := m.write(g); err != nil {
+		return nil, err
+	}
+	m.pos += n
+	m.written = m.pos
+	m.tokens = append(m.tokens, tokens...)
+	logits := array.MakeAF32(g.logits.Shape...)
+	if err := g.logits.Get(logits); err != nil {
+		return nil, err
+	}
+	return logits.V, nil
+}
+
+// write copies the keys and values of a graph's tokens into the cache, at
+// m.pos.
+//
+// For one token, the position changes at every step, and wgpuops sets up a
+// SliceInto for each start it's given, which would take longer than the
+// step.  So the keys and values are added into their cache rows, which are
+// zero, with EmbeddingBackpropDjdw, which takes the rows as data: each
+// cache, (1, KVHeads, size, HeadDim), is briefly reshaped to (KVHeads*size,
+// HeadDim) for it, without copying.
+func (m *Model) write(g *graph) error {
+	c := m.cache
+	slot := m.pos - m.base
+	if g.n > 1 {
+		for i, l := range m.layers {
+			at := slot
+			if l.global {
+				at = m.pos
+			}
+			if err := m.acc.SliceInto(g.k[i].Y, c.k[i].Y, 2, at, false); err != nil {
+				return err
+			}
+			if err := m.acc.SliceInto(g.v[i].Y, c.v[i].Y, 2, at, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	cfg := m.Config
+	if m.slotsSliding == nil {
+		m.slotsSliding = autograd.Zeros(1, cfg.Sliding.KVHeads, 1)
+		m.slotsGlobal = autograd.Zeros(1, cfg.Full.KVHeads, 1)
+	}
+	for _, s := range []struct {
+		v          *autograd.Value
+		size, slot int
+	}{{m.slotsSliding, c.slidingSize, slot}, {m.slotsGlobal, c.size, m.pos}} {
+		a := array.MakeAF32(s.v.Shape...)
+		for h := range a.V {
+			a.V[h] = float32(h*s.size + s.slot)
+		}
+		if err := s.v.Set(m.acc, a); err != nil {
+			return err
+		}
+	}
+	for i, l := range m.layers {
+		a, slots, size := cfg.Sliding, m.slotsSliding, c.slidingSize
+		if l.global {
+			a, slots, size = cfg.Full, m.slotsGlobal, c.size
+		}
+		for _, kv := range [][2]*autograd.Value{{g.k[i], c.k[i]}, {g.v[i], c.v[i]}} {
+			rows, err := m.acc.Reshape(kv[1].Y, a.KVHeads*size, a.HeadDim)
+			if err != nil {
+				return err
+			}
+			kv[1].Y = rows
+			if err := m.acc.EmbeddingBackpropDjdw(slots.Y, kv[0].Y, rows); err != nil {
+				return err
+			}
+			if kv[1].Y, err = m.acc.Reshape(rows, 1, a.KVHeads, size, a.HeadDim); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// shift drops the oldest chunk of positions from the sliding caches, which
+// are full.
+func (m *Model) shift() error {
+	c, cfg := m.cache, m.Config
+	keep := c.slidingSize - m.chunk
+	tmp, err := m.acc.Alloc(1, cfg.Sliding.KVHeads, keep, cfg.Sliding.HeadDim)
+	if err != nil {
+		return err
+	}
+	defer m.acc.Free(tmp)
+	for i, l := range m.layers {
+		if l.global {
+			continue
+		}
+		for _, t := range []*autograd.Value{c.k[i], c.v[i]} {
+			if err := m.acc.Slice(t.Y, tmp, 2, m.chunk, false); err != nil {
+				return err
+			}
+			if err := m.acc.Zero(t.Y); err != nil {
+				return err
+			}
+			if err := m.acc.SliceInto(tmp, t.Y, 2, 0, false); err != nil {
+				return err
+			}
+		}
+	}
+	m.base += m.chunk
+	return nil
+}
+
+// clearAfter zeroes the caches' positions from pos to m.written.
+func (m *Model) clearAfter(pos int) error {
+	if m.written <= pos {
+		return nil
+	}
+	cfg, c := m.Config, m.cache
+	for i, l := range m.layers {
+		a, from, to := cfg.Sliding, pos-m.base, min(m.written-m.base, c.slidingSize)
+		if l.global {
+			a, from, to = cfg.Full, pos, m.written
+		}
+		if from >= to {
+			continue
+		}
+		zeros, err := m.acc.Alloc(1, a.KVHeads, to-from, a.HeadDim)
+		if err != nil {
+			return err
+		}
+		for _, t := range []*autograd.Value{c.k[i], c.v[i]} {
+			if err := m.acc.SliceInto(zeros, t.Y, 2, from, false); err != nil {
+				m.acc.Free(zeros)
+				return err
+			}
+		}
+		m.acc.Free(zeros)
+	}
+	m.written = pos
+	return nil
+}
+
+// reserve makes the global caches hold at least n tokens, keeping their
+// contents, and allocates the sliding caches.
+func (m *Model) reserve(n int) error {
+	if m.cache != nil && m.cache.size >= n {
+		return nil
+	}
+	size := 256
+	for size < n {
+		size *= 2
+	}
+	size = min(size, m.opts.MaxContext)
+	cfg := m.Config
+	c := &kvCache{size: size, slidingSize: m.slidingSize()}
+	var fresh []*autograd.Value
+	for i, l := range m.layers {
+		if !l.global && m.cache != nil {
+			c.k, c.v = append(c.k, m.cache.k[i]), append(c.v, m.cache.v[i])
+			continue
+		}
+		a, s := cfg.Sliding, c.slidingSize
+		if l.global {
+			a, s = cfg.Full, size
+		}
+		k, v := autograd.Zeros(1, a.KVHeads, s, a.HeadDim), autograd.Zeros(1, a.KVHeads, s, a.HeadDim)
+		c.k, c.v = append(c.k, k), append(c.v, v)
+		fresh = append(fresh, k, v)
+	}
+	if err := autograd.AllocateValues(m.acc, fresh); err != nil {
+		autograd.Release(fresh...)
+		return fmt.Errorf("while allocating the key/value cache for %d tokens: %w", size, err)
+	}
+	if old := m.cache; old != nil {
+		for i, l := range m.layers {
+			if !l.global {
+				continue
+			}
+			if m.pos > 0 {
+				for _, kv := range [][2]*autograd.Value{{old.k[i], c.k[i]}, {old.v[i], c.v[i]}} {
+					if err := m.acc.SliceInto(kv[0].Y, kv[1].Y, 2, 0, false); err != nil {
+						autograd.Release(fresh...)
+						return err
+					}
+				}
+			}
+			autograd.Release(old.k[i], old.v[i])
+		}
+		for size, g := range m.steps {
+			autograd.Release(g.owned()...)
+			delete(m.steps, size)
+		}
+	}
+	m.cache = c
+	return nil
+}
+
+// Len returns the number of tokens in the context.
+func (m *Model) Len() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pos
+}
+
+// Truncate drops the context after its first n tokens, so that the next
+// Append continues from there.  Truncate(0) starts a new context.
+//
+// The sliding layers keep only the keys and values of the last Window plus
+// up to 256 positions.  If they've dropped some of the last Window of the n
+// tokens, the next Append runs the whole context again.
+func (m *Model) Truncate(n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n < 0 || n > m.pos {
+		panic(fmt.Sprintf("gemma4: can't truncate a context of %d tokens to %d", m.pos, n))
+	}
+	m.pos = n
+	m.tokens = m.tokens[:n]
+}
+
+// embed looks up the tokens' embeddings, (1, len(tokens), Width), which are
+// scaled by √Width.
+func (m *Model) embed(tokens []int) (*array.AF32, error) {
+	bits, _, err := m.file.View16(embedding)
+	if err != nil {
+		return nil, err
+	}
+	w := m.Config.Width
+	scale := float32(math.Sqrt(float64(w)))
+	x := array.MakeAF32(1, len(tokens), w)
+	for i, id := range tokens {
+		row := x.V[i*w : (i+1)*w]
+		array.BF16ToF32(row, bits[id*w:(id+1)*w])
+		for j := range row {
+			row[j] *= scale
+		}
+	}
+	return x, nil
+}
+
+// Close releases everything the model holds on the accelerator, and unmaps
+// the checkpoint.
+func (m *Model) Close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.file == nil {
+		return
+	}
+	for _, g := range m.steps {
+		autograd.Release(g.owned()...)
+	}
+	if m.cache != nil {
+		autograd.Release(m.cache.values()...)
+	}
+	if m.slotsSliding != nil {
+		autograd.Release(m.slotsSliding, m.slotsGlobal)
+	}
+	m.in.Close()
+	autograd.Release(m.parameters()...)
+	m.steps, m.cache, m.tokens, m.pos, m.written, m.base = nil, nil, nil, 0, 0, 0
+	m.slotsSliding, m.slotsGlobal = nil, nil
+	m.layers, m.norm, m.out = nil, nil, matrix{}
+	m.file.Close()
+	m.file = nil
+}

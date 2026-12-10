@@ -11,6 +11,21 @@ Subcommands:
           chat template's text for CHAT_TEMPLATE_CASES. A small JSON file
           committed to the repo: bpe/testdata/gemma_tokens.json.
 
+  tiny    A small model with random bf16 weights, in the 12B model's layout
+          (config.json and model.safetensors), and greedy generation from a
+          random prompt: the generated tokens, and the logits of each.
+          Committed to the repo: models/gemma4/testdata/tiny/.
+
+  layers  The first 6 layers of the real model (5 sliding, 1 global), with
+          the final norm and output layer, in fp32 on the CPU: the logits
+          after the first 1500 tokens of LAYERS_TEXT, and after each of the 3
+          tokens after them. Written to testdata/golden/gemma4_layers.safetensors
+          (gitignored).
+
+The Go model stores matrices in F8_E4M3 with a scale per row, so the
+reference runs in fp32 with matrices that went through that rounding (see
+fp8_rows), and the bf16 embeddings for the input.
+
 The model is read from $ML_GEMMA4_DIR, by default the Hugging Face cache's
 snapshot of google/gemma-4-12B-it.
 """
@@ -19,6 +34,9 @@ import argparse
 import glob
 import json
 import os
+
+import torch
+from safetensors.torch import save_file
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GOLDEN = os.path.join(REPO, "testdata/golden")
@@ -102,10 +120,174 @@ def cmd_tokens(args):
     write_json(os.path.join(REPO, "bpe/testdata/gemma_tokens.json"), {"tokens": tokens, "chats": chats})
 
 
+def fp8_rows(w):
+    """w, a bf16 matrix, as the Go model stores it: each row divided by its
+    largest magnitude over 448, rounded to float8_e4m3fn, and multiplied
+    back, in fp32."""
+    w = w.float()
+    s = w.abs().amax(1, keepdim=True) / 448
+    s[s == 0] = 1
+    return (w / s).to(torch.float8_e4m3fn).float() * s
+
+
+def fp8_reference(sd):
+    """The fp32 weights of the reference for a checkpoint's text model,
+    named as in Gemma4UnifiedForCausalLM, with an untied lm_head."""
+    p = "model.language_model."
+    out = {}
+    for k, v in sd.items():
+        if not k.startswith(p):
+            continue
+        name = "model." + k[len(p) :]
+        out[name] = fp8_rows(v) if v.dim() == 2 and "embed_tokens" not in k else v.float()
+    out["lm_head.weight"] = fp8_rows(sd[p + "embed_tokens.weight"])
+    return out
+
+
+def write_tensors(path, out):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    save_file({k: v.contiguous() for k, v in out.items()}, path)
+    print("wrote", path)
+
+
+def greedy(model, tokens, steps):
+    """Greedy generation, rerunning the whole sequence at each step: the
+    tokens, and the logits that chose each."""
+    seq, gen, logits = list(tokens), [], []
+    with torch.no_grad():
+        for _ in range(steps):
+            out = model(torch.tensor([seq]), use_cache=False).logits[0, -1].float()
+            logits.append(out)
+            gen.append(int(out.argmax()))
+            seq.append(gen[-1])
+    return torch.tensor(gen, dtype=torch.int32), torch.stack(logits)
+
+
+# The tiny model's text_config. Keep in sync with models/gemma4/gemma4_test.go.
+TINY = dict(
+    vocab_size=96,
+    hidden_size=32,
+    intermediate_size=48,
+    num_hidden_layers=5,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    head_dim=8,
+    global_head_dim=16,
+    num_global_key_value_heads=1,
+    layer_types=["sliding_attention", "sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+    sliding_window=6,
+    rope_parameters={
+        "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+        "full_attention": {"rope_type": "proportional", "partial_rotary_factor": 0.5, "rope_theta": 1000000.0},
+    },
+    attention_k_eq_v=True,
+    final_logit_softcapping=30.0,
+    hidden_activation="gelu_pytorch_tanh",
+    rms_norm_eps=1e-6,
+    hidden_size_per_layer_input=0,
+    num_kv_shared_layers=0,
+    enable_moe_block=False,
+    tie_word_embeddings=True,
+)
+
+
+def cmd_tiny(args):
+    from transformers.models.gemma4_unified.configuration_gemma4_unified import Gemma4UnifiedTextConfig
+    from transformers.models.gemma4_unified.modeling_gemma4_unified import Gemma4UnifiedForCausalLM
+
+    cfg = Gemma4UnifiedTextConfig(**{k: v for k, v in TINY.items() if k not in ("hidden_size_per_layer_input", "enable_moe_block")})
+    cfg.tie_word_embeddings = False
+    cfg._attn_implementation = "eager"
+    model = Gemma4UnifiedForCausalLM(cfg).float().eval()
+    g = torch.Generator().manual_seed(4)
+    sd = {}
+    for k, v in model.state_dict().items():
+        if k == "lm_head.weight":
+            continue
+        w = torch.randn(v.shape, generator=g)
+        if v.dim() == 2:
+            # Matrices keep activations near 1; the embeddings, which are also
+            # the output layer, are scaled by sqrt(width) on the way in.
+            w = w / v.shape[-1] ** 0.5 if "embed" not in k else w * 0.3
+        elif "layer_scalar" in k:
+            w = 0.5 + 0.5 * torch.rand(v.shape, generator=g)
+        else:
+            w = 1 + 0.3 * w
+        sd["model.language_model." + k[len("model.") :]] = w.to(torch.bfloat16)
+    missing, unexpected = model.load_state_dict(fp8_reference(sd), strict=False)
+    assert not unexpected and all("rotary" in k for k in missing), (missing, unexpected)
+    tokens = torch.randint(0, cfg.vocab_size, (17,), generator=g).tolist()
+    gen, logits = greedy(model, tokens, 12)
+
+    d = os.path.join(REPO, "models/gemma4/testdata/tiny")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "config.json"), "w") as f:
+        json.dump({"model_type": "gemma4_unified", "text_config": TINY}, f, indent=1)
+        f.write("\n")
+    write_tensors(os.path.join(d, "model.safetensors"), sd)
+    write_tensors(
+        os.path.join(d, "golden.safetensors"),
+        {"tokens": torch.tensor(tokens, dtype=torch.int32), "generated": gen, "logits": logits},
+    )
+
+
+# LAYERS_TEXT is the model's README, which is long enough, and real text.
+LAYERS_PROMPT, LAYERS_EXTRA, LAYERS = 1500, 3, 6
+
+
+def cmd_layers(args):
+    from safetensors import safe_open
+    from transformers import AutoTokenizer
+    from transformers.models.gemma4_unified.configuration_gemma4_unified import Gemma4UnifiedTextConfig
+    from transformers.models.gemma4_unified.modeling_gemma4_unified import Gemma4UnifiedForCausalLM
+
+    d = model_dir()
+    with open(os.path.join(d, "config.json")) as f:
+        text = json.load(f)["text_config"]
+    text["num_hidden_layers"] = LAYERS
+    text["layer_types"] = text["layer_types"][:LAYERS]
+    for k in ("model_type", "vocab_size_per_layer_input", "hidden_size_per_layer_input", "enable_moe_block",
+              "num_experts", "top_k_experts", "moe_intermediate_size"):
+        text.pop(k, None)
+    cfg = Gemma4UnifiedTextConfig(**text)
+    cfg.tie_word_embeddings = False
+    cfg._attn_implementation = "eager"
+    model = Gemma4UnifiedForCausalLM(cfg).float().eval()
+
+    p = "model.language_model."
+    sd = {}
+    with safe_open(os.path.join(d, "model.safetensors"), "pt") as f:
+        for k in f.keys():
+            if not k.startswith(p):
+                continue
+            rest = k[len(p) :]
+            if rest.startswith("layers.") and int(rest.split(".")[1]) >= LAYERS:
+                continue
+            sd[k] = f.get_tensor(k)
+    missing, unexpected = model.load_state_dict(fp8_reference(sd), strict=False)
+    assert not unexpected and all("rotary" in k for k in missing), (missing, unexpected)
+    del sd
+
+    tok = AutoTokenizer.from_pretrained(d)
+    with open(os.path.join(d, "README.md")) as f:
+        ids = [2] + tok(f.read(), add_special_tokens=False)["input_ids"]
+    n = LAYERS_PROMPT + LAYERS_EXTRA
+    assert len(ids) >= n, len(ids)
+    ids = ids[:n]
+    with torch.no_grad():
+        logits = model(torch.tensor([ids]), use_cache=False, logits_to_keep=LAYERS_EXTRA + 1).logits[0].float()
+    write_tensors(
+        os.path.join(GOLDEN, "gemma4_layers.safetensors"),
+        {"tokens": torch.tensor(ids, dtype=torch.int32), "logits": logits},
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("tokens").set_defaults(fn=cmd_tokens)
+    sub.add_parser("tiny").set_defaults(fn=cmd_tiny)
+    sub.add_parser("layers").set_defaults(fn=cmd_layers)
     args = p.parse_args()
     args.fn(args)
 

@@ -1,0 +1,245 @@
+package gemma4
+
+import (
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/toolbox/array"
+)
+
+// testdata/tiny is a model with random weights, and greedy generation from
+// it by HF transformers.  It's written by python/gen_gemma4_golden.py tiny.
+const tiny = "testdata/tiny"
+
+// compareLogits checks one step's logits against the reference, relative to
+// their largest magnitude.
+func compareLogits(t *testing.T, name string, got, want []float32, rtol float64) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: %d logits, want %d", name, len(got), len(want))
+	}
+	var maxErr, maxAbs float64
+	for i := range want {
+		maxErr = max(maxErr, math.Abs(float64(got[i]-want[i])))
+		maxAbs = max(maxAbs, math.Abs(float64(want[i])))
+	}
+	if maxErr > rtol*maxAbs || math.IsNaN(maxErr) {
+		t.Errorf("%s: max |err| %.3g, max |logit| %.3g", name, maxErr, maxAbs)
+	}
+}
+
+// rows splits a (steps, vocab) reference into steps.
+func rows(t *testing.T, f *array.SafeTensorsFile, name string) [][]float32 {
+	t.Helper()
+	a, err := f.ReadAF32(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out [][]float32
+	for i := range a.Shape[0] {
+		out = append(out, a.V[i*a.Shape[1]:(i+1)*a.Shape[1]])
+	}
+	return out
+}
+
+func argmax(xs []float32) int {
+	best := 0
+	for i, x := range xs {
+		if x > xs[best] {
+			best = i
+		}
+	}
+	return best
+}
+
+func TestTinyConfig(t *testing.T) {
+	cfg, err := LoadConfig(tiny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Config{
+		VocabSize: 96, Width: 32, FF: 48, Heads: 4, Eps: 1e-6,
+		Global:  []bool{false, false, true, false, true},
+		Window:  6,
+		Sliding: Attention{KVHeads: 2, HeadDim: 8, Theta: 1e4, Rotated: 4},
+		Full:    Attention{KVHeads: 1, HeadDim: 16, Theta: 1e6, Rotated: 4},
+		KEqV:    true, Softcap: 30,
+	}
+	if fmt.Sprint(cfg) != fmt.Sprint(want) {
+		t.Errorf("LoadConfig = %+v\nwant %+v", cfg, want)
+	}
+}
+
+// TestTinyMatchesHF checks greedy generation, a token at a time after the
+// prompt, against HF's.  The prompt is longer than the sliding window.
+func TestTinyMatchesHF(t *testing.T) {
+	ref := golden.Open(t, tiny+"/golden.safetensors")
+	tokens, _ := golden.Ints(t, ref, "tokens")
+	gen, _ := golden.Ints(t, ref, "generated")
+	want := rows(t, ref, "logits")
+	for name, acc := range golden.Accelerators(t) {
+		t.Run(name, func(t *testing.T) {
+			m, err := Load(acc, tiny, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			next := tokens
+			for i, w := range want {
+				logits, err := m.Append(next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				compareLogits(t, fmt.Sprintf("step %d", i), logits, w, 1e-5)
+				if got := argmax(logits); got != gen[i] {
+					t.Errorf("step %d: greedy token %d, HF %d", i, got, gen[i])
+				}
+				next = gen[i : i+1]
+			}
+			if got, want := m.Len(), len(tokens)+len(gen)-1; got != want {
+				t.Errorf("Len() = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+// TestCacheMatchesRecomputing checks that appending tokens in pieces gives
+// what appending them all at once does.  With chunks of 4 tokens and a
+// window of 6, the sliding caches hold 10 positions, so they shift every 4
+// tokens, and going back more than a few tokens replays some.
+func TestCacheMatchesRecomputing(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	tokens := make([]int, 600)
+	for i := range tokens {
+		tokens[i] = r.IntN(96)
+	}
+	// The pieces: a prompt, then tokens one at a time past the first
+	// global cache size (256), then a long piece past the second (512),
+	// then one more.
+	pieces := [][2]int{{0, 23}}
+	for i := 23; i < 270; i++ {
+		pieces = append(pieces, [2]int{i, i + 1})
+	}
+	pieces = append(pieces, [2]int{270, 599}, [2]int{599, 600})
+	for name, acc := range golden.Accelerators(t) {
+		t.Run(name, func(t *testing.T) {
+			opts := Options{MaxContext: 610}
+			m, err := Load(acc, tiny, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			m.chunk = 4
+			whole, err := Load(acc, tiny, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer whole.Close()
+			recompute := func(tokens []int) []float32 {
+				t.Helper()
+				whole.Truncate(0)
+				want, err := whole.Append(tokens)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return want
+			}
+			for _, p := range pieces {
+				got, err := m.Append(tokens[p[0]:p[1]])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if p[1]%25 != 0 && p[1] < 590 && p[1] > 30 {
+					continue
+				}
+				compareLogits(t, fmt.Sprintf("after %d tokens", p[1]), got, recompute(tokens[:p[1]]), 1e-5)
+			}
+			if _, err := m.Append(tokens[:11]); err == nil {
+				t.Error("Append past MaxContext succeeded")
+			}
+
+			// Going back, by less and more than the sliding caches hold,
+			// and continuing differently, a few tokens at once and one at
+			// a time.  Going back more than about a chunk runs the whole
+			// context again, which is kept short to keep the test quick.
+			m.Truncate(60)
+			if _, err := m.Append(tokens[60:62]); err != nil {
+				t.Fatal(err)
+			}
+			for _, back := range []int{2, 5, 9, 30, 62} {
+				for _, n := range []int{1, 7} {
+					keep := m.Len() - back
+					m.Truncate(keep)
+					var got []float32
+					for i := 0; i < 7; i += n {
+						if got, err = m.Append(tokens[20+i : 20+i+n]); err != nil {
+							t.Fatal(err)
+						}
+					}
+					want := recompute(slices.Concat(tokens[:keep], tokens[20:27]))
+					compareLogits(t, fmt.Sprintf("back %d, %d at a time", back, n), got, want, 1e-5)
+					m.Truncate(m.Len() - 7)
+					if _, err := m.Append(tokens[keep : keep+back]); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestAppendErrors(t *testing.T) {
+	acc := golden.Accelerators(t)["simd"]
+	m, err := Load(acc, tiny, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tokens := range [][]int{nil, {96}, {-1}} {
+		if _, err := m.Append(tokens); err == nil {
+			t.Errorf("Append(%v) succeeded", tokens)
+		}
+	}
+	m.Close()
+	if _, err := m.Append([]int{1}); err == nil {
+		t.Error("Append after Close succeeded")
+	}
+}
+
+// TestLayersMatchHF checks the first 6 layers of the real model (5 sliding,
+// 1 global), with the output layer, against HF's, after a prompt longer than
+// the window and the sliding caches, and then a token at a time.  The
+// reference is written by python/gen_gemma4_golden.py layers.
+func TestLayersMatchHF(t *testing.T) {
+	dir, err := DefaultDir()
+	if err != nil {
+		t.Skip(err)
+	}
+	ref := golden.OpenGolden(t, "gemma4_layers.safetensors", "layers")
+	tokens, _ := golden.Ints(t, ref, "tokens")
+	want := rows(t, ref, "logits")
+	acc := golden.Accelerators(t)["wgpu"]
+	if acc == nil {
+		t.Skip("no GPU")
+	}
+	m, err := Load(acc, dir, Options{Layers: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	prompt := len(tokens) - len(want) + 1
+	next := tokens[:prompt]
+	for i, w := range want {
+		got, err := m.Append(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compareLogits(t, fmt.Sprintf("after %d tokens", prompt+i), got, w, 1e-4)
+		if i+1 < len(want) {
+			next = tokens[prompt+i : prompt+i+1]
+		}
+	}
+}
