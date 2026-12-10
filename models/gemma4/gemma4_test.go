@@ -192,6 +192,38 @@ func TestCacheMatchesRecomputing(t *testing.T) {
 	}
 }
 
+// TestReplays checks that the context is run again only after going back
+// further than the sliding caches hold.
+func TestReplays(t *testing.T) {
+	m, err := Load(golden.Accelerators(t)["simd"], tiny, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	m.chunk = 4 // sliding caches of 10
+	step := func(tokens []int, ran int) {
+		t.Helper()
+		before := m.ran
+		if _, err := m.Append(tokens); err != nil {
+			t.Fatal(err)
+		}
+		if got := m.ran - before; got != ran {
+			t.Errorf("appending %d tokens at %d ran %d, want %d", len(tokens), m.Len()-len(tokens), got, ran)
+		}
+	}
+	step(make([]int, 3), 3)
+	m.Truncate(1) // within the first window, before anything is dropped
+	step([]int{1, 2}, 2)
+	for range 20 {
+		step([]int{1}, 1)
+	}
+	step(make([]int, 9), 9)
+	m.Truncate(m.Len() - 2)
+	step([]int{1, 2}, 2)
+	m.Truncate(m.Len() - 9)
+	step([]int{1}, m.Len()+1) // the whole context, with the new token
+}
+
 func TestAppendErrors(t *testing.T) {
 	acc := golden.Accelerators(t)["simd"]
 	m, err := Load(acc, tiny, Options{})

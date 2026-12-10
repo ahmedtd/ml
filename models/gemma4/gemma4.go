@@ -100,7 +100,9 @@ type Model struct {
 	cache *kvCache // nil until the first Append
 	// tokens are the context.
 	tokens []int
-	pos    int // tokens in the context
+	// ran counts the tokens run through the model, for tests.
+	ran int
+	pos int // tokens in the context
 	// written is how many positions of the global caches may hold keys
 	// and values: at least pos, and more after Truncate.  Those after it
 	// are zero, as are the sliding caches' slots after written-base.
@@ -649,7 +651,7 @@ func (m *Model) check(tokens []int) error {
 // depend on the window before it in every layer below, so on all of the
 // tokens before it.
 func (m *Model) rewind() error {
-	if m.cache == nil || m.pos-(m.Config.Window-1) >= m.base {
+	if m.cache == nil || max(0, m.pos-(m.Config.Window-1)) >= m.base {
 		return nil
 	}
 	for i, l := range m.layers {
@@ -698,6 +700,7 @@ func (m *Model) append(tokens []int) ([]float32, error) {
 	}
 	m.pos += n
 	m.written = m.pos
+	m.ran += n
 	m.tokens = append(m.tokens, tokens...)
 	logits := array.MakeAF32(g.logits.Shape...)
 	if err := g.logits.Get(logits); err != nil {
