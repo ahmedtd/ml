@@ -2,6 +2,7 @@ package autograd
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"slices"
@@ -778,14 +779,26 @@ func Infer(acc toolbox.Accelerator, roots []*Value) error {
 // Inferrer runs Infer repeatedly, keeping its pool of recycled tensors
 // between calls, so that evaluating the same graph (or graphs with the same
 // shapes) again allocates nothing.  Close frees the pool.
+//
+// When a graph runs again, each node gets the tensor it had the last time
+// if that's free, so that the graph uses the same tensors in the same places
+// at every run, as an accelerator that caches its setup for each
+// combination of tensors (like wgpuops) needs to run it quickly.  Taking
+// whichever pooled tensor came first would shuffle them from run to run.
 type Inferrer struct {
 	acc  toolbox.Accelerator
 	pool map[int][]toolbox.Tensor // by size
+	// slot numbers the tensors that Infer allocated, so that they can be
+	// recognized after a reshape, which makes a new Tensor.
+	slot     map[toolbox.Tensor]int
+	nextSlot int
+	// last is the slot of the tensor that each node had the last time.
+	last map[*Value]int
 }
 
 // NewInferrer makes an Inferrer for acc.
 func NewInferrer(acc toolbox.Accelerator) *Inferrer {
-	return &Inferrer{acc: acc, pool: map[int][]toolbox.Tensor{}}
+	return &Inferrer{acc: acc, pool: map[int][]toolbox.Tensor{}, slot: map[toolbox.Tensor]int{}, last: map[*Value]int{}}
 }
 
 // Close frees the pooled tensors.
@@ -796,6 +809,32 @@ func (in *Inferrer) Close() {
 		}
 	}
 	clear(in.pool)
+	clear(in.slot)
+	clear(in.last)
+}
+
+// reshaped records that t is now old, reshaped.
+func (in *Inferrer) reshaped(old, t toolbox.Tensor) {
+	if s, ok := in.slot[old]; ok {
+		delete(in.slot, old)
+		in.slot[t] = s
+	}
+}
+
+// take removes a tensor from ts for node v: the one it had last time if
+// it's there, or else the last.
+func (in *Inferrer) take(ts []toolbox.Tensor, v *Value) (toolbox.Tensor, []toolbox.Tensor) {
+	i := len(ts) - 1
+	if s, ok := in.last[v]; ok {
+		for j, t := range ts {
+			if in.slot[t] == s {
+				i = j
+				break
+			}
+		}
+	}
+	t := ts[i]
+	return t, slices.Delete(ts, i, i+1)
 }
 
 // Infer is Infer(acc, roots), taking intermediate tensors from the pool and
@@ -837,6 +876,14 @@ func (in *Inferrer) Infer(roots []*Value) error {
 			demand[key(cur.Shape)]++
 		}
 	}
+	// Forget the nodes of graphs that have gone, if there are many.
+	if len(in.last) > 4*len(order) {
+		inGraph := map[*Value]bool{}
+		for _, v := range order {
+			inGraph[v] = true
+		}
+		maps.DeleteFunc(in.last, func(v *Value, _ int) bool { return !inGraph[v] })
+	}
 	var idle []toolbox.Tensor
 	for k, ts := range pool {
 		if demand[k] == 0 {
@@ -860,6 +907,7 @@ func (in *Inferrer) Infer(roots []*Value) error {
 			if err != nil {
 				return err
 			}
+			in.reshaped(inp.Y, y)
 			demand[key(cur.Shape)]--
 			inp.acc, inp.Y = nil, nil
 			pending[inp], recycled[inp] = 0, false
@@ -871,16 +919,19 @@ func (in *Inferrer) Infer(roots []*Value) error {
 			k := key(cur.Shape)
 			demand[k]--
 			if ts := pool[k]; len(ts) > 0 {
-				y, pool[k] = ts[len(ts)-1], ts[:len(ts)-1]
+				y, pool[k] = in.take(ts, cur)
 				if !slices.Equal(y.Shape(), cur.Shape) {
+					old := y
 					var err error
 					if y, err = acc.Reshape(y, cur.Shape...); err != nil {
 						return err
 					}
+					in.reshaped(old, y)
 				}
 			} else {
 				for _, t := range idle {
 					acc.Free(t)
+					delete(in.slot, t)
 				}
 				idle = nil
 			}
@@ -889,8 +940,16 @@ func (in *Inferrer) Infer(roots []*Value) error {
 		if err := allocateValue(acc, cur, y); err != nil {
 			if y != nil {
 				acc.Free(y)
+				delete(in.slot, y)
 			}
 			return err
+		}
+		if recycled[cur] {
+			if _, ok := in.slot[cur.Y]; !ok {
+				in.slot[cur.Y] = in.nextSlot
+				in.nextSlot++
+			}
+			in.last[cur] = in.slot[cur.Y]
 		}
 		if err := evaluate(acc, cur); err != nil {
 			return err
