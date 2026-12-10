@@ -12,6 +12,14 @@ uses), with or without thinking. Greedy generation matches HF transformers
 token for token, with logits within 5e-6 of the largest. It writes about 54
 tokens a second.
 
+`cmd/gemma-chat` chats with Gemma 4 12B (`google/gemma-4-12B-it`, from the
+Hugging Face cache), with or without thinking. Its BF16 matrices are stored in
+F8_E4M3 with a scale per row, so that it fits in 16 GB. Against HF
+transformers given the same rounded weights, the first 6 layers agree to 3e-5,
+and the whole model (HF in bf16) to about 2% of the largest logit, with the
+same greedy tokens. It writes about 28 tokens a second, and reads prompts at
+about 107.
+
 This file lists only what's left. The plan, design notes, measurements and
 session log are in its history: `git show a3b366f:flux-implementation-tracker.md`.
 
@@ -35,8 +43,39 @@ session log are in its history: `git show a3b366f:flux-implementation-tracker.md
   tokens; Qwen3-4B supports 32K.
 - Not implemented: tool calls, stop strings, repetition penalties, and other
   Qwen3 sizes (only the config is missing for the dense ones).
-- **Next:** Gemma 4 (E2B or E4B), which needs its tokenizer, sliding-window
-  attention, shared keys and values across layers, and per-layer embeddings.
+
+## Gaps in Gemma 4 support
+
+- **Speed.** A token takes 34 to 37 ms (`BenchmarkDecode`, up to 3800 tokens of
+  context); reading the 12 GB of weights takes about 13 ms. As for Qwen, most
+  of the rest is recording about 2000 dispatches. Each matrix's row scale is a
+  separate multiply (336 dispatches a token), which the fp8 kernels could
+  apply themselves. Prompts run at about 107 tokens a second, limited by the
+  tiled fp8 Dense kernel.
+- **Short prompts have about 0.7 s of overhead**: each multi-token append
+  builds a new graph, and allocates and frees all its tensors (each `Free`
+  waits for the GPU).
+- **Going back in the context can re-run all of it.** The sliding layers keep
+  the window plus up to 256 positions, so `Truncate` to further back than that
+  runs the whole context again (correctly, at prompt speed). `gemma-chat`
+  truncates to the start of every reply, as the chat template drops reasoning
+  and the empty thought from history, so a reply of more than about 256
+  tokens re-runs the chat. Fix: keep the sliding caches' dropped chunks on the
+  host while a truncation point is in their window, and restore them.
+- **GPU memory is tight**: the 12B model takes about 12.4 GB with its caches,
+  plus about 0.4 GB working memory, which fails if other programs hold more
+  than about 2.5 GB. The key/value caches are fp32.
+- Loading takes 22 to 28 s, mostly converting to fp8 on the CPU
+  (`F32ToF8E4M3` uses `math.Frexp`; bit manipulation would be much faster).
+  Caching the converted weights on disk would avoid it.
+- Not implemented: images, audio and video (the vision and audio towers are
+  in the checkpoint), tool calls, and the other Gemma 4 models: E2B and E4B
+  (per-layer embeddings, keys and values shared across layers), 26B-A4B
+  (mixture of experts). The 31B dense model might work as is, but its fp8
+  weights wouldn't fit in 16 GB.
+- **Ollama/llama.cpp GGUF files** (Q4_K and friends) aren't supported; they'd
+  need a GGUF reader and dequantizing kernels, and would make the 12B model
+  about 7.4 GB.
 
 ## wgpu changes to upstream
 
@@ -123,8 +162,10 @@ go test -p 1 -timeout 60m ./...
 
 They also need reference outputs in `testdata/golden` (gitignored), written by
 `python/gen_text_encoder_golden.py`, `python/gen_flux_golden.py`,
-`python/gen_zimage_golden.py` and `python/gen_qwen3_golden.py chat`. Run those
-with `~/project/ComfyUI/venv/bin/python -I`.
+`python/gen_zimage_golden.py`, `python/gen_qwen3_golden.py chat` and
+`python/gen_gemma4_golden.py layers` and `chat`. Run those with
+`~/project/ComfyUI/venv/bin/python -I`. The Gemma 4 tests find the model in
+the Hugging Face cache, or `$ML_GEMMA4_DIR`; `chat` needs about 30 GB of RAM.
 
 - **To do:** one command that fetches or generates everything the tests need, so
   that they don't depend on a local ComfyUI install.
