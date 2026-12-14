@@ -40,9 +40,9 @@ type Options struct {
 	MaxContext int
 }
 
-// layer is one layer's weights.  The linear weights are F8_E4M3 in
-// PyTorch's (out, in) layout, with no biases, and each has a scale per
-// output feature: see linear.
+// layer is one layer's weights.  The linear weights are F8_E4M3, or a GGUF
+// file's block-quantized format, in PyTorch's (out, in) layout, with no
+// biases, and each has a scale per output feature: see linear.
 type layer struct {
 	global                                  bool
 	inNorm, postAttnNorm, preFF, postFFNorm *autograd.Value // (Width)
@@ -52,7 +52,8 @@ type layer struct {
 	scalar                                  *autograd.Value // (Width), all the layer's scalar
 }
 
-// matrix is a weight w (out, in) in F8_E4M3 and its row scales (out).
+// matrix is a weight w (out, in) in F8_E4M3, or block-quantized, and its row
+// scales (out).
 type matrix struct{ w, scale *autograd.Value }
 
 func (m matrix) values() []*autograd.Value {
@@ -144,10 +145,12 @@ func Load(acc toolbox.Accelerator, dir string, opts Options) (*Model, error) {
 
 // LoadGGUF reads a Gemma 4 model from a GGUF file, as llama.cpp converts
 // them and Ollama stores them, and uploads its weights to acc.  The weights
-// may be quantized (F32, F16, BF16, Q8_0, Q4_K and Q6_K are supported): they're
-// dequantized, rounded to BF16 and converted to F8_E4M3 as Load's are, so
-// the model is no more accurate than the GGUF's quantization allows, and a
-// little less.
+// may be quantized (F32, F16, BF16, Q8_0, Q4_K and Q6_K are supported).
+// Matrices in Q8_0, Q4_K and Q6_K stay so on the accelerator, which decodes
+// them as it reads them.  The rest are dequantized, rounded to BF16 and
+// converted to F8_E4M3 as Load's are, as are the global layers' output
+// projections, whose columns are reordered (see load), which would split
+// their blocks.
 func LoadGGUF(acc toolbox.Accelerator, path string, opts Options) (*Model, error) {
 	f, err := gguf.Open(path)
 	if err != nil {
@@ -317,6 +320,11 @@ func (l *loader) matrix(name string, out, in int, rows, cols []int, scale float3
 	if !l.check(name, out, in) {
 		return matrix{}
 	}
+	if cols == nil {
+		if m, ok := l.quantized(name, out, in, rows, scale); ok {
+			return m
+		}
+	}
 	if rows == nil && cols == nil {
 		return l.chunked(name, out, in, scale)
 	}
@@ -348,6 +356,30 @@ func (l *loader) matrix(name string, out, in int, rows, cols []int, scale float3
 		w:     autograd.Concrete8(q, out, in),
 		scale: autograd.Concrete(&array.AF32{Shape: []int{out}, V: s}),
 	}
+}
+
+// quantized is matrix for a matrix that the weights hold in a block-quantized
+// format, which it keeps, reordering only its rows, whose blocks are whole.
+// Its scales are all scale.  It returns false if the matrix isn't
+// block-quantized.
+func (l *loader) quantized(name string, out, in int, rows []int, scale float32) (matrix, bool) {
+	dtype, b, ok := l.w.quantized(name)
+	if !ok {
+		return matrix{}, false
+	}
+	if rows != nil {
+		perm := make([]byte, len(b))
+		n := len(b) / out
+		for i, r := range rows {
+			copy(perm[i*n:(i+1)*n], b[r*n:(r+1)*n])
+		}
+		b = perm
+	}
+	s := array.MakeAF32(out)
+	for i := range s.V {
+		s.V[i] = scale
+	}
+	return matrix{w: autograd.ConcreteQuant(dtype, b, out, in), scale: autograd.Concrete(s)}, true
 }
 
 // chunked is matrix for a matrix whose rows and columns stay in order,

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/toolbox"
 )
 
 // BenchmarkDecode times a step of generation, a token after a context of
@@ -17,14 +18,26 @@ func BenchmarkDecode(b *testing.B) {
 	if err != nil {
 		b.Skip(err)
 	}
+	benchmarkDecode(b, func(acc toolbox.Accelerator) (*Model, error) { return Load(acc, dir, Options{}) })
+}
+
+// BenchmarkDecodeGGUF is BenchmarkDecode for the GGUF file of ggufPath.
+func BenchmarkDecodeGGUF(b *testing.B) {
+	path := ggufPath(b)
+	benchmarkDecode(b, func(acc toolbox.Accelerator) (*Model, error) { return LoadGGUF(acc, path, Options{}) })
+}
+
+func benchmarkDecode(b *testing.B, load func(toolbox.Accelerator) (*Model, error)) {
 	acc, ok := golden.Accelerators(b)["wgpu"]
 	if !ok {
 		b.Skip("no GPU")
 	}
-	m, err := Load(acc, dir, Options{})
+	start := time.Now()
+	m, err := load(acc)
 	if err != nil {
 		b.Fatal(err)
 	}
+	b.Logf("loaded in %v", time.Since(start))
 	defer m.Close()
 	r := rand.New(rand.NewPCG(1, 2))
 	tokens := func(n int) []int {

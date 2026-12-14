@@ -6,6 +6,7 @@ import (
 
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/gguf"
+	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
 // weights are a checkpoint's tensors, by their names in HF's checkpoints.
@@ -20,6 +21,11 @@ type weights interface {
 	rows(name string, i, n int) ([]uint16, error)
 	// row reads row i of a matrix into dst.
 	row(name string, i int, dst []float32) error
+	// quantized returns a matrix's blocks, if it's stored in a
+	// block-quantized format that accelerators accept (see
+	// tensor.DType.IsQuant).  The result is the checkpoint's memory, which
+	// mustn't be changed.
+	quantized(name string) (tensor.DType, []byte, bool)
 	close() error
 }
 
@@ -63,10 +69,13 @@ func (s safetensors) row(name string, i int, dst []float32) error {
 	return nil
 }
 
+func (s safetensors) quantized(string) (tensor.DType, []byte, bool) { return 0, nil, false }
+
 func (s safetensors) close() error { return s.c.Close() }
 
 // ggufWeights are weights from a GGUF file, as llama.cpp converts Gemma 4,
-// which are dequantized as they're read.  The tensors are the same as HF's,
+// which are dequantized as they're read, but for the matrices that can stay
+// quantized (see quantized).  The tensors are the same as HF's,
 // renamed: there's no offset in the norms, or reordering of rows.
 type ggufWeights struct{ f *gguf.File }
 
@@ -143,6 +152,18 @@ func (g ggufWeights) rows(name string, i, n int) ([]uint16, error) {
 
 func (g ggufWeights) row(name string, i int, dst []float32) error {
 	return g.f.Rows(ggufName(name), i, 1, dst)
+}
+
+// ggufTypes are the GGUF types that accelerators accept, as their dtypes.
+var ggufTypes = map[gguf.Type]tensor.DType{gguf.Q8_0: tensor.Q8_0, gguf.Q4_K: tensor.Q4_K, gguf.Q6_K: tensor.Q6_K}
+
+func (g ggufWeights) quantized(name string) (tensor.DType, []byte, bool) {
+	b, info, err := g.f.Raw(ggufName(name))
+	dtype, ok := ggufTypes[info.Type]
+	if err != nil || !ok {
+		return 0, nil, false
+	}
+	return dtype, b, true
 }
 
 func (g ggufWeights) close() error { return g.f.Close() }

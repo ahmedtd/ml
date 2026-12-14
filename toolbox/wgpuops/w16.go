@@ -182,6 +182,7 @@ func u16Bytes(s []uint16) []byte {
 // operand.
 type weightKernels struct {
 	f32, f16, bf16, f8 *kernel
+	quant              quantKernels
 }
 
 // weightBuffer returns the buffer of a weight operand that may be 16-bit
@@ -198,6 +199,13 @@ func (acc *Accelerator) weightBuffer(name string, t tensor.Tensor, ks weightKern
 		return b, ks.bf16, nil
 	case tensor.F8E4M3:
 		return b, ks.f8, nil
+	}
+	if t.DType().IsQuant() {
+		k := ks.quant[t.DType()]
+		if k == nil {
+			return nil, nil, fmt.Errorf("%s is %v, which isn't supported here", name, t.DType())
+		}
+		return b, k, nil
 	}
 	return b, ks.f32, nil
 }

@@ -103,15 +103,19 @@ func (acc *Accelerator) gemv(w tensor.Tensor, x, b, y *buffer, batchSize, inputS
 	if batchSize*outputSize == 0 {
 		return nil
 	}
-	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.gemvF32, acc.gemvF16, acc.gemvBF16, acc.gemvF8})
+	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.gemvF32, acc.gemvF16, acc.gemvBF16, acc.gemvF8, acc.gemvQ})
 	if err != nil {
 		return err
 	}
-	g, err := acc.tiledGrid("gemv", ceilDiv(outputSize, gemvRowsPerWorkgroup), 1)
+	rows := gemvRowsPerWorkgroup
+	if w.DType().IsQuant() {
+		rows = gemvQuantRowsPerWorkgroup
+	}
+	g, err := acc.tiledGrid("gemv", ceilDiv(outputSize, rows), 1)
 	if err != nil {
 		// Too many workgroups for one dimension: use two.
 		maxWG := int(acc.limits.MaxComputeWorkgroupsPerDimension)
-		n := ceilDiv(outputSize, gemvRowsPerWorkgroup)
+		n := ceilDiv(outputSize, rows)
 		g = grid{uint32(maxWG), uint32(ceilDiv(n, maxWG)), 1}
 	}
 	return acc.run(k, g, []*buffer{x, wb, b, y},

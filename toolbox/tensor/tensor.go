@@ -41,10 +41,53 @@ const (
 	// F8_E4M3): magnitudes up to 448, no infinities, and NaN only as
 	// 0x7f and 0xff.  It is a storage format like F16.
 	F8E4M3
+
+	// Q8_0, Q4_K and Q6_K are GGML's block-quantized formats, as stored in
+	// GGUF files: each block of a row's values (see Block) is stored as
+	// small integers and the scales that multiply them, taking 8.5, 4.5 and
+	// 6.5625 bits a value.  They're storage formats like F16, for tensors
+	// whose last dimension is a whole number of blocks.
+	Q8_0
+	Q4_K
+	Q6_K
 )
 
 // Is16 reports whether d is one of the 16-bit storage formats, F16 and BF16.
 func (d DType) Is16() bool { return d == F16 || d == BF16 }
+
+// IsQuant reports whether d is one of the block-quantized formats.
+func (d DType) IsQuant() bool { return d == Q8_0 || d == Q4_K || d == Q6_K }
+
+// Block returns the number of values in a block of a block-quantized
+// format, and the block's size in bytes.  It returns zeros for other
+// formats.
+func (d DType) Block() (values, bytes int) {
+	switch d {
+	case Q8_0:
+		return 32, 34
+	case Q4_K:
+		return 256, 144
+	case Q6_K:
+		return 256, 210
+	}
+	return 0, 0
+}
+
+// QuantBytes checks that shape can be stored in the block-quantized format
+// d, and returns the number of bytes it takes.
+func (d DType) QuantBytes(shape []int) (int, error) {
+	values, bytes := d.Block()
+	if values == 0 {
+		return 0, fmt.Errorf("%v isn't a block-quantized format", d)
+	}
+	if err := CheckValidShape(shape); err != nil {
+		return 0, err
+	}
+	if len(shape) == 0 || shape[len(shape)-1]%values != 0 {
+		return 0, fmt.Errorf("shape %v can't be stored in %v, whose blocks are %d values of the last dimension", shape, d, values)
+	}
+	return Size(shape) / values * bytes, nil
+}
 
 func (d DType) String() string {
 	switch d {
@@ -56,6 +99,12 @@ func (d DType) String() string {
 		return "BF16"
 	case F8E4M3:
 		return "F8_E4M3"
+	case Q8_0:
+		return "Q8_0"
+	case Q4_K:
+		return "Q4_K"
+	case Q6_K:
+		return "Q6_K"
 	}
 	return fmt.Sprintf("DType(%d)", int(d))
 }

@@ -48,20 +48,26 @@ type Accelerator struct {
 	queue    *wgpu.Queue
 	limits   gputypes.Limits
 
-	dense            *kernel
-	denseF16         *kernel
-	djdxF16          *kernel
-	embeddingF16     *kernel
-	denseBF16        *kernel
-	djdxBF16         *kernel
-	embeddingBF16    *kernel
-	denseF8          *kernel
-	djdxF8           *kernel
-	embeddingF8      *kernel
-	gemvF32          *kernel
-	gemvF16          *kernel
-	gemvBF16         *kernel
-	gemvF8           *kernel
+	dense         *kernel
+	denseF16      *kernel
+	djdxF16       *kernel
+	embeddingF16  *kernel
+	denseBF16     *kernel
+	djdxBF16      *kernel
+	embeddingBF16 *kernel
+	denseF8       *kernel
+	djdxF8        *kernel
+	embeddingF8   *kernel
+	gemvF32       *kernel
+	gemvF16       *kernel
+	gemvBF16      *kernel
+	gemvF8        *kernel
+	// The variants for block-quantized w, by format.
+	denseQ, djdxQ, embeddingQ, gemvQ quantKernels
+	// toBF16Q convert block-quantized tensors to BF16, into dequant, or
+	// the cooperative matrix kernels' operands.
+	toBF16Q          quantKernels
+	dequant          *buffer
 	djdw             *kernel
 	djdx             *kernel
 	colSumAccumulate *kernel
@@ -283,6 +289,25 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 			return nil, err
 		}
 	}
+	for _, k := range []struct {
+		dst      *quantKernels
+		label    string
+		wgsl     string
+		reads    []string
+		bindings []gputypes.BufferBindingType
+	}{
+		{&acc.denseQ, "dense", denseWGSL, []string{denseWRead}, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.djdxQ, "djdx", djdxWGSL, []string{djdxWRead}, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.embeddingQ, "embedding", embeddingWGSL, []string{embeddingWRead}, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.toBF16Q, "to-bf16", toBF16WGSL, []string{"j", "j + 1u"}, []gputypes.BufferBindingType{ro, rw, uni}},
+	} {
+		if *k.dst, err = acc.newQuantKernels(k.label, k.wgsl, k.reads, k.bindings...); err != nil {
+			return nil, err
+		}
+	}
+	if acc.gemvQ, err = acc.newGemvQuantKernels(ro, ro, ro, rw, uni); err != nil {
+		return nil, err
+	}
 	if coop {
 		if err := acc.newCoopKernels(); err != nil {
 			return nil, err
@@ -293,7 +318,13 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 }
 
 func (acc *Accelerator) kernels() []*kernel {
-	return append(acc.coop.all(),
+	var ks []*kernel
+	for _, q := range []quantKernels{acc.denseQ, acc.djdxQ, acc.embeddingQ, acc.gemvQ, acc.toBF16Q} {
+		for _, k := range q {
+			ks = append(ks, k)
+		}
+	}
+	return append(append(ks, acc.coop.all()...),
 		acc.dense, acc.djdw, acc.djdx, acc.colSumAccumulate, acc.colSumPartial,
 		acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx, acc.add, acc.addInto,
 		acc.relu, acc.reluBackprop, acc.crossEntropyGrad, acc.adam,
@@ -312,7 +343,7 @@ func (acc *Accelerator) kernels() []*kernel {
 // grown returns the buffers that grow as needed.  See grow.
 func (acc *Accelerator) grown() []**buffer {
 	o := &acc.coop.operands
-	return []**buffer{&o[0], &o[1], &o[2], &acc.scores, &acc.probs}
+	return []**buffer{&o[0], &o[1], &o[2], &acc.scores, &acc.probs, &acc.dequant}
 }
 
 // AdapterInfo describes the adapter the Accelerator is running on.
@@ -452,6 +483,11 @@ func (acc *Accelerator) Reshape(t tensor.Tensor, shape ...int) (tensor.Tensor, e
 	if tensor.Size(shape) != tensor.Size(gt.shape) {
 		return nil, fmt.Errorf("can't reshape %v to %v: they have different sizes", gt.shape, shape)
 	}
+	if gt.dtype.IsQuant() {
+		if _, err := gt.dtype.QuantBytes(shape); err != nil {
+			return nil, err
+		}
+	}
 	// Cached bind groups stay valid: their keys include the shape-derived
 	// parameters.
 	out := &gpuTensor{acc: acc, shape: slices.Clone(shape), dtype: gt.dtype, b: b}
@@ -492,6 +528,9 @@ func (acc *Accelerator) Download(dst *array.AF32, src tensor.Tensor) error {
 	}
 	if src.DType() == tensor.F8E4M3 {
 		return acc.download8(dst, s)
+	}
+	if src.DType().IsQuant() {
+		return acc.downloadQuant(dst, s, src.DType())
 	}
 	return acc.copyOut(dst.V, s)
 }

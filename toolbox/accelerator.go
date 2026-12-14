@@ -57,6 +57,12 @@ type Accelerator interface {
 	// of the memory.  It's accepted exactly where 16-bit tensors are.
 	Alloc8(shape ...int) (Tensor, error)
 
+	// AllocQuant allocates a zero-filled tensor in a block-quantized format,
+	// dtype tensor.Q8_0, Q4_K or Q6_K, whose last dimension must be a whole
+	// number of blocks (see tensor.DType.Block).  It's accepted exactly
+	// where 16-bit tensors are.
+	AllocQuant(dtype DType, shape ...int) (Tensor, error)
+
 	// Free releases t's memory.  t must not be used afterward.
 	Free(t Tensor)
 
@@ -74,13 +80,18 @@ type Accelerator interface {
 	// F8_E4M3 safetensors file.
 	Upload8(dst Tensor, src []uint8) error
 
+	// UploadQuant is Upload16 for a tensor from AllocQuant, with src its
+	// blocks as stored in a GGUF file.
+	UploadQuant(dst Tensor, src []byte) error
+
 	// Upload copies src from the host into dst, which must have the same
 	// shape.  src may be reused as soon as Upload returns.
 	Upload(dst Tensor, src *array.AF32) error
 
 	// Download copies src to the host, into dst, which must have the same
 	// shape.  It waits for all previously requested operations to finish.
-	// A 16-bit or 8-bit src is converted to float32 (exactly).
+	// A 16-bit, 8-bit or quantized src is converted to float32 (exactly,
+	// but for a quantized src's rounding of its scales' products).
 	Download(dst *array.AF32, src Tensor) error
 
 	// Zero sets every element of t to 0.
@@ -253,7 +264,7 @@ type Accelerator interface {
 	//   - b: (OutputSize)
 	//   - y: (BatchSize..., OutputSize), output
 	//
-	// w may be 16-bit (F16 or BF16) or 8-bit (F8E4M3).
+	// w may be 16-bit (F16 or BF16), 8-bit (F8E4M3) or quantized.
 	Dense(w, x, b, y Tensor) error
 
 	// BackpropDjdw adds the gradient of the loss with respect to a dense
@@ -291,7 +302,7 @@ type Accelerator interface {
 	//   - w: (OutputSize, InputSize), the layer weights
 	//   - djdx: (BatchSize..., InputSize), output
 	//
-	// w may be 16-bit or 8-bit, so that gradients can flow through frozen
+	// w may be 16-bit, 8-bit or quantized, so that gradients can flow through frozen
 	// weights to trainable values before them.
 	BackpropDjdx(djdy, w, djdx Tensor) error
 
@@ -348,7 +359,7 @@ type Accelerator interface {
 	//   - ids: any shape
 	//   - y: ids.Shape ++ (Dim), output
 	//
-	// w may be 16-bit (F16 or BF16) or 8-bit (F8E4M3).
+	// w may be 16-bit (F16 or BF16), 8-bit (F8E4M3) or quantized.
 	Embedding(w, ids, y Tensor) error
 
 	// EmbeddingBackpropDjdw adds the gradient of the loss with respect to an

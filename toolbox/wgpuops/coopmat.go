@@ -157,6 +157,9 @@ func (acc *Accelerator) newCoopKernels() error {
 			return err
 		}
 	}
+	// The block-quantized formats' are the accelerator's, which it has
+	// whether or not it has cooperative matrices.
+	acc.coop.toBF16.quant = acc.toBF16Q
 	return nil
 }
 

@@ -17,8 +17,8 @@ import (
 type Accelerator struct{}
 
 // cpuTensor is the tensor.Tensor implementation for Accelerator.  Exactly
-// one of a (for F32), h (for F16 and BF16) and q (for F8E4M3) is set, until the tensor is
-// freed.
+// one of a (for F32), h (for F16 and BF16) and q (for F8E4M3 and the
+// block-quantized formats, as their bytes) is set, until the tensor is freed.
 type cpuTensor struct {
 	shape []int
 	dtype tensor.DType
@@ -69,8 +69,22 @@ func weights(name string, t tensor.Tensor) (vals []float32, release func(), err 
 }
 
 // widen converts len(dst) of t's values, starting at element off, to
-// float32.  t must be 16-bit or 8-bit.
+// float32.  t must be 16-bit, 8-bit or quantized; if it's quantized, off and
+// len(dst) must be whole numbers of blocks.
 func (t *cpuTensor) widen(dst []float32, off int) {
+	if t.dtype.IsQuant() {
+		values, bytes := t.dtype.Block()
+		src := t.q[off/values*bytes : (off+len(dst))/values*bytes]
+		switch t.dtype {
+		case tensor.Q8_0:
+			array.DecodeQ8_0(dst, src)
+		case tensor.Q4_K:
+			array.DecodeQ4_K(dst, src)
+		case tensor.Q6_K:
+			array.DecodeQ6_K(dst, src)
+		}
+		return
+	}
 	switch t.dtype {
 	case tensor.F8E4M3:
 		array.F8E4M3ToF32(dst, t.q[off:off+len(dst)])
@@ -130,6 +144,14 @@ func (Accelerator) Alloc8(shape ...int) (tensor.Tensor, error) {
 	}, nil
 }
 
+func (Accelerator) AllocQuant(dtype tensor.DType, shape ...int) (tensor.Tensor, error) {
+	n, err := dtype.QuantBytes(shape)
+	if err != nil {
+		return nil, fmt.Errorf("AllocQuant: %w", err)
+	}
+	return &cpuTensor{shape: slices.Clone(shape), dtype: dtype, q: make([]uint8, n)}, nil
+}
+
 func (Accelerator) Free(t tensor.Tensor) {
 	if ct, ok := t.(*cpuTensor); ok {
 		ct.a, ct.h, ct.q = nil, nil, nil
@@ -146,6 +168,11 @@ func (Accelerator) Reshape(t tensor.Tensor, shape ...int) (tensor.Tensor, error)
 	}
 	if tensor.Size(shape) != tensor.Size(ct.shape) {
 		return nil, fmt.Errorf("can't reshape %v to %v: they have different sizes", ct.shape, shape)
+	}
+	if ct.dtype.IsQuant() {
+		if _, err := ct.dtype.QuantBytes(shape); err != nil {
+			return nil, err
+		}
 	}
 	out := &cpuTensor{shape: slices.Clone(shape), dtype: ct.dtype, h: ct.h, q: ct.q}
 	if ct.a != nil {
@@ -175,11 +202,26 @@ func (Accelerator) Upload8(dst tensor.Tensor, src []uint8) error {
 	if err != nil {
 		return err
 	}
-	if d.q == nil {
+	if d.dtype != tensor.F8E4M3 {
 		return fmt.Errorf("dst is %v, want an 8-bit format", d.dtype)
 	}
 	if len(src) != len(d.q) {
 		return fmt.Errorf("src has %d elements, but dst has shape %v", len(src), d.shape)
+	}
+	copy(d.q, src)
+	return nil
+}
+
+func (Accelerator) UploadQuant(dst tensor.Tensor, src []byte) error {
+	d, err := live("dst", dst)
+	if err != nil {
+		return err
+	}
+	if !d.dtype.IsQuant() {
+		return fmt.Errorf("dst is %v, want a block-quantized format", d.dtype)
+	}
+	if len(src) != len(d.q) {
+		return fmt.Errorf("src has %d bytes, but dst, %v %v, takes %d", len(src), d.dtype, d.shape, len(d.q))
 	}
 	copy(d.q, src)
 	return nil

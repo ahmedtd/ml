@@ -151,9 +151,20 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	if acc.useCoop(batchSize) {
 		return acc.denseCoop(w, x, bufs[1], bufs[2], batchSize, inputSize, outputSize)
 	}
-	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.dense, acc.denseF16, acc.denseBF16, acc.denseF8})
+	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.dense, acc.denseF16, acc.denseBF16, acc.denseF8, acc.denseQ})
 	if err != nil {
 		return err
+	}
+	if w.DType().IsQuant() && batchSize > tileSize {
+		// With more than one tile of rows, decoding w once beats
+		// decoding it for each.
+		f, ok, err := acc.dequantized(w)
+		if err != nil {
+			return err
+		}
+		if ok {
+			wb, k = f, acc.denseBF16
+		}
 	}
 	bufs = []*buffer{bufs[0], wb, bufs[1], bufs[2]}
 	return acc.runTiled(k, batchSize*outputSize,
@@ -187,7 +198,7 @@ func (acc *Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.djdx, acc.djdxF16, acc.djdxBF16, acc.djdxF8})
+	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.djdx, acc.djdxF16, acc.djdxBF16, acc.djdxF8, acc.djdxQ})
 	if err != nil {
 		return err
 	}
