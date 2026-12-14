@@ -135,7 +135,7 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 }
 
 // LoadOllama loads a model from Ollama's store, by its name there, such as
-// "eriktonon/gemma4-uncensored:12b" (see ollama.ParseName).  Only Gemma 4
+// "gemma4:12b" (see ollama.ParseName).  Only Gemma 4
 // is supported.  The model chats as it does in Ollama: its system prompt, stop
 // strings and sampling parameters are its Modelfile's, and its chat template
 // is the one Ollama would choose (see ollama.Model.PrefersGGUFTemplate):

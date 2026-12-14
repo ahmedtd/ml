@@ -14,8 +14,9 @@ func TestParseName(t *testing.T) {
 	}{
 		{"gemma3", "registry.ollama.ai/library/gemma3:latest"},
 		{"gemma3:4b", "registry.ollama.ai/library/gemma3:4b"},
-		{"eriktonon/gemma4-uncensored:12b", "registry.ollama.ai/eriktonon/gemma4-uncensored:12b"},
-		{"eriktonon/gemma4-uncensored", "registry.ollama.ai/eriktonon/gemma4-uncensored:latest"},
+		{"gemma4:12b", "registry.ollama.ai/library/gemma4:12b"},
+		{"library/gemma4:12b", "registry.ollama.ai/library/gemma4:12b"},
+		{"library/gemma4", "registry.ollama.ai/library/gemma4:latest"},
 		{"hf.co/org/model:Q4_K_M", "hf.co/org/model:Q4_K_M"},
 		{"localhost:5000/ns/m", "localhost:5000/ns/m:latest"},
 	} {
@@ -35,8 +36,8 @@ func TestParseName(t *testing.T) {
 	}
 }
 
-// A template like that of eriktonon/gemma4-uncensored, which pre-fills the
-// reply's (empty) reasoning.
+// A Modelfile's Go template for Gemma 4, which pre-fills the reply's (empty)
+// reasoning, as some community Gemma 4 models have.
 const gemmaTemplate = `{{- if .System }}<|turn>system
 {{ .System }}<turn|>
 {{ end }}{{- range $i, $_ := .Messages }}{{- $last := eq (len (slice $.Messages $i)) 1 -}}{{- if eq .Role "user" }}<|turn>user

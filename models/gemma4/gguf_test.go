@@ -15,8 +15,7 @@ import (
 )
 
 // ggufFile opens a Gemma 4 12B GGUF file: $ML_GEMMA4_GGUF, or else that of
-// eriktonon/gemma4-uncensored:12b in Ollama's store, an abliterated 12B
-// quantized to Q4_K_M.  It skips the test if there's neither.
+// gemma4:12b in Ollama's store, quantized to Q4_K_M.  It skips the test if there's neither.
 func ggufFile(t testing.TB) *gguf.File {
 	f, err := gguf.Open(ggufPath(t))
 	if err != nil {
@@ -29,7 +28,7 @@ func ggufFile(t testing.TB) *gguf.File {
 func ggufPath(t testing.TB) string {
 	path := os.Getenv("ML_GEMMA4_GGUF")
 	if path == "" {
-		m, err := ollama.Find("eriktonon/gemma4-uncensored:12b")
+		m, err := ollama.Find("gemma4:12b")
 		if err != nil {
 			t.Skip("no Gemma 4 GGUF file: set ML_GEMMA4_GGUF")
 		}

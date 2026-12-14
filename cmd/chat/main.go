@@ -10,7 +10,7 @@
 // generation_config.json, tokenizer.json and its safetensors, or the name of
 // one in the Hugging Face cache, as "hf download" puts it (which may be
 // written hf:org/name).  It can also be ollama: and the name of a model that
-// "ollama pull" has fetched, such as ollama:eriktonon/gemma4-uncensored:12b;
+// "ollama pull" has fetched, such as ollama:gemma4:12b;
 // that model chats as it does in Ollama, with its Modelfile's system prompt,
 // stop strings and sampling, and Ollama's choice of chat template.  These are
 // supported:

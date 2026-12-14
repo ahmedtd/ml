@@ -23,21 +23,19 @@ recommends. `llm/auto.Load` picks the architecture from `config.json`'s
   to about 2% of the largest logit, with the same greedy tokens. It writes
   about 28 tokens a second, and reads prompts at about 107.
 
-`cmd/chat -model ollama:eriktonon/gemma4-uncensored:12b` runs a Gemma 4 that
-`ollama pull` fetched (`models/ollama` finds its manifest and blobs). It
-chats as it does in Ollama: the Modelfile's system prompt, stop strings and
-sampling (with llama.cpp's repeat penalty), and the chat template Ollama 0.40.16
-picks. For this model Ollama picks the GGUF's Jinja template over the
-Modelfile's Go template, because the Jinja one has tools. The Jinja one is
-Google's, with thinking turned off, so `gemma4.RenderChat` renders it, and it
-matches Ollama's `_debug_render_only` output. `toolbox/gguf` reads the GGUF and
-dequantizes Q4_K, Q6_K, Q8_0, F16 and BF16. The weights are rounded to BF16 and
-then stored in F8_E4M3, like HF's. So the model takes as much GPU memory as
-google/gemma-4-12B-it, and no more accuracy than Q4_K allows. The config comes
-from the GGUF's metadata and equals HF's. The tokenizer comes from its vocab and
-matches HF's on the golden texts. Greedy replies match Ollama's for about 45
-tokens, and the first 6 layers' logits are within 0.98 cosine of HF's. It
-loads in 40 s (HF's BF16 in 26 s) and writes about 22 tokens a second.
+`cmd/chat -model ollama:gemma4:12b` runs a Gemma 4 that `ollama pull`
+fetched (`models/ollama` finds its manifest and blobs; its draft model, for
+speculative decoding, is ignored). It chats as it does in Ollama: the
+Modelfile's system prompt, stop strings and sampling (with llama.cpp's repeat
+penalty), and the chat template Ollama 0.40.16 picks. gemma4:12b uses Ollama's
+built-in gemma4 renderer, which is Google's template, so `gemma4.RenderChat`
+renders it, with thinking, tool calls and images (from its vision projector).
+`toolbox/gguf` reads the GGUF; its Q4_K, Q6_K and Q8_0 matrices stay quantized
+on the GPU, and the kernels decode them. The config comes from the GGUF's
+metadata and equals HF's. The tokenizer comes from its vocab and matches HF's
+on the golden texts. The first 6 layers' logits are within 0.98 cosine of
+HF's. It loads in about 3 s (6 s with the vision projector) and writes about
+27 tokens a second.
 
 Both chat through `llm.Chatter` (`gemma4.NewChat`, `qwen3.NewChat`), which
 takes a whole chat, as Ollama's API does, and sends the reply's reasoning and
