@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"time"
 )
@@ -13,6 +14,9 @@ const (
 	System    Role = "system"
 	User      Role = "user"
 	Assistant Role = "assistant"
+	// Tool is the result of a tool call, in reply to an assistant's
+	// message.
+	Tool Role = "tool"
 )
 
 // Message is one message of a chat.
@@ -24,6 +28,29 @@ type Message struct {
 	// messages after the last from the user, such as those of a reply that
 	// is being continued; otherwise it is dropped from the chat.
 	Thinking string
+
+	// ToolCalls are the tools that an assistant calls, after its Content.
+	ToolCalls []ToolCall
+	// ToolCallID and ToolName are, in a message with Role Tool, the call
+	// that it's the result of.
+	ToolCallID, ToolName string
+}
+
+// ToolSpec describes a tool that a model may call.
+type ToolSpec struct {
+	Name, Description string
+	// Parameters is the JSON Schema of the tool's arguments: an object.
+	Parameters jsontext.Value
+}
+
+// ToolCall is a model's call of a tool.
+type ToolCall struct {
+	// ID tells the call apart from others; it may be empty.
+	ID   string
+	Name string
+	// Arguments is a JSON object, as the tool's ToolSpec.Parameters
+	// describes it.
+	Arguments jsontext.Value
 }
 
 // ChatRequest asks for the next message of a chat.
@@ -37,10 +64,16 @@ type ChatRequest struct {
 	// MaxTokens is the most tokens in the reply, including its reasoning;
 	// 0 means as many as fit in the context.
 	MaxTokens int
+	// Tools are the tools that the model may call in its reply. A Chatter
+	// that can't call tools returns ErrToolsUnsupported if there are any,
+	// or if Messages have tool calls or results.
+	Tools []ToolSpec
 }
 
 // Delta is more of a reply, as it's generated: text to add to the reply's
-// Thinking or Content. Each is valid UTF-8, and one of them is empty.
+// Thinking or Content. Each is valid UTF-8, and one of them is empty. A
+// reply's tool calls aren't sent as Deltas; they're only in its
+// ChatResponse.
 type Delta struct {
 	Thinking string
 	Content  string
@@ -61,7 +94,9 @@ const (
 // ChatResponse is a whole reply.
 type ChatResponse struct {
 	// Message is the reply, with Role Assistant. Its Thinking and Content
-	// are the concatenation of the Deltas.
+	// are the concatenation of the Deltas. If it has ToolCalls, the chat
+	// continues with their results, in messages with Role Tool, and then
+	// another reply.
 	Message    Message
 	DoneReason DoneReason
 
@@ -90,3 +125,7 @@ type Chatter interface {
 // ErrContextFull is returned when the chat doesn't fit in the model's
 // context.
 var ErrContextFull = errors.New("llm: the chat is too long for the model's context")
+
+// ErrToolsUnsupported is returned by a Chatter that can't call tools, for a
+// request with tools, or with tool calls or results in its chat.
+var ErrToolsUnsupported = errors.New("llm: the model can't call tools")

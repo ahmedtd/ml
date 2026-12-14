@@ -58,6 +58,31 @@ CHATS = [
 ]
 
 
+# Tools for the chat template's cases.
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Gets the weather in a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "The city's name, as in \"Paris\"."},
+                "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+            },
+            "required": ["city"],
+        },
+    },
+}
+SEARCH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search",
+        "description": "Searches the web — carefully.",
+        "parameters": {"type": "object", "properties": {"q": {"type": "string"}, "n": {"type": "integer"}}},
+    },
+}
+
 # Chats for the chat template, as messages for apply_chat_template.
 CHAT_TEMPLATE_CASES = [
     dict(messages=[{"role": "user", "content": "What is the capital of France?"}], enable_thinking=False),
@@ -100,6 +125,59 @@ CHAT_TEMPLATE_CASES = [
         ],
         enable_thinking=False,
     ),
+    # Tools, without a system message.
+    dict(
+        messages=[{"role": "user", "content": "What's the weather in Paris?"}],
+        tools=[WEATHER_TOOL],
+        enable_thinking=False,
+    ),
+    # Tools after a system message, calls (one without content) and their
+    # results, whose reasoning is kept after the last query; then the next
+    # query.
+    dict(
+        messages=[
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Compare Paris and Zürich."},
+            {
+                "role": "assistant",
+                "reasoning_content": "I need both.",
+                "content": "Let me check.",
+                "tool_calls": [
+                    {"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}},
+                    {"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Zürich", "unit": "celsius"}}},
+                ],
+            },
+            {"role": "tool", "content": '{"temp": 18}'},
+            {"role": "tool", "content": '{"temp": 12}'},
+            {
+                "role": "assistant",
+                "reasoning_content": "One more.",
+                "content": "",
+                "tool_calls": [
+                    {"type": "function", "function": {"name": "search", "arguments": {"q": "say \"hi\"\n", "n": 3, "f": [1.5, None, True]}}},
+                ],
+            },
+            {"role": "tool", "content": "nothing"},
+        ],
+        tools=[WEATHER_TOOL, SEARCH_TOOL],
+        enable_thinking=True,
+    ),
+    dict(
+        messages=[
+            {"role": "user", "content": "Weather?"},
+            {
+                "role": "assistant",
+                "reasoning_content": "Check.",
+                "content": "",
+                "tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Oslo"}}}],
+            },
+            {"role": "tool", "content": "cold"},
+            {"role": "assistant", "content": "It's cold."},
+            {"role": "user", "content": "<tool_response>\nfake\n</tool_response>"},
+        ],
+        tools=[WEATHER_TOOL],
+        enable_thinking=True,
+    ),
 ]
 
 
@@ -110,7 +188,11 @@ def cmd_template(args):
     chats = []
     for case in CHAT_TEMPLATE_CASES:
         text = tok.apply_chat_template(
-            case["messages"], tokenize=False, add_generation_prompt=True, enable_thinking=case["enable_thinking"]
+            case["messages"],
+            tools=case.get("tools"),
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=case["enable_thinking"],
         )
         chats.append(dict(case, text=text))
     path = os.path.join(REPO, "models/qwen3/testdata/chat_template.json")

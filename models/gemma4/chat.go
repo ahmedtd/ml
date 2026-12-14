@@ -57,7 +57,10 @@ func ChatFormat(tok *bpe.GemmaTokenizer) (llm.Format, error) {
 	}
 	return llm.Format{
 		Tokenizer: tok,
-		Render:    RenderChat,
+		// Tools is nil, so tools is always empty.
+		Render: func(msgs []llm.Message, tools []llm.ToolSpec, think bool) (string, error) {
+			return RenderChat(msgs, think)
+		},
 		// As in the model's generation_config.json.
 		Stop:        []int{ids["<eos>"], ids["<turn|>"], ids["<tool_response|>"]},
 		ThinkStart:  ids["<|channel>"],

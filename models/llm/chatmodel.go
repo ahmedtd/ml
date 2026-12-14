@@ -34,9 +34,10 @@ type Tokenizer interface {
 // tokens that are special in replies.
 type Format struct {
 	Tokenizer Tokenizer
-	// Render writes a chat as the model's chat template does, followed by
-	// the start of the assistant's reply.
-	Render func(msgs []Message, think bool) (string, error)
+	// Render writes a chat as the model's chat template does, with the
+	// tools that the model may call, followed by the start of the
+	// assistant's reply. tools is empty if Tools is nil.
+	Render func(msgs []Message, tools []ToolSpec, think bool) (string, error)
 	// Stop are the tokens that end a reply.
 	Stop []int
 	// ThinkStart and ThinkEnd are the tokens around the model's reasoning
@@ -44,9 +45,25 @@ type Format struct {
 	// before the reasoning itself, if any.
 	ThinkStart, ThinkEnd int
 	ThinkHeader          string
+	// Tools is how the model calls tools, or nil if it can't.
+	Tools *ToolFormat
+}
+
+// ToolFormat is how a model writes its tool calls in a reply.
+type ToolFormat struct {
+	// Start and End are the tokens around each tool call.
+	Start, End int
+	// Parse reads a tool call from the text between Start and End. Its ID
+	// is left for ChatModel to choose.
+	Parse func(text string) (ToolCall, error)
 }
 
 // ChatModel is a Chatter that runs a Model.
+//
+// It calls tools if its Format has Tools. A call that can't be parsed is
+// left in the reply's Content, as the model wrote it, and so is one that
+// the reply ends in the middle of. Calls are given IDs call_0, call_1, ...
+// in each reply.
 //
 // Between requests, it keeps the tokens of the last chat and its reply in
 // the model's context, so that the next request runs only the tokens after
@@ -74,6 +91,9 @@ func NewChatModel(m Model, format Format) *ChatModel {
 	return &ChatModel{model: m, format: format}
 }
 
+// CanCallTools reports whether the model can call tools.
+func (c *ChatModel) CanCallTools() bool { return c.format.Tools != nil }
+
 // Reset empties the model's context.
 func (c *ChatModel) Reset() {
 	c.mu.Lock()
@@ -87,15 +107,18 @@ func (c *ChatModel) reset() {
 }
 
 // Chat implements Chatter. If ctx is cancelled during the reply, it returns
-// the reply so far, as well as ctx's error.
+// the reply so far, as well as ctx's error. It can't call tools yet.
 func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- Delta) (*ChatResponse, error) {
 	if updates != nil {
 		defer close(updates)
 	}
+	if c.format.Tools == nil && hasTools(req) {
+		return nil, ErrToolsUnsupported
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	text, err := c.format.Render(req.Messages, req.Think)
+	text, err := c.format.Render(req.Messages, req.Tools, req.Think)
 	if err != nil {
 		return nil, err
 	}
@@ -133,6 +156,7 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 	start = time.Now()
 	sampler := req.Sampler
 	p := replyParser{format: &c.format}
+	p.startIn(prompt)
 	send := func(d Delta) error {
 		if d == (Delta{}) || updates == nil {
 			return nil
@@ -145,6 +169,11 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 		}
 	}
 	finish := func(reason DoneReason, err error) (*ChatResponse, error) {
+		// A tool call that the reply ended in the middle of is left in
+		// the content.
+		if d := p.endCall(); err == nil {
+			err = send(d)
+		}
 		if err == nil {
 			// What was held back is space, which is trimmed, or part
 			// of a character, which the reply was cut off in.
@@ -156,6 +185,7 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 		resp.DoneReason = reason
 		resp.Message.Thinking = p.thinking.text.String()
 		resp.Message.Content = p.content.text.String()
+		resp.Message.ToolCalls = p.calls
 		resp.ReplyDuration = time.Since(start)
 		return resp, err
 	}
@@ -185,6 +215,19 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 	}
 }
 
+// hasTools reports whether a request has tools, or tool calls or results.
+func hasTools(req *ChatRequest) bool {
+	if len(req.Tools) != 0 {
+		return true
+	}
+	for _, m := range req.Messages {
+		if m.Role == Tool || len(m.ToolCalls) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *ChatModel) isStop(id int) bool {
 	for _, s := range c.format.Stop {
 		if id == s {
@@ -194,15 +237,42 @@ func (c *ChatModel) isStop(id int) bool {
 	return false
 }
 
-// replyParser splits a reply's tokens into its reasoning and its answer.
+// replyParser splits a reply's tokens into its reasoning, its answer, and
+// its tool calls.
 type replyParser struct {
 	format            *Format
 	thinking, content section
 	inThought         bool
+
+	// inCall is whether a tool call has started, and call is its text so
+	// far.
+	inCall bool
+	call   []byte
+	calls  []ToolCall
 }
 
 // add adds a token of the reply, and returns the text that it adds.
 func (p *replyParser) add(id int) Delta {
+	if t := p.format.Tools; t != nil {
+		switch {
+		case id == t.Start && !p.inCall:
+			p.inCall = true
+			p.call = p.call[:0]
+			return Delta{}
+		case id == t.End && p.inCall:
+			p.inCall = false
+			tc, err := t.Parse(string(p.call))
+			if err != nil {
+				return p.unparsed(true)
+			}
+			tc.ID = fmt.Sprintf("call_%d", len(p.calls))
+			p.calls = append(p.calls, tc)
+			return Delta{}
+		case p.inCall:
+			p.call = append(p.call, p.format.Tokenizer.Decode([]int{id})...)
+			return Delta{}
+		}
+	}
 	switch {
 	case id == p.format.ThinkStart:
 		p.inThought = true
@@ -219,6 +289,56 @@ func (p *replyParser) add(id int) Delta {
 	text := p.format.Tokenizer.Decode([]int{id})
 	if p.inThought {
 		return Delta{Thinking: p.thinking.add(text)}
+	}
+	return Delta{Content: p.content.add(text)}
+}
+
+// startIn starts the reply where the prompt leaves it: in a thought, if the
+// prompt starts one that it doesn't end, as Gemma 4's chat template does
+// after tools' results.
+func (p *replyParser) startIn(prompt []int) {
+	f := p.format
+	if f.ThinkStart == f.ThinkEnd {
+		return
+	}
+	start, end := lastIndex(prompt, f.ThinkStart), lastIndex(prompt, f.ThinkEnd)
+	if start < 0 || start < end {
+		return
+	}
+	p.inThought = true
+	// What of the header the prompt has already written.
+	written := string(f.Tokenizer.Decode(prompt[start+1:]))
+	if rest, ok := strings.CutPrefix(f.ThinkHeader, written); ok {
+		p.thinking.skip = rest
+	}
+}
+
+func lastIndex(s []int, v int) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == v {
+			return i
+		}
+	}
+	return -1
+}
+
+// endCall ends the reply: a tool call that's unfinished is added to the
+// content.
+func (p *replyParser) endCall() Delta {
+	if !p.inCall {
+		return Delta{}
+	}
+	p.inCall = false
+	return p.unparsed(false)
+}
+
+// unparsed adds a tool call that isn't one to the content, as it was
+// written, and returns the text that it adds.
+func (p *replyParser) unparsed(ended bool) Delta {
+	t := p.format.Tools
+	text := append(p.format.Tokenizer.Decode([]int{t.Start}), p.call...)
+	if ended {
+		text = append(text, p.format.Tokenizer.Decode([]int{t.End})...)
 	}
 	return Delta{Content: p.content.add(text)}
 }
