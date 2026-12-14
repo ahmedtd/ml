@@ -36,9 +36,11 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"os"
 	"time"
 
 	"github.com/ahmedtd/ml/cmd/internal/chatcli"
+	"github.com/ahmedtd/ml/models/llm"
 	"github.com/ahmedtd/ml/models/llm/auto"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
@@ -55,9 +57,15 @@ var (
 	maxTokens   = flag.Int("max-tokens", 4096, "the most tokens in a reply")
 	maxContext  = flag.Int("context", 8192, "the most tokens in the chat")
 	stats       = flag.Bool("stats", true, "print the speed after each reply")
+	images      []llm.Image
 )
 
 func main() {
+	flag.Func("image", "an image file to send with the first message; may be repeated", func(name string) error {
+		data, err := os.ReadFile(name)
+		images = append(images, data)
+		return err
+	})
 	flag.Parse()
 	if err := run(); err != nil {
 		log.Fatal(err)
@@ -108,5 +116,6 @@ func run() error {
 		Sampler:   sampler,
 		MaxTokens: *maxTokens,
 		Stats:     *stats,
+		Images:    images,
 	})
 }

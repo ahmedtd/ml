@@ -4,12 +4,15 @@ package main
 // component library.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"image"
 	"log"
 	"math/rand/v2"
+	"os"
 	"strings"
 
 	"charm.land/bubbles/v2/textinput"
@@ -31,6 +34,7 @@ type TUICommand struct {
 	think      bool
 	maxTokens  int
 	maxContext int
+	graphics   string
 }
 
 var _ subcommands.Command = (*TUICommand)(nil)
@@ -53,6 +57,7 @@ func (c *TUICommand) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&c.think, "think", true, "let the model reason before it answers, if it can")
 	f.IntVar(&c.maxTokens, "max-tokens", 0, "the most tokens in a reply; 0 is as many as fit in the context")
 	f.IntVar(&c.maxContext, "context", 8192, "the most tokens in the chat, with -backend local")
+	f.StringVar(&c.graphics, "graphics", "auto", `how to show images: "kitty", with the Kitty graphics protocol's Unicode placeholders; "off", as their names; or "auto", the first if the terminal looks like it has them`)
 }
 
 func (c *TUICommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...interface{}) subcommands.ExitStatus {
@@ -73,6 +78,7 @@ func (c *TUICommand) do(ctx context.Context) error {
 	}
 
 	var chatter llm.Chatter
+	var vision bool
 	switch c.backend {
 	case "ollama":
 		if c.model == "" {
@@ -94,6 +100,7 @@ func (c *TUICommand) do(ctx context.Context) error {
 		if !info.Tools {
 			tools = nil
 		}
+		vision = info.Vision
 		chatter = oc
 
 	case "local":
@@ -116,19 +123,28 @@ func (c *TUICommand) do(ctx context.Context) error {
 		if !m.CanCallTools() {
 			tools = nil
 		}
+		vision = m.CanSeeImages()
 
 	default:
 		return fmt.Errorf("unknown -backend %q", c.backend)
 	}
 
 	convo := NewConversation(chatter, opts, tools)
+	g, err := detectGraphics(c.graphics)
+	if err != nil {
+		return err
+	}
 
 	mdl := &Model{
-		convo: convo,
+		convo:    convo,
+		vision:   vision,
+		graphics: g,
 	}
 
 	p := tea.NewProgram(mdl)
-	if _, err := p.Run(); err != nil {
+	_, err = p.Run()
+	g.free(os.Stdout)
+	if err != nil {
 		return fmt.Errorf("while running TUI: %w", err)
 	}
 
@@ -150,6 +166,12 @@ type Model struct {
 	quitting bool
 
 	convo *Conversation
+	// vision is whether the model can see images, and pending, the images
+	// to send with the next message.
+	vision  bool
+	pending []attachment
+	// graphics shows images, if the terminal can.
+	graphics *graphics
 }
 
 func (m Model) Init() tea.Cmd {
@@ -175,12 +197,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "enter":
-			if strings.TrimSpace(m.textInput.Value()) == "" {
+			input := m.textInput.Value()
+			if strings.TrimSpace(input) == "" {
 				break
 			}
-			m.convo.AddUserMessage(m.textInput.Value())
-			m.textInput.Reset()
 			m.err = nil
+			if strings.HasPrefix(input, "/") {
+				m.textInput.Reset()
+				cmds = append(cmds, m.command(input))
+				break
+			}
+			var images []llm.Image
+			for _, a := range m.pending {
+				images = append(images, a.data)
+			}
+			m.convo.AddUserMessage(input, images...)
+			m.textInput.Reset()
+			m.pending = nil
 			cmds = append(cmds, pumpConvoCmd(m.convo))
 
 		case "esc":
@@ -205,7 +238,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.textInput.Placeholder = "Input"
 			m.textInput.SetVirtualCursor(true)
 			cmds = append(cmds, m.textInput.Focus())
-			m.textInput.CharLimit = 156
+			m.textInput.CharLimit = 1024
 			m.textInput.SetWidth(20)
 
 			m.messagePane = MessagePaneModel{
@@ -227,7 +260,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case convoChangeEvt:
 		history := m.convo.MessageHistory()
-		m.messagePane.Cards = makeMessageCards(history)
+		m.messagePane.Cards = makeMessageCards(history, m.graphics)
 		cmds = append(cmds, convoWaitForChangeCmd(m.convo))
 
 	case pumpFinishedMsg:
@@ -235,6 +268,38 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, tea.Batch(cmds...)
+}
+
+// command runs a slash command.
+func (m *Model) command(input string) tea.Cmd {
+	name, arg, _ := strings.Cut(input, " ")
+	switch name {
+	case "/image":
+		if !m.vision {
+			m.err = errors.New("the model can't see images")
+			return nil
+		}
+		a, err := readAttachment(arg)
+		if err != nil {
+			m.err = err
+			return nil
+		}
+		m.pending = append(m.pending, a)
+		// The prefix is "user> ".
+		seq, err := m.graphics.send(a.data, m.width-6)
+		if err != nil {
+			m.err = err
+			return nil
+		}
+		if seq != "" {
+			return tea.Raw(seq)
+		}
+	case "/clear":
+		m.pending = nil
+	default:
+		m.err = fmt.Errorf("unknown command %s: there are /image <file>, which sends an image with the next message, and /clear, which unsends them", name)
+	}
+	return nil
 }
 
 type pumpFinishedMsg struct {
@@ -295,10 +360,22 @@ func (m Model) View() tea.View {
 	return v
 }
 
-func makeMessageCards(msgs []llm.Message) []MessageCardModel {
+func makeMessageCards(msgs []llm.Message, g *graphics) []MessageCardModel {
 	var cards []MessageCardModel
 	for _, msg := range msgs {
+		var images []string
+		for _, img := range msg.Images {
+			view := g.view(img)
+			if view == "" {
+				view = "[image]"
+				if cfg, kind, err := image.DecodeConfig(bytes.NewReader(img)); err == nil {
+					view = fmt.Sprintf("[%s image, %d×%d]", kind, cfg.Width, cfg.Height)
+				}
+			}
+			images = append(images, view)
+		}
 		card := MessageCardModel{
+			Images:           images,
 			Role:             string(msg.Role),
 			Thinking:         msg.Thinking,
 			Content:          msg.Content,
@@ -327,6 +404,12 @@ func (m Model) statusView() string {
 		return statusStyle.Render("stopped")
 	case m.err != nil:
 		return errorStyle.Render(truncate("error: "+m.err.Error(), m.width))
+	case len(m.pending) > 0:
+		names := make([]string, len(m.pending))
+		for i, a := range m.pending {
+			names[i] = a.String()
+		}
+		return statusStyle.Render(truncate("with the next message: "+strings.Join(names, ", ")+" (/clear to unsend)", m.width))
 	}
 	return ""
 }
@@ -390,6 +473,8 @@ type MessageCardModel struct {
 
 	Thinking string
 	Content  string
+	// Images are the message's images, shown as text.
+	Images []string
 
 	ToolCalls []ToolCallModel
 
@@ -408,6 +493,7 @@ func (m MessageCardModel) View(width int) string {
 	}
 
 	var sections []string
+	sections = append(sections, m.Images...)
 	if m.Thinking != "" {
 		sections = append(sections, thinkingStyle.Render(fill(m.Thinking)))
 	}

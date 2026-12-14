@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -19,12 +20,14 @@ const (
 	tokReply // where the reply starts in a prompt
 	tokCallStart
 	tokCallEnd
+	tokImage // where an image goes in a prompt
+	tokSoft  // an image's tokens, between tokCallStart and tokCallEnd
 	numTokens
 )
 
 var specials = map[string]int{
 	"<stop>": tokStop, "<think>": tokThinkStart, "</think>": tokThinkEnd, "<reply>": tokReply,
-	"<call>": tokCallStart, "</call>": tokCallEnd,
+	"<call>": tokCallStart, "</call>": tokCallEnd, "<img>": tokImage,
 }
 
 type byteTokenizer struct{}
@@ -377,6 +380,141 @@ func TestChatModelStartsInThought(t *testing.T) {
 		resp, _ := collect(t, c, &ChatRequest{Messages: []Message{{Role: User, Content: "hi"}}})
 		if resp.Message.Thinking != "Hmm." || resp.Message.Content != "Yes." {
 			t.Errorf("prompt ending %q: thinking %q, content %q; want %q, %q", end, resp.Message.Thinking, resp.Message.Content, "Hmm.", "Yes.")
+		}
+	}
+}
+
+// fakeImage stands for an image with n tokens.
+type fakeImage struct {
+	n    int
+	data string
+}
+
+func (f fakeImage) Tokens() []int {
+	return slices.Concat([]int{tokCallStart}, slices.Repeat([]int{tokSoft}, f.n), []int{tokCallEnd})
+}
+
+// visionModel is a fakeModel that sees images whose files are their sizes
+// in tokens, and records what it's given.
+type visionModel struct {
+	fakeModel
+	prepared int
+	given    []string // the images given to AppendImages, by data
+}
+
+func (m *visionModel) PrepareImage(img Image) (PreparedImage, error) {
+	m.prepared++
+	n := 0
+	for _, c := range string(img) {
+		if c < '0' || c > '9' {
+			return nil, errors.New("not an image")
+		}
+		n = 10*n + int(c-'0')
+	}
+	return fakeImage{n: n, data: string(img)}, nil
+}
+
+func (m *visionModel) AppendImages(tokens []int, images []PreparedImage) ([]float32, error) {
+	runs := 0
+	for i, t := range tokens {
+		if t == tokSoft && (i == 0 || tokens[i-1] != tokSoft) {
+			runs++
+		}
+	}
+	if runs != len(images) {
+		return nil, fmt.Errorf("%d runs of image tokens, but %d images", runs, len(images))
+	}
+	for _, img := range images {
+		m.given = append(m.given, img.(fakeImage).data)
+	}
+	return m.Append(tokens)
+}
+
+func renderImages(msgs []Message, tools []ToolSpec, think bool) (string, error) {
+	var b strings.Builder
+	for _, m := range msgs {
+		b.WriteString(string(m.Role) + ":" + strings.Repeat("<img>", len(m.Images)) + m.Content + "\n")
+	}
+	b.WriteString("<think></think><reply>")
+	return b.String(), nil
+}
+
+func TestChatModelImages(t *testing.T) {
+	format := fakeFormat
+	format.Render, format.ImageToken = renderImages, tokImage
+	m := &visionModel{fakeModel: fakeModel{reply: format.Tokenizer.Encode("ok"), max: 1000}}
+	c := NewChatModel(m, format)
+	if !c.CanSeeImages() || NewChatModel(m, fakeFormat).CanSeeImages() || NewChatModel(&m.fakeModel, format).CanSeeImages() {
+		t.Error("CanSeeImages is wrong")
+	}
+
+	msgs := []Message{{Role: User, Content: "look", Images: []Image{Image("3"), Image("3")}}}
+	resp, _ := collect(t, c, &ChatRequest{Messages: msgs})
+	if resp.Message.Content != "ok" {
+		t.Errorf("reply %q", resp.Message.Content)
+	}
+	// Each image is its tokens in the prompt; the same file is prepared once.
+	want := format.Tokenizer.Encode("user:")
+	for range 2 {
+		want = append(want, fakeImage{n: 3}.Tokens()...)
+	}
+	want = append(want, format.Tokenizer.Encode("look\n<think></think><reply>")...)
+	if got := m.context[:len(want)]; !slices.Equal(got, want) {
+		t.Errorf("context %v, want %v", got, want)
+	}
+	if m.prepared != 1 || !slices.Equal(m.given, []string{"3", "3"}) {
+		t.Errorf("prepared %d images and was given %q, want 1 and [3 3]", m.prepared, m.given)
+	}
+
+	// The next chat runs only what's new, preparing no image again.
+	msgs = append(msgs, resp.Message, Message{Role: User, Content: "and", Images: []Image{Image("2")}})
+	m.given = nil
+	resp, _ = collect(t, c, &ChatRequest{Messages: msgs})
+	if m.prepared != 2 || !slices.Equal(m.given, []string{"2"}) {
+		t.Errorf("prepared %d images and was given %q, want 2 and [2]", m.prepared, m.given)
+	}
+
+	// A different image in the same place, with as many tokens, is run
+	// again, from its start.
+	msgs[0].Images[1] = Image("03")
+	m.given = nil
+	before := len(format.Tokenizer.Encode("user:")) + len(fakeImage{n: 3}.Tokens())
+	resp, _ = collect(t, c, &ChatRequest{Messages: msgs})
+	if want := resp.PromptTokens - before; resp.PromptEvaluated != want {
+		t.Errorf("evaluated %d prompt tokens, want %d", resp.PromptEvaluated, want)
+	}
+	if !slices.Equal(m.given, []string{"03", "2"}) {
+		t.Errorf("given %q, want [03 2]", m.given)
+	}
+
+	// A prompt that ends in an image is resumed from the image's start,
+	// not inside it.
+	m.given = nil
+	short := []Message{msgs[0]}
+	c.context, c.images = c.context[:before+2], c.images[:before+2]
+	m.Truncate(before + 2)
+	collect(t, c, &ChatRequest{Messages: short})
+	if !slices.Equal(m.given, []string{"03"}) {
+		t.Errorf("given %q, want [03]", m.given)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		format Format
+		model  Model
+		msgs   []Message
+		err    string
+	}{
+		{"no vision format", fakeFormat, &visionModel{fakeModel: fakeModel{max: 1000}}, msgs, ErrImagesUnsupported.Error()},
+		{"no vision model", format, &fakeModel{max: 1000}, msgs, ErrImagesUnsupported.Error()},
+		{"bad image", format, &visionModel{fakeModel: fakeModel{max: 1000}},
+			[]Message{{Role: User, Images: []Image{Image("x")}}}, "not an image"},
+		{"stray image token", format, &visionModel{fakeModel: fakeModel{max: 1000}},
+			[]Message{{Role: User, Content: "<img>"}}, "more image tokens"},
+	} {
+		_, err := NewChatModel(tc.model, tc.format).Chat(context.Background(), &ChatRequest{Messages: tc.msgs}, nil)
+		if err == nil || !strings.Contains(err.Error(), tc.err) {
+			t.Errorf("%s: error %v, want %q", tc.name, err, tc.err)
 		}
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/ahmedtd/ml/models/llm"
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/act"
 	"github.com/ahmedtd/ml/toolbox/array"
@@ -33,6 +34,10 @@ type Options struct {
 	// Layers runs only the first Layers layers, all if 0.  For tests: the
 	// logits of a truncated model mean nothing.
 	Layers int
+	// Projector is the GGUF file of LoadGGUF's vision projector, with
+	// which the model can see images (as Ollama stores it with the model,
+	// "mmproj"), or "" for none.
+	Projector string
 	// MaxContext is the most tokens that Append can hold, 8192 if 0.  The
 	// global layers keep the keys and values of all of them: 32 KiB per
 	// token for the 12B model.  The sliding layers keep Window+256
@@ -88,6 +93,7 @@ type Model struct {
 	layers []layer
 	norm   *autograd.Value // (Width)
 	out    matrix          // (VocabSize, Width), its scales divided by Softcap
+	vision *vision         // nil if the model can't see images
 	// zeros are the linear layers' biases, by size, shared by the graphs:
 	// autograd.Linear would make new ones for each graph, which would stay
 	// on the accelerator.
@@ -105,6 +111,9 @@ type Model struct {
 	cache *kvCache // nil until the first Append
 	// tokens are the context.
 	tokens []int
+	// images are the images in the context, in order, with the embeddings
+	// of their tokens.
+	images []placedImage
 	// ran counts the tokens run through the model, for tests.
 	ran int
 	pos int // tokens in the context
@@ -132,6 +141,10 @@ func Load(acc toolbox.Accelerator, dir string, opts Options) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
+	vcfg, err := loadVisionConfig(dir)
+	if err != nil {
+		return nil, err
+	}
 	file, err := array.MapCheckpoint(dir)
 	if err != nil {
 		return nil, err
@@ -139,6 +152,19 @@ func Load(acc toolbox.Accelerator, dir string, opts Options) (*Model, error) {
 	m, err := load(acc, cfg, safetensors{file}, opts)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", dir, err)
+	}
+	if vcfg != nil {
+		read := func(name string) ([]float32, []int, error) {
+			a, err := file.ReadAF32(name)
+			if err != nil {
+				return nil, nil, err
+			}
+			return a.V, a.Shape, nil
+		}
+		if m.vision, err = loadVision(acc, vcfg, cfg.Width, read, hfVisionNames); err != nil {
+			m.Close()
+			return nil, fmt.Errorf("%s: %w", dir, err)
+		}
 	}
 	return m, nil
 }
@@ -161,9 +187,16 @@ func LoadGGUF(acc toolbox.Accelerator, path string, opts Options) (*Model, error
 		f.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	tokens, _ := f.KV["tokenizer.ggml.tokens"].([]string)
 	m, err := load(acc, cfg, ggufWeights{f}, opts)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if opts.Projector != "" {
+		if m.vision, err = ggufVision(acc, opts.Projector, cfg.Width, tokens); err != nil {
+			m.Close()
+			return nil, err
+		}
 	}
 	return m, nil
 }
@@ -276,6 +309,9 @@ func (m *Model) parameters() []*autograd.Value {
 	}
 	for _, z := range m.zeros {
 		ps = append(ps, z)
+	}
+	if m.vision != nil {
+		ps = append(ps, m.vision.values()...)
 	}
 	return append(ps, m.out.values()...)
 }
@@ -467,7 +503,16 @@ func (c *kvCache) values() []*autograd.Value { return append(slices.Clone(c.k), 
 // hold: the window, and room for a chunk of new tokens.  When they're full,
 // the oldest chunk is dropped (see shift), which is then outside the window
 // of the tokens to come.
-func (m *Model) slidingSize() int { return m.Config.Window + m.chunk }
+func (m *Model) slidingSize() int { return m.Config.Window + m.span() }
+
+// span is the most tokens that run through the model at once: a chunk, or
+// an image, which mustn't be split, since its tokens attend to each other.
+func (m *Model) span() int {
+	if m.vision != nil {
+		return max(m.chunk, m.vision.cfg.MaxTokens)
+	}
+	return m.chunk
+}
 
 // graph is the model applied to n tokens that follow others in the context,
 // whose keys and values are in a kvCache whose global caches have the given
@@ -590,7 +635,7 @@ func (m *Model) set(g *graph, tokens []int, pos int) error {
 		panic(fmt.Sprintf("gemma4: %d tokens for a graph of %d", len(tokens), g.n))
 	}
 	cfg := m.Config
-	x, err := m.embed(tokens)
+	x, err := m.embed(tokens, pos)
 	if err != nil {
 		return err
 	}
@@ -600,7 +645,11 @@ func (m *Model) set(g *graph, tokens []int, pos int) error {
 	if g.cache > 0 {
 		slots = m.cache.slidingSize
 	}
-	maskS := slidingMask(cfg.Heads/cfg.Sliding.KVHeads, g.n, slots, m.base, pos, cfg.Window)
+	blocks := make([]int, g.n)
+	for t := range blocks {
+		blocks[t] = m.imageAt(pos + t)
+	}
+	maskS := slidingMask(cfg.Heads/cfg.Sliding.KVHeads, g.n, slots, m.base, pos, cfg.Window, blocks)
 	maskG := globalMask(cfg.Heads/cfg.Full.KVHeads, g.n, g.cache, pos)
 	for _, in := range []struct {
 		v *autograd.Value
@@ -638,8 +687,11 @@ func globalMask(G, n, cache, pos int) *array.AF32 {
 
 // slidingMask returns the attention mask of a sliding layer, whose cache
 // has slots slots, slot s holding position base+s: the token at position
-// pos+t sees the keys of positions before it, back to window-1 before it.
-func slidingMask(G, n, slots, base, pos, window int) *array.AF32 {
+// pos+t sees the keys of positions before it, back to window-1 before it,
+// and those of the other tokens of its image.  blocks[t] is the index of
+// the image of the token at pos+t, or -1; an image is never split between
+// the cache and the tokens.
+func slidingMask(G, n, slots, base, pos, window int, blocks []int) *array.AF32 {
 	keys := slots + n
 	out := array.MakeAF32(G*n, keys)
 	for t := range n {
@@ -652,6 +704,9 @@ func slidingMask(G, n, slots, base, pos, window int) *array.AF32 {
 			}
 			if k > q || q-k >= window || j < slots && k >= pos {
 				row[j] = autograd.MaskedScore
+			}
+			if j >= slots && blocks[t] >= 0 && blocks[j-slots] == blocks[t] {
+				row[j] = 0
 			}
 		}
 		for i := 1; i < G; i++ {
@@ -681,6 +736,33 @@ func ropeTables(a Attention, pos, n int) (cos, sin *array.AF32) {
 	return cos, sin
 }
 
+// placedImage is an image in the context: the embeddings of its tokens,
+// (n, Width), from position pos.
+type placedImage struct {
+	pos, n int
+	emb    []float32
+}
+
+// imageAt returns the index in m.images of the image whose tokens include
+// position p, or -1.
+func (m *Model) imageAt(p int) int {
+	for i, img := range m.images {
+		if p >= img.pos && p < img.pos+img.n {
+			return i
+		}
+	}
+	return -1
+}
+
+// Vision returns the shape of the model's image input, or nil if it can't
+// see images.
+func (m *Model) Vision() *VisionConfig {
+	if m.vision == nil {
+		return nil
+	}
+	return m.vision.cfg
+}
+
 // Append adds tokens to the context, and returns the scores (logits) of the
 // token that follows them, (VocabSize).
 //
@@ -689,6 +771,13 @@ func ropeTables(a Attention, pos, n int) (cos, sin *array.AF32) {
 // twice the size of the last, to Options.MaxContext tokens.  Many tokens are
 // run in chunks, so that their attention scores fit in memory.
 func (m *Model) Append(tokens []int) ([]float32, error) {
+	return m.AppendImages(tokens, nil)
+}
+
+// AppendImages is Append for tokens with images among them: each run of
+// ImageToken in tokens is the tokens of the next of images, which are
+// *Images from PrepareImage.
+func (m *Model) AppendImages(tokens []int, images []llm.PreparedImage) ([]float32, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.check(tokens); err != nil {
@@ -702,6 +791,11 @@ func (m *Model) Append(tokens []int) ([]float32, error) {
 			return nil, fmt.Errorf("gemma4: token %d is not in the vocabulary", id)
 		}
 	}
+	placed, err := m.placeImages(tokens, images)
+	if err != nil {
+		return nil, err
+	}
+	m.images = append(m.images, placed...)
 	if err := m.rewind(); err != nil {
 		return nil, err
 	}
@@ -713,14 +807,34 @@ func (m *Model) Append(tokens []int) ([]float32, error) {
 	}
 	var logits []float32
 	for len(tokens) > 0 {
-		if m.cache != nil && m.pos-m.base == m.cache.slidingSize {
-			if err := m.shift(); err != nil {
-				return nil, err
+		n := min(len(tokens), m.chunk)
+		// An image is run whole: the chunk ends before it, or takes all
+		// of it.
+		if i := m.imageAt(m.pos + n - 1); i >= 0 {
+			if img := m.images[i]; img.pos+img.n > m.pos+n {
+				if img.pos > m.pos {
+					n = img.pos - m.pos
+				} else {
+					n = img.pos + img.n - m.pos
+				}
 			}
 		}
-		n := min(len(tokens), m.chunk)
 		if m.cache != nil {
-			n = min(n, m.cache.slidingSize-(m.pos-m.base))
+			// The sliding caches have room for n more tokens, but
+			// for the image ending the chunk, if any, only after
+			// shift, and for others, at least one.
+			free := m.cache.slidingSize - (m.pos - m.base)
+			whole := m.imageAt(m.pos+n-1) >= 0
+			if free == 0 || free < n && whole {
+				if err := m.shift(); err != nil {
+					return nil, err
+				}
+				free = m.cache.slidingSize - (m.pos - m.base)
+			}
+			if free < n && whole {
+				return nil, fmt.Errorf("gemma4: an image of %d tokens doesn't fit in the sliding caches", n)
+			}
+			n = min(n, free)
 		}
 		var err error
 		if logits, err = m.append(tokens[:n]); err != nil {
@@ -736,6 +850,50 @@ func (m *Model) Append(tokens []int) ([]float32, error) {
 		logits[i] *= softcap
 	}
 	return logits, nil
+}
+
+// placeImages checks that the runs of ImageToken in tokens, which follow
+// the context, are images' tokens, and returns the images, placed, with
+// their embeddings.
+func (m *Model) placeImages(tokens []int, images []llm.PreparedImage) ([]placedImage, error) {
+	var placed []placedImage
+	if m.vision == nil {
+		if len(images) > 0 {
+			return nil, fmt.Errorf("gemma4: the model can't see images")
+		}
+		return nil, nil
+	}
+	id := m.vision.cfg.ImageToken
+	for i := 0; i < len(tokens); i++ {
+		if tokens[i] != id {
+			continue
+		}
+		j := i
+		for j < len(tokens) && tokens[j] == id {
+			j++
+		}
+		k := len(placed)
+		if k == len(images) {
+			return nil, fmt.Errorf("gemma4: %d tokens of an image, but no image", j-i)
+		}
+		img, ok := images[k].(*Image)
+		if !ok {
+			return nil, fmt.Errorf("gemma4: image %d is a %T, not from PrepareImage", k, images[k])
+		}
+		if n := img.Rows * img.Cols; n != j-i {
+			return nil, fmt.Errorf("gemma4: image %d has %d tokens, but its run has %d", k, n, j-i)
+		}
+		emb, err := m.embedImage(img)
+		if err != nil {
+			return nil, err
+		}
+		placed = append(placed, placedImage{pos: m.pos + i, n: j - i, emb: emb.V})
+		i = j
+	}
+	if len(placed) != len(images) {
+		return nil, fmt.Errorf("gemma4: %d images, but tokens for %d", len(images), len(placed))
+	}
+	return placed, nil
 }
 
 func (m *Model) check(tokens []int) error {
@@ -879,11 +1037,15 @@ func (m *Model) write(g *graph) error {
 	return nil
 }
 
-// shift drops the oldest chunk of positions from the sliding caches, which
-// are full.
+// shift drops the oldest positions from the sliding caches, keeping the
+// window before m.pos, which leaves room for span tokens.
 func (m *Model) shift() error {
 	c, cfg := m.cache, m.Config
-	keep := c.slidingSize - m.chunk
+	drop := m.pos - m.base - cfg.Window
+	if drop <= 0 {
+		return nil
+	}
+	keep := c.slidingSize - drop
 	tmp, err := m.acc.Alloc(1, cfg.Sliding.KVHeads, keep, cfg.Sliding.HeadDim)
 	if err != nil {
 		return err
@@ -894,7 +1056,7 @@ func (m *Model) shift() error {
 			continue
 		}
 		for _, t := range []*autograd.Value{c.k[i], c.v[i]} {
-			if err := m.acc.Slice(t.Y, tmp, 2, m.chunk, false); err != nil {
+			if err := m.acc.Slice(t.Y, tmp, 2, drop, false); err != nil {
 				return err
 			}
 			if err := m.acc.Zero(t.Y); err != nil {
@@ -905,7 +1067,7 @@ func (m *Model) shift() error {
 			}
 		}
 	}
-	m.base += m.chunk
+	m.base += drop
 	return nil
 }
 
@@ -1015,16 +1177,33 @@ func (m *Model) Truncate(n int) {
 	}
 	m.pos = n
 	m.tokens = m.tokens[:n]
+	// The images' tokens after n are gone.
+	for i := 0; i < len(m.images); i++ {
+		img := &m.images[i]
+		switch {
+		case img.pos >= n:
+			m.images = m.images[:i]
+		case img.pos+img.n > n:
+			img.n = n - img.pos
+			img.emb = img.emb[:img.n*m.Config.Width]
+		}
+	}
 }
 
-// embed looks up the tokens' embeddings, (1, len(tokens), Width), which are
-// scaled by √Width.
-func (m *Model) embed(tokens []int) (*array.AF32, error) {
+// embed looks up the embeddings of tokens at positions from pos, (1,
+// len(tokens), Width): the tokens', scaled by √Width, or for images' tokens,
+// theirs.
+func (m *Model) embed(tokens []int, pos int) (*array.AF32, error) {
 	w := m.Config.Width
 	scale := float32(math.Sqrt(float64(w)))
 	x := array.MakeAF32(1, len(tokens), w)
 	for i, id := range tokens {
 		row := x.V[i*w : (i+1)*w]
+		if k := m.imageAt(pos + i); k >= 0 {
+			img := m.images[k]
+			copy(row, img.emb[(pos+i-img.pos)*w:])
+			continue
+		}
 		if err := m.w.row(embedding, id, row); err != nil {
 			return nil, err
 		}
@@ -1054,7 +1233,8 @@ func (m *Model) Close() {
 	}
 	m.in.Close()
 	autograd.Release(m.parameters()...)
-	m.steps, m.cache, m.tokens, m.pos, m.written, m.base = nil, nil, nil, 0, 0, 0
+	m.steps, m.cache, m.tokens, m.images, m.pos, m.written, m.base = nil, nil, nil, nil, 0, 0, 0
+	m.vision = nil
 	m.slotsSliding, m.slotsGlobal = nil, nil
 	m.layers, m.norm, m.out, m.zeros = nil, nil, matrix{}, nil
 	m.w.close()

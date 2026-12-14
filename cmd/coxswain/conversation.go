@@ -212,12 +212,15 @@ func (c *Conversation) AddSystemMessage(content string) {
 	c.notifySubscribersLocked()
 }
 
-func (c *Conversation) AddUserMessage(content string) {
+// AddUserMessage adds a message from the user, with images, which the
+// model has to be able to see.
+func (c *Conversation) AddUserMessage(content string, images ...llm.Image) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	c.unsubmittedMessages = append(c.unsubmittedMessages, llm.Message{
 		Role:    llm.User,
 		Content: content,
+		Images:  images,
 	})
 	c.notifySubscribersLocked()
 }

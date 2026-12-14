@@ -3,6 +3,8 @@ package llm
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"sync"
@@ -22,6 +24,24 @@ type Model interface {
 	Len() int
 	// MaxContext returns the most tokens that the context can hold.
 	MaxContext() int
+}
+
+// VisionModel is a Model that can see images: runs of tokens in its context
+// stand for images, which it's given with them.
+type VisionModel interface {
+	Model
+	// PrepareImage reads an image file, and returns it ready for
+	// AppendImages.
+	PrepareImage(img Image) (PreparedImage, error)
+	// AppendImages is Append for tokens with images' tokens among them:
+	// those of each of images, in order (see PreparedImage.Tokens).
+	AppendImages(tokens []int, images []PreparedImage) ([]float32, error)
+}
+
+// PreparedImage is an image ready for a VisionModel.
+type PreparedImage interface {
+	// Tokens returns the tokens that stand for the image in the context.
+	Tokens() []int
 }
 
 // Tokenizer converts between text and a model's tokens.
@@ -47,6 +67,10 @@ type Format struct {
 	ThinkHeader          string
 	// Tools is how the model calls tools, or nil if it can't.
 	Tools *ToolFormat
+	// ImageToken is the token that Render writes for each image, in
+	// place of the image's tokens (see PreparedImage), or 0 if the
+	// model can't see images, which needs a VisionModel.
+	ImageToken int
 }
 
 // ToolFormat is how a model writes its tool calls in a reply.
@@ -69,7 +93,8 @@ type ToolFormat struct {
 // the model's context, so that the next request runs only the tokens after
 // those that it has in common with them. A chat that adds to the last one
 // runs only what was added, and the end of the last reply (whose reasoning
-// is dropped from the chat).
+// is dropped from the chat). An image's tokens are in common only with the
+// same image's, and only if all of them are.
 //
 // It handles one request at a time. The model mustn't be used otherwise
 // while the ChatModel is.
@@ -78,8 +103,13 @@ type ChatModel struct {
 	format Format
 
 	mu sync.Mutex
-	// context are the tokens in the model's context.
+	// context are the tokens in the model's context, and images, for each,
+	// the key of the image that it's part of (see withImages), or 0.
 	context []int
+	images  []uint64
+	// prepared are the images of the last chat, by the hash of their
+	// files.
+	prepared map[uint64]PreparedImage
 }
 
 var _ Chatter = (*ChatModel)(nil)
@@ -94,6 +124,12 @@ func NewChatModel(m Model, format Format) *ChatModel {
 // CanCallTools reports whether the model can call tools.
 func (c *ChatModel) CanCallTools() bool { return c.format.Tools != nil }
 
+// CanSeeImages reports whether the model can see images (see Message.Images).
+func (c *ChatModel) CanSeeImages() bool {
+	_, ok := c.model.(VisionModel)
+	return ok && c.format.ImageToken != 0
+}
+
 // Reset empties the model's context.
 func (c *ChatModel) Reset() {
 	c.mu.Lock()
@@ -103,7 +139,7 @@ func (c *ChatModel) Reset() {
 
 func (c *ChatModel) reset() {
 	c.model.Truncate(0)
-	c.context = nil
+	c.context, c.images = nil, nil
 }
 
 // Chat implements Chatter. If ctx is cancelled during the reply, it returns
@@ -122,7 +158,10 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 	if err != nil {
 		return nil, err
 	}
-	prompt := c.format.Tokenizer.Encode(text)
+	prompt, images, byKey, prepared, err := c.withImages(c.format.Tokenizer.Encode(text), req.Messages)
+	if err != nil {
+		return nil, err
+	}
 	if len(prompt) == 0 {
 		return nil, fmt.Errorf("llm: empty prompt")
 	}
@@ -134,8 +173,12 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 	// Keep what the context has in common with the prompt, but at least
 	// the prompt's last token has to be run, for its logits.
 	n := 0
-	for n < min(len(c.context), len(prompt)-1) && c.context[n] == prompt[n] {
+	for n < min(len(c.context), len(prompt)-1) && c.context[n] == prompt[n] && c.images[n] == images[n] {
 		n++
+	}
+	// Not in the middle of an image, which is run whole.
+	for n > 0 && images[n] != 0 && images[n-1] == images[n] {
+		n--
 	}
 	resp := &ChatResponse{
 		Message:         Message{Role: Assistant},
@@ -144,13 +187,25 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 	}
 	start := time.Now()
 	c.model.Truncate(n)
-	c.context = c.context[:n]
-	logits, err := c.model.Append(prompt[n:])
+	c.context, c.images = c.context[:n], c.images[:n]
+	var logits []float32
+	if vm, ok := c.model.(VisionModel); ok && c.format.ImageToken != 0 {
+		var imgs []PreparedImage
+		for i := n; i < len(prompt); i++ {
+			if images[i] != 0 && (i == n || images[i-1] != images[i]) {
+				imgs = append(imgs, byKey[images[i]])
+			}
+		}
+		logits, err = vm.AppendImages(prompt[n:], imgs)
+	} else {
+		logits, err = c.model.Append(prompt[n:])
+	}
 	if err != nil {
 		c.reset()
 		return nil, err
 	}
-	c.context = append(c.context, prompt[n:]...)
+	c.context, c.images = append(c.context, prompt[n:]...), append(c.images, images[n:]...)
+	c.prepared = prepared
 	resp.PromptDuration = time.Since(start)
 
 	start = time.Now()
@@ -211,8 +266,60 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 			c.reset()
 			return finish("", err)
 		}
-		c.context = append(c.context, id)
+		c.context, c.images = append(c.context, id), append(c.images, 0)
 	}
+}
+
+// withImages replaces the image tokens of a prompt with its messages'
+// images' tokens.  It returns, for each token of the result, the key of the
+// image it's part of, or 0: a hash of the image's file and its place in the
+// chat, so that two images in a row have different keys.  And it returns the
+// images, prepared, by key and by the hash of their files.
+func (c *ChatModel) withImages(prompt []int, msgs []Message) (_ []int, keys []uint64, byKey, byHash map[uint64]PreparedImage, _ error) {
+	var imgs []Image
+	for _, m := range msgs {
+		imgs = append(imgs, m.Images...)
+	}
+	vm, ok := c.model.(VisionModel)
+	if len(imgs) > 0 && (!ok || c.format.ImageToken == 0) {
+		return nil, nil, nil, nil, ErrImagesUnsupported
+	}
+	out := make([]int, 0, len(prompt))
+	keys = make([]uint64, 0, len(prompt))
+	byKey, byHash = map[uint64]PreparedImage{}, map[uint64]PreparedImage{}
+	next := 0
+	for _, id := range prompt {
+		if c.format.ImageToken == 0 || id != c.format.ImageToken {
+			out, keys = append(out, id), append(keys, 0)
+			continue
+		}
+		if next == len(imgs) {
+			return nil, nil, nil, nil, fmt.Errorf("llm: the chat has more image tokens than its %d images", len(imgs))
+		}
+		sum := sha256.Sum256(imgs[next])
+		h := binary.LittleEndian.Uint64(sum[:])
+		p, ok := byHash[h]
+		if !ok {
+			if p, ok = c.prepared[h]; !ok {
+				var err error
+				if p, err = vm.PrepareImage(imgs[next]); err != nil {
+					return nil, nil, nil, nil, fmt.Errorf("llm: image %d: %w", next+1, err)
+				}
+			}
+			byHash[h] = p
+		}
+		// Never 0, which means text.
+		key := (h + uint64(next)*0x9e3779b97f4a7c15) | 1
+		byKey[key] = p
+		next++
+		for _, t := range p.Tokens() {
+			out, keys = append(out, t), append(keys, key)
+		}
+	}
+	if next != len(imgs) {
+		return nil, nil, nil, nil, fmt.Errorf("llm: the chat has %d images, but its prompt has places for %d", len(imgs), next)
+	}
+	return out, keys, byKey, byHash, nil
 }
 
 // hasTools reports whether a request has tools, or tool calls or results.

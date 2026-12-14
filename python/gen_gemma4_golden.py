@@ -29,6 +29,14 @@ Subcommands:
           what fits in memory; the Go model computes in fp32, so they agree
           only loosely.
 
+  vision  The test image, models/gemma4/testdata/shapes.png (committed),
+          drawn if it's missing, and a chat with it as the processor and the
+          first 6 layers of the real model (with the vision embedder) see
+          it, in fp32 on the CPU: the prompt's text and tokens, the
+          processor's patches and their positions, the image's embeddings,
+          and the logits of the last token and the 3 after it. Written to
+          testdata/golden/gemma4_vision.safetensors (gitignored).
+
 The Go model stores matrices in F8_E4M3 with a scale per row, so the
 reference runs in fp32 with matrices that went through that rounding (see
 fp8_rows), and the bf16 embeddings for the input.
@@ -500,6 +508,102 @@ def cmd_chat(args):
     write_tensors(os.path.join(GOLDEN, "gemma4_chat.safetensors"), out)
 
 
+VISION_QUESTION = "What shapes are in this picture, and what colors are they?"
+VISION_ANSWER = "There is a red circle"  # tokens run after the prompt, as LAYERS_EXTRA are
+
+
+def shapes_image():
+    """The test image, drawn if it's missing: shapes on a gradient, 1000x700,
+    which the processor shrinks a little, to 280 patches."""
+    path = os.path.join(REPO, "models/gemma4/testdata/shapes.png")
+    if not os.path.exists(path):
+        from PIL import Image, ImageDraw
+
+        w, h = 1000, 700
+        img = Image.new("RGB", (w, h))
+        px = img.load()
+        for y in range(h):
+            for x in range(w):
+                px[x, y] = (40 + x * 60 // w, 90 + y * 80 // h, 200)
+        d = ImageDraw.Draw(img)
+        d.ellipse((120, 160, 420, 460), fill=(220, 30, 30))
+        d.rectangle((560, 120, 860, 420), fill=(250, 210, 40))
+        d.polygon([(300, 640), (500, 480), (700, 640)], fill=(30, 160, 60))
+        img.save(path, optimize=True)
+        print("wrote", path)
+    return path
+
+
+def cmd_vision(args):
+    from PIL import Image
+    from safetensors import safe_open
+    from transformers import AutoProcessor
+    from transformers.models.gemma4_unified.configuration_gemma4_unified import Gemma4UnifiedConfig
+    from transformers.models.gemma4_unified.modeling_gemma4_unified import Gemma4UnifiedForConditionalGeneration
+
+    d = model_dir()
+    image = Image.open(shapes_image()).convert("RGB")
+    proc = AutoProcessor.from_pretrained(d)
+    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": VISION_QUESTION}]}]
+    text = proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = proc(text=[text], images=[[image]], return_tensors="pt")
+    answer = proc.tokenizer(VISION_ANSWER, add_special_tokens=False)["input_ids"]
+    ids = inputs["input_ids"][0].tolist() + answer[:LAYERS_EXTRA]
+    types = torch.cat([inputs["mm_token_type_ids"], torch.zeros(1, LAYERS_EXTRA, dtype=torch.long)], 1)
+
+    cfg = Gemma4UnifiedConfig.from_pretrained(d)
+    t = cfg.text_config
+    t.num_hidden_layers = LAYERS
+    t.layer_types = t.layer_types[:LAYERS]
+    t._attn_implementation = "eager"
+    cfg.tie_word_embeddings = False
+    model = Gemma4UnifiedForConditionalGeneration(cfg).float().eval()
+
+    sd, text_sd = {}, {}
+    p = "model.language_model."
+    with safe_open(os.path.join(d, "model.safetensors"), "pt") as f:
+        for k in f.keys():
+            if k.startswith(p):
+                rest = k[len(p) :]
+                if rest.startswith("layers.") and int(rest.split(".")[1]) >= LAYERS:
+                    continue
+                text_sd[k] = f.get_tensor(k)
+            else:
+                # As from_pretrained renames them.
+                name = k.replace("model.vision_embedder.", "model.embed_vision.").replace(
+                    "model.embed_vision.embedding_projection", "model.embed_vision.multimodal_embedder.embedding_projection")
+                sd[name] = f.get_tensor(k).float()
+    for k, v in fp8_reference(text_sd).items():
+        sd[p + k[len("model.") :] if k.startswith("model.") else k] = v
+    del text_sd
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    assert not unexpected and all("rotary" in k for k in missing), (missing, unexpected)
+    del sd
+
+    n = int((inputs["image_position_ids"][0] != -1).all(-1).sum())
+    with torch.no_grad():
+        features = model.model.get_image_features(inputs["pixel_values"], inputs["image_position_ids"]).pooler_output[0]
+        out = model(
+            input_ids=torch.tensor([ids]),
+            pixel_values=inputs["pixel_values"],
+            image_position_ids=inputs["image_position_ids"],
+            mm_token_type_ids=types,
+            use_cache=False,
+            logits_to_keep=LAYERS_EXTRA + 1,
+        )
+    write_tensors(
+        os.path.join(GOLDEN, "gemma4_vision.safetensors"),
+        {
+            "text": torch.tensor(list(text.encode()), dtype=torch.int32),
+            "tokens": torch.tensor(ids, dtype=torch.int32),
+            "pixels": inputs["pixel_values"][0, :n].float().contiguous(),
+            "positions": inputs["image_position_ids"][0, :n].to(torch.int32).contiguous(),
+            "embeddings": features.float().contiguous(),
+            "logits": out.logits[0].float(),
+        },
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -507,6 +611,7 @@ def main():
     sub.add_parser("tiny").set_defaults(fn=cmd_tiny)
     sub.add_parser("layers").set_defaults(fn=cmd_layers)
     sub.add_parser("chat").set_defaults(fn=cmd_chat)
+    sub.add_parser("vision").set_defaults(fn=cmd_vision)
     args = p.parse_args()
     args.fn(args)
 

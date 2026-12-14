@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +26,8 @@ type Options struct {
 	MaxTokens int
 	// Stats logs the speed after each reply.
 	Stats bool
+	// Images are sent with the first message, of each chat.
+	Images []llm.Image
 }
 
 // Run answers prompt and returns, if it isn't empty. Otherwise it reads
@@ -85,7 +88,11 @@ func (s *session) reset() {
 // reply adds a message from the user to the chat, and writes the reply as
 // it's generated.
 func (s *session) reply(ctx context.Context, msg string) error {
-	msgs := append(s.msgs, llm.Message{Role: llm.User, Content: msg})
+	user := llm.Message{Role: llm.User, Content: msg}
+	if !slices.ContainsFunc(s.msgs, func(m llm.Message) bool { return m.Role == llm.User }) {
+		user.Images = s.opts.Images
+	}
+	msgs := append(s.msgs, user)
 	updates := make(chan llm.Delta)
 	done := make(chan error, 1)
 	go func() {

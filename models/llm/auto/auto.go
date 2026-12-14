@@ -140,7 +140,8 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 // strings and sampling parameters are its Modelfile's, and its chat template
 // is the one Ollama would choose (see ollama.Model.PrefersGGUFTemplate):
 // the Modelfile's, or the GGUF file's, which is taken to be Gemma 4's own.
-// The sampler is the same with thinking or without.
+// The sampler is the same with thinking or without.  It sees images if
+// the model has a vision projector and Gemma 4's own template.
 func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 	om, err := ollama.Find(name)
 	if err != nil {
@@ -162,7 +163,7 @@ func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, err
 		return nil, fmt.Errorf("%s (%s): %w", om.Name, om.Weights, err)
 	}
 	var render func([]llm.Message, []llm.ToolSpec, bool) (string, error)
-	tools := true
+	tools, images := true, true
 	if om.PrefersGGUFTemplate(chatTemplate) {
 		// Gemma 4's template, which RenderChat implements, though a
 		// GGUF's may have thinking turned off for good.
@@ -177,8 +178,8 @@ func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, err
 		}
 		// Ollama's templates leave <bos> to the tokenizer, as
 		// llama.cpp's add_bos_token says.  Tools aren't supported in
-		// them.
-		tools = false
+		// them, or images.
+		tools, images = false, false
 		render = func(msgs []llm.Message, _ []llm.ToolSpec, think bool) (string, error) {
 			s, err := tmpl.Render(msgs, think)
 			return bos + s, err
@@ -192,7 +193,7 @@ func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, err
 		opts.MaxContext = 8192
 	}
 
-	g, err := gemma4.LoadGGUF(acc, om.Weights, gemma4.Options{MaxContext: opts.MaxContext})
+	g, err := gemma4.LoadGGUF(acc, om.Weights, gemma4.Options{MaxContext: opts.MaxContext, Projector: om.Projector})
 	if err != nil {
 		return nil, err
 	}
@@ -204,6 +205,9 @@ func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, err
 	format.Render = render
 	if !tools {
 		format.Tools = nil
+	}
+	if v := g.Vision(); v != nil && images {
+		format.ImageToken = v.ImageToken
 	}
 	for _, stop := range om.Params.Stop {
 		id, ok := tok.Token(stop)

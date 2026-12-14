@@ -43,6 +43,8 @@ type Info struct {
 	Thinking bool
 	// Tools is whether the model can call tools.
 	Tools bool
+	// Vision is whether the model can see images (see llm.Message.Images).
+	Vision bool
 }
 
 // Info asks the server about the model.
@@ -59,6 +61,7 @@ func (c *Chatter) Info(ctx context.Context) (*Info, error) {
 		Sampler:  s,
 		Thinking: slices.Contains(resp.Capabilities, model.CapabilityThinking),
 		Tools:    slices.Contains(resp.Capabilities, model.CapabilityTools),
+		Vision:   slices.Contains(resp.Capabilities, model.CapabilityVision),
 	}, nil
 }
 
@@ -148,6 +151,9 @@ func toOllama(req *llm.ChatRequest) ([]olapi.Message, olapi.Tools, error) {
 			Thinking:   m.Thinking,
 			ToolCallID: m.ToolCallID,
 			ToolName:   m.ToolName,
+		}
+		for _, img := range m.Images {
+			om.Images = append(om.Images, olapi.ImageData(img))
 		}
 		for i, tc := range m.ToolCalls {
 			args := olapi.NewToolCallFunctionArguments()

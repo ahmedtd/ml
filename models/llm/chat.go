@@ -23,6 +23,10 @@ const (
 type Message struct {
 	Role    Role
 	Content string
+	// Images are pictures in a message from the user, which the model
+	// sees before its Content. A Chatter whose model can't see them
+	// returns ErrImagesUnsupported.
+	Images []Image
 	// Thinking is an assistant's reasoning before its Content. As the
 	// models' chat templates do, it's only shown to the model again for
 	// messages after the last from the user, such as those of a reply that
@@ -35,6 +39,9 @@ type Message struct {
 	// that it's the result of.
 	ToolCallID, ToolName string
 }
+
+// Image is an image file, such as a PNG or JPEG.
+type Image []byte
 
 // ToolSpec describes a tool that a model may call.
 type ToolSpec struct {
@@ -129,3 +136,7 @@ var ErrContextFull = errors.New("llm: the chat is too long for the model's conte
 // ErrToolsUnsupported is returned by a Chatter that can't call tools, for a
 // request with tools, or with tool calls or results in its chat.
 var ErrToolsUnsupported = errors.New("llm: the model can't call tools")
+
+// ErrImagesUnsupported is returned for a chat with images by a Chatter
+// whose model can't see them.
+var ErrImagesUnsupported = errors.New("llm: the model can't see images")
