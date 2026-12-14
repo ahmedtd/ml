@@ -74,6 +74,36 @@ func (m *MappedSafeTensors) View16(name string) ([]uint16, string, error) {
 	return unsafe.Slice((*uint16)(unsafe.Pointer(&b[0])), len(b)/2), info.DType, nil
 }
 
+// View32 returns the named tensor, which must be stored as F32, as a slice
+// of its values in the mapped file.  The slice is read-only: writing to it
+// faults.
+func (m *MappedSafeTensors) View32(name string) ([]float32, error) {
+	info, ok := m.Tensors[name]
+	if !ok {
+		return nil, fmt.Errorf("no tensor named %q", name)
+	}
+	if info.DType != "F32" {
+		return nil, fmt.Errorf("tensor %q is %s, not F32", name, info.DType)
+	}
+	begin := m.dataStart + int64(info.DataOffsets[0])
+	end := m.dataStart + int64(info.DataOffsets[1])
+	if end > int64(len(m.data)) {
+		return nil, fmt.Errorf("tensor %q extends past the end of the file", name)
+	}
+	if begin%4 != 0 {
+		a, err := m.ReadAF32(name)
+		if err != nil {
+			return nil, err
+		}
+		return a.V, nil
+	}
+	if begin == end {
+		return []float32{}, nil
+	}
+	b := m.data[begin:end]
+	return unsafe.Slice((*float32)(unsafe.Pointer(&b[0])), len(b)/4), nil
+}
+
 // View8 returns the named tensor, which must be stored as F8_E4M3, as a slice
 // of its raw bits in the mapped file.  The slice is read-only: writing to it
 // faults.

@@ -3,14 +3,18 @@
 // CLIPTextEncode, ModelSamplingAuraFlow (shift 3), KSampler (res_multistep,
 // simple, cfg 1), and VAEDecode.
 //
-//	go run ./cmd/zimage-generate -model .../z_image_turbo_bf16.safetensors \
-//		-prompt "a red fox in the snow" -o fox.jpg
+//	go run ./cmd/zimage-generate -prompt "a red fox in the snow" -o fox.jpg
 //
-// -model is the diffusion model, with BF16, F16 or unscaled fp8 (F8_E4M3)
-// weights. The text encoder and the VAE are -text-encoder and -vae; by default
-// they're found as ComfyUI lays them out, next to the model's directory:
-// ../text_encoders/qwen_3_4b.safetensors and ../vae/ae.safetensors. Each stage
-// loads its model and frees it before the next.
+// -model is the model as Tongyi releases it, by default
+// Tongyi-MAI/Z-Image-Turbo in the Hugging Face cache ("hf download
+// Tongyi-MAI/Z-Image-Turbo"), or a directory with the same layout: its
+// transformer, text_encoder and vae directories. It can also be ComfyUI's
+// diffusion model, a .safetensors file with BF16, F16 or unscaled fp8
+// (F8_E4M3) weights; the text encoder and VAE are then found as ComfyUI lays
+// them out, next to the model's directory:
+// ../text_encoders/qwen_3_4b.safetensors and ../vae/ae.safetensors.
+// -text-encoder and -vae override where they're found. Each stage loads its
+// model and frees it before the next.
 //
 // On GPUs with tensor cores, sampling multiplies matrices in bf16, which is
 // many times faster; -fp32 turns that off.
@@ -32,15 +36,16 @@ import (
 
 	"github.com/ahmedtd/ml/cmd/internal/imagegen"
 	"github.com/ahmedtd/ml/models/flux"
+	"github.com/ahmedtd/ml/models/hfhub"
 	"github.com/ahmedtd/ml/models/zimage"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
 var (
-	model    = flag.String("model", "", "the diffusion model, a Z-Image-Turbo .safetensors file (required)")
-	textPath = flag.String("text-encoder", "", "Qwen3-4B .safetensors (default: ../text_encoders/qwen_3_4b.safetensors from -model's directory)")
-	vaePath  = flag.String("vae", "", "VAE .safetensors (default: ../vae/ae.safetensors from -model's directory)")
+	model    = flag.String("model", "Tongyi-MAI/Z-Image-Turbo", "the model's directory, its name in the Hugging Face cache, or ComfyUI's diffusion model .safetensors")
+	textPath = flag.String("text-encoder", "", "the text encoder, Qwen3-4B: a directory or .safetensors file (default: -model's)")
+	vaePath  = flag.String("vae", "", "the VAE: a directory or .safetensors file (default: -model's)")
 	prompt   = flag.String("prompt", "", "the prompt (required)")
 	size     = flag.String("size", "1024x1024", "image size, WIDTHxHEIGHT, multiples of 16")
 	steps    = flag.Int("steps", zimage.DefaultSteps, "sampling steps")
@@ -51,6 +56,9 @@ var (
 	quality  = flag.Int("quality", 95, "JPEG quality, 1 to 100")
 )
 
+// ditPath is the diffusion model's file or directory.
+var ditPath string
+
 func main() {
 	flag.Parse()
 	if err := run(); err != nil {
@@ -59,8 +67,8 @@ func main() {
 }
 
 func run() error {
-	if *model == "" || *prompt == "" {
-		return fmt.Errorf("-model and -prompt are required")
+	if *prompt == "" {
+		return fmt.Errorf("-prompt is required")
 	}
 	if *steps < 1 || *shift <= 0 || *quality < 1 || *quality > 100 {
 		return fmt.Errorf("want -steps of at least 1, -shift above 0, and -quality from 1 to 100")
@@ -69,15 +77,29 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	// ComfyUI's layout: models/{diffusion_models,text_encoders,vae}.
-	modelsDir := filepath.Dir(filepath.Dir(*model))
+	var text, vae string
+	if st, err := os.Stat(*model); err == nil && !st.IsDir() {
+		// ComfyUI's layout: models/{diffusion_models,text_encoders,vae}.
+		ditPath = *model
+		modelsDir := filepath.Dir(filepath.Dir(*model))
+		text = filepath.Join(modelsDir, "text_encoders", "qwen_3_4b.safetensors")
+		vae = filepath.Join(modelsDir, "vae", "ae.safetensors")
+	} else {
+		dir, err := hfhub.Resolve(*model)
+		if err != nil {
+			return err
+		}
+		ditPath = filepath.Join(dir, "transformer")
+		text = filepath.Join(dir, "text_encoder")
+		vae = filepath.Join(dir, "vae")
+	}
 	if *textPath == "" {
-		*textPath = filepath.Join(modelsDir, "text_encoders", "qwen_3_4b.safetensors")
+		*textPath = text
 	}
 	if *vaePath == "" {
-		*vaePath = filepath.Join(modelsDir, "vae", "ae.safetensors")
+		*vaePath = vae
 	}
-	for _, p := range []string{*model, *textPath, *vaePath} {
+	for _, p := range []string{ditPath, *textPath, *vaePath} {
 		if _, err := os.Stat(p); err != nil {
 			return err
 		}
@@ -128,7 +150,7 @@ func sample(acc *wgpuops.Accelerator, txt, noise *array.AF32) (*array.AF32, erro
 		// The VAE is fast enough in fp32.
 		defer acc.SetBF16(false)
 	}
-	dit, err := zimage.LoadDiT(acc, *model, zimage.Turbo)
+	dit, err := zimage.LoadDiT(acc, ditPath, zimage.Turbo)
 	if err != nil {
 		return nil, err
 	}

@@ -5,8 +5,10 @@ package stream
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
@@ -28,7 +30,7 @@ type Weights struct {
 	Extra map[string]Tensor16
 
 	acc    toolbox.Accelerator
-	file   *array.MappedSafeTensors
+	file   *array.MappedCheckpoint
 	prefix string // before every tensor name in file
 
 	// streamed are the block leaves' own tensors, which blocks are streamed
@@ -45,9 +47,10 @@ type Tensor16 struct {
 	Shape []int
 }
 
-// Open maps the checkpoint at path, until Close.
+// Open maps the checkpoint at path, a file or a directory (see
+// array.MapCheckpoint), until Close.
 func Open(acc toolbox.Accelerator, path string) (*Weights, error) {
-	file, err := array.MapSafeTensors(path)
+	file, err := array.MapCheckpoint(path)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +59,7 @@ func Open(acc toolbox.Accelerator, path string) (*Weights, error) {
 
 // New is Open for a checkpoint that's already mapped. Weights takes ownership
 // of it.
-func New(acc toolbox.Accelerator, file *array.MappedSafeTensors) *Weights {
+func New(acc toolbox.Accelerator, file *array.MappedCheckpoint) *Weights {
 	return &Weights{
 		acc:      acc,
 		file:     file,
@@ -85,6 +88,26 @@ func (w *Weights) FindPrefix(name string) bool {
 	return false
 }
 
+// Alias adds a tensor named name to the checkpoint, which is src, as
+// array.MappedCheckpoint.Alias. Neither name has the checkpoint's prefix (see
+// FindPrefix).
+func (w *Weights) Alias(name, src string) error {
+	return w.file.Alias(w.prefix+name, w.prefix+src)
+}
+
+// Names returns the names of the checkpoint's tensors, without its prefix,
+// sorted.
+func (w *Weights) Names() []string {
+	var names []string
+	for name := range w.file.Tensors {
+		if n, ok := strings.CutPrefix(name, w.prefix); ok {
+			names = append(names, n)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
 // Info returns the shape and type of a tensor in the checkpoint.
 func (w *Weights) Info(name string) (array.SafeTensorInfo, bool) {
 	info, ok := w.file.Tensors[w.prefix+name]
@@ -107,9 +130,9 @@ func (w *Weights) CheckFormats() error {
 			continue
 		}
 		switch info.DType {
-		case "BF16", "F16", "F8_E4M3":
+		case "BF16", "F16", "F8_E4M3", "F32":
 		default:
-			return fmt.Errorf("%s is %s; only BF16, F16 and F8_E4M3 weights are supported", name, info.DType)
+			return fmt.Errorf("%s is %s; only BF16, F16, F8_E4M3 and F32 weights are supported", name, info.DType)
 		}
 	}
 	return nil
@@ -163,8 +186,8 @@ func (w *Weights) Reset() {
 }
 
 // Leaf returns the leaf for a checkpoint tensor: as stored (16-bit or
-// 8-bit) for matrices, which are the bulk of the weights, and F32 for vectors
-// (biases and norm scales). Its initial value is the tensor named prefix+suffix; for a
+// 8-bit) for matrices, which are the bulk of the weights, or rounded to BF16
+// if they're F32, and F32 for vectors (biases and norm scales). Its initial value is the tensor named prefix+suffix; for a
 // streamed block, other blocks' values are loaded into it with LoadBlock.
 func (w *Weights) Leaf(leaves map[string]*autograd.Value, prefix, suffix string) *autograd.Value {
 	if v, ok := leaves[suffix]; ok {
@@ -188,11 +211,11 @@ func (w *Weights) Leaf(leaves map[string]*autograd.Value, prefix, suffix string)
 		}
 		v = autograd.Concrete8(bits, info.Shape...)
 	} else if len(info.Shape) == 2 {
-		bits, dtype, err := w.file.View16(name)
+		bits, dtype, err := w.view16(name)
 		if err != nil {
 			panic(fmt.Sprintf("stream: %v", err))
 		}
-		v = autograd.Concrete16(dtypeOf(dtype), bits, info.Shape...)
+		v = autograd.Concrete16(dtype, bits, info.Shape...)
 	} else {
 		a, err := w.file.ReadAF32(name)
 		if err != nil {
@@ -202,6 +225,30 @@ func (w *Weights) Leaf(leaves map[string]*autograd.Value, prefix, suffix string)
 	}
 	leaves[suffix] = v
 	return v
+}
+
+// view16 returns a matrix's 16-bit values: as stored, or rounded to BF16 if
+// they're F32.
+func (w *Weights) view16(name string) ([]uint16, tensor.DType, error) {
+	if w.file.Tensors[name].DType != "F32" {
+		bits, dtype, err := w.file.View16(name)
+		return bits, dtypeOf(dtype), err
+	}
+	values, err := w.file.View32(name)
+	if err != nil {
+		return nil, 0, err
+	}
+	// Converting is limited by memory bandwidth, so it's split between
+	// the CPUs.
+	bits := make([]uint16, len(values))
+	n := runtime.GOMAXPROCS(0)
+	var wg sync.WaitGroup
+	for i := range n {
+		lo, hi := i*len(values)/n, (i+1)*len(values)/n
+		wg.Go(func() { array.F32ToBF16(bits[lo:hi], values[lo:hi]) })
+	}
+	wg.Wait()
+	return bits, tensor.BF16, nil
 }
 
 func dtypeOf(safetensorsDType string) tensor.DType {
@@ -332,7 +379,7 @@ func (w *Weights) uploadBlock(leaves map[string]*autograd.Value, prefix string) 
 				return fmt.Errorf("%s: %w", name, err)
 			}
 		} else if v.Init16Type.Is16() {
-			bits, _, err := w.file.View16(name)
+			bits, _, err := w.view16(name)
 			if err != nil {
 				return err
 			}

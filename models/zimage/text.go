@@ -2,6 +2,7 @@ package zimage
 
 import (
 	"fmt"
+	"os"
 	"slices"
 
 	"github.com/ahmedtd/ml/bpe"
@@ -16,9 +17,25 @@ type TextEncoder struct {
 	enc *qwen3.Model
 }
 
-// LoadTextEncoder loads Qwen3-4B (qwen_3_4b.safetensors) onto acc, where it
-// needs about 8 GB.
+// LoadTextEncoder loads the text encoder, all but the last layer of
+// Qwen3-4B, onto acc, where it needs about 8 GB. path is a directory of
+// Qwen3-4B as Hugging Face has it: the text_encoder directory of
+// Tongyi-MAI/Z-Image-Turbo, or Qwen/Qwen3-4B (see qwen3.DefaultDir). Or it's
+// a safetensors file of its weights, such as ComfyUI's qwen_3_4b.safetensors.
 func LoadTextEncoder(acc toolbox.Accelerator, path string) (*TextEncoder, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if st.IsDir() {
+		cfg, err := qwen3.LoadConfig(path)
+		if err != nil {
+			return nil, err
+		}
+		if cfg != qwen3.Qwen3_4B {
+			return nil, fmt.Errorf("%s isn't Qwen3-4B, which Z-Image's text encoder is", path)
+		}
+	}
 	enc, err := qwen3.Load(acc, path, qwen3.ZImage)
 	if err != nil {
 		return nil, err

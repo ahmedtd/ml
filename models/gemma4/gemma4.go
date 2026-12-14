@@ -17,7 +17,6 @@ package gemma4
 import (
 	"fmt"
 	"math"
-	"path/filepath"
 	"slices"
 	"sync"
 
@@ -82,7 +81,7 @@ type Model struct {
 
 	mu     sync.Mutex
 	acc    toolbox.Accelerator
-	file   *array.MappedSafeTensors // nil once closed
+	file   *array.MappedCheckpoint // nil once closed
 	opts   Options
 	layers []layer
 	norm   *autograd.Value // (Width)
@@ -121,8 +120,8 @@ type Model struct {
 const prefix = "model.language_model."
 
 // Load reads a Gemma 4 model from a directory with HF's config.json and
-// model.safetensors, as google/gemma-4-12B-it has them, and uploads its
-// weights to acc.  The checkpoint's matrices must be BF16; they're
+// model.safetensors (or shards of it: see array.MapCheckpoint), as
+// google/gemma-4-12B-it has them, and uploads its weights to acc.  The checkpoint's matrices must be BF16; they're
 // converted to F8_E4M3 with a scale per row (see
 // array.QuantizeF8E4M3Rows).  The computation is in float32.
 func Load(acc toolbox.Accelerator, dir string, opts Options) (*Model, error) {
@@ -136,8 +135,7 @@ func Load(acc toolbox.Accelerator, dir string, opts Options) (*Model, error) {
 	if opts.MaxContext == 0 {
 		opts.MaxContext = 8192
 	}
-	path := filepath.Join(dir, "model.safetensors")
-	file, err := array.MapSafeTensors(path)
+	file, err := array.MapCheckpoint(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +145,7 @@ func Load(acc toolbox.Accelerator, dir string, opts Options) (*Model, error) {
 	}
 	if err := m.load(); err != nil {
 		m.Close()
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, fmt.Errorf("%s: %w", dir, err)
 	}
 	return m, nil
 }
@@ -247,7 +245,7 @@ func (m *Model) parameters() []*autograd.Value {
 
 // loader reads tensors, remembering the first error.
 type loader struct {
-	file *array.MappedSafeTensors
+	file *array.MappedCheckpoint
 	err  error
 }
 

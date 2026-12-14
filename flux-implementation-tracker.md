@@ -7,18 +7,39 @@ takes 55 s on an RTX 5080; ComfyUI takes about 30 s.
 `cmd/zimage-generate` does the same for Z-Image-Turbo, without LoRAs. An 8-step
 1024×1024 image takes 23 s.
 
-`cmd/qwen-chat` chats with Qwen3-4B (the `qwen_3_4b.safetensors` that Z-Image
-uses), with or without thinking. Greedy generation matches HF transformers
-token for token, with logits within 5e-6 of the largest. It writes about 54
-tokens a second.
+`cmd/chat` chats with a model from its Hugging Face directory or the Hugging
+Face cache (`-model Qwen/Qwen3-4B`, the default, or `google/gemma-4-12B-it`),
+with or without thinking, sampling as the model's `generation_config.json`
+recommends. `llm/auto.Load` picks the architecture from `config.json`'s
+`model_type`; both read sharded checkpoints (`array.MapCheckpoint`).
 
-`cmd/gemma-chat` chats with Gemma 4 12B (`google/gemma-4-12B-it`, from the
-Hugging Face cache), with or without thinking. Its BF16 matrices are stored in
-F8_E4M3 with a scale per row, so that it fits in 16 GB. Against HF
-transformers given the same rounded weights, the first 6 layers agree to 3e-5,
-and the whole model (HF in bf16) to about 2% of the largest logit, with the
-same greedy tokens. It writes about 28 tokens a second, and reads prompts at
-about 107.
+- Qwen3: greedy generation matches HF transformers token for token, with
+  logits within 5e-6 of the largest. Qwen3-4B writes about 54 tokens a
+  second. The size comes from `config.json`; models with a separate
+  `lm_head` (8B and up) aren't supported.
+- Gemma 4 12B: its BF16 matrices are stored in F8_E4M3 with a scale per row,
+  so that it fits in 16 GB. Against HF transformers given the same rounded
+  weights, the first 6 layers agree to 3e-5, and the whole model (HF in bf16)
+  to about 2% of the largest logit, with the same greedy tokens. It writes
+  about 28 tokens a second, and reads prompts at about 107.
+
+Both chat through `llm.Chatter` (`gemma4.NewChat`, `qwen3.NewChat`), which
+takes a whole chat, as Ollama's API does, and sends the reply's reasoning and
+answer on a channel as they're generated. `llm.ChatModel` keeps the last chat
+in the model's context and runs only what a request adds to it. Left for
+coxswain: tool definitions and tool calls in the chat templates and replies.
+
+`cmd/zimage-generate` runs Tongyi-MAI/Z-Image-Turbo as Tongyi releases it
+(diffusers' layout, from the Hugging Face cache), or ComfyUI's files. The
+release's diffusion model is F32, which is BF16 values stored as F32: it
+matches ComfyUI's z_image_turbo_bf16.safetensors exactly, and `stream` rounds
+it to BF16 as it uploads it, which makes the first two steps take about 5 s.
+Its separate to_q, to_k and to_v are three matrix multiplies rather than
+ComfyUI's one qkv, which makes steps about 5% slower. Its VAE is
+ae.safetensors rounded to BF16. Its text encoder, like ComfyUI's
+qwen_3_4b.safetensors, is Qwen/Qwen3-4B with rows of the last layer's MLP
+zeroed (59% of `up_proj`'s, 16% of `down_proj`'s); Z-Image doesn't use that
+layer, but it's no good for chat.
 
 This file lists only what's left. The plan, design notes, measurements and
 session log are in its history: `git show a3b366f:flux-implementation-tracker.md`.
@@ -57,8 +78,8 @@ session log are in its history: `git show a3b366f:flux-implementation-tracker.md
   waits for the GPU).
 - **Going back in the context can re-run all of it.** The sliding layers keep
   the window plus up to 256 positions, so `Truncate` to further back than that
-  runs the whole context again (correctly, at prompt speed). `gemma-chat`
-  truncates to the start of every reply, as the chat template drops reasoning
+  runs the whole context again (correctly, at prompt speed). `llm.ChatModel`
+  goes back to the start of every reply, as the chat template drops reasoning
   and the empty thought from history, so a reply of more than about 256
   tokens re-runs the chat. Fix: keep the sliding caches' dropped chunks on the
   host while a truncation point is in their window, and restore them.
@@ -166,6 +187,7 @@ They also need reference outputs in `testdata/golden` (gitignored), written by
 `python/gen_gemma4_golden.py layers` and `chat`. Run those with
 `~/project/ComfyUI/venv/bin/python -I`. The Gemma 4 tests find the model in
 the Hugging Face cache, or `$ML_GEMMA4_DIR`; `chat` needs about 30 GB of RAM.
+The Qwen3 tests find Qwen/Qwen3-4B there too, or in `$ML_QWEN3_DIR`.
 
 - **To do:** one command that fetches or generates everything the tests need, so
   that they don't depend on a local ComfyUI install.

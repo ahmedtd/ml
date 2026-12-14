@@ -1,7 +1,7 @@
-// Package qwen3 runs the Qwen3 language model (Qwen3-4B,
-// qwen_3_4b.safetensors): as a text encoder, as Z-Image uses it, which returns
-// a layer's hidden states, or to predict the next token, keeping the keys and
-// values of the tokens before it in a cache.
+// Package qwen3 runs the Qwen3 language model (such as Qwen/Qwen3-4B): as a
+// text encoder, as Z-Image uses it, which returns a layer's hidden states, or
+// to predict the next token, keeping the keys and values of the tokens before
+// it in a cache.
 package qwen3
 
 import (
@@ -92,7 +92,7 @@ type Model struct {
 
 	mu     sync.Mutex
 	acc    toolbox.Accelerator
-	file   *array.MappedSafeTensors // nil once closed
+	file   *array.MappedCheckpoint // nil once closed
 	layers []layer
 	norm   *autograd.Value // (Width), with Head
 	out    *autograd.Value // (VocabSize, Width), with Head
@@ -121,13 +121,15 @@ const embedding = "model.embed_tokens.weight"
 
 // Load reads a checkpoint with HF's tensor names
 // (model.layers.0.self_attn.q_proj.weight, ...) and uploads its first
-// cfg.Layers layers to acc. Its weights must be BF16 or F16. Matrices are
+// cfg.Layers layers to acc. path is a safetensors file, or a model's
+// directory as Hugging Face has it (see array.MapCheckpoint), whose
+// config.json LoadConfig reads. Its weights must be BF16 or F16. Matrices are
 // stored that way on acc too; the computation is in float32.
 func Load(acc toolbox.Accelerator, path string, cfg Config) (*Model, error) {
 	if cfg.Heads%cfg.KVHeads != 0 {
 		return nil, fmt.Errorf("qwen3: %d query heads don't share %d key heads evenly", cfg.Heads, cfg.KVHeads)
 	}
-	file, err := array.MapSafeTensors(path)
+	file, err := array.MapCheckpoint(path)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +201,7 @@ func (e *Model) parameters() []*autograd.Value {
 
 // loader reads tensors, remembering the first error.
 type loader struct {
-	file *array.MappedSafeTensors
+	file *array.MappedCheckpoint
 	err  error
 }
 

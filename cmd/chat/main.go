@@ -1,0 +1,102 @@
+// Command chat chats with a language model on the GPU, printing its replies
+// as they're generated.
+//
+//	go run ./cmd/chat -model Qwen/Qwen3-4B -prompt "Why is the sky blue?"
+//
+// With -prompt, it answers that and exits; otherwise it reads messages from
+// the terminal, a line each, until end of input.  /reset starts a new chat.
+//
+// -model is a model's directory as Hugging Face has it, with config.json,
+// generation_config.json, tokenizer.json and its safetensors, or the name of
+// one in the Hugging Face cache, as "hf download" puts it.  These are
+// supported:
+//
+//   - Qwen3 (such as Qwen/Qwen3-4B, which needs about 9 GB of GPU memory, and
+//     288 KiB more for each token of the chat)
+//   - Gemma 4 (google/gemma-4-12B-it, which needs about 13 GB, and 32 KiB more
+//     for each token)
+//
+// The models can think before they answer; -think turns that on.  The
+// defaults of -temperature, -top-k and -top-p are the model's
+// recommendations.  -temperature 0 always picks the most likely token.
+//
+// As the models' chat templates do, the reasoning is dropped from the chat
+// once the reply is complete, so later turns see only the answers.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"time"
+
+	"github.com/ahmedtd/ml/cmd/internal/chatcli"
+	"github.com/ahmedtd/ml/models/llm/auto"
+	"github.com/ahmedtd/ml/toolbox/wgpuops"
+)
+
+var (
+	model       = flag.String("model", "Qwen/Qwen3-4B", "the model's directory, or its name in the Hugging Face cache")
+	prompt      = flag.String("prompt", "", "a message to answer, then exit; if empty, chat in the terminal")
+	system      = flag.String("system", "", "a system prompt")
+	think       = flag.Bool("think", false, "let the model reason before it answers")
+	temperature = flag.Float64("temperature", -1, "sampling temperature; 0 is greedy (default: the model's recommendation)")
+	topK        = flag.Int("top-k", -1, "sample from only the K most likely tokens; 0 is all (default: the model's recommendation)")
+	topP        = flag.Float64("top-p", -1, "sample from only the most likely tokens with this much probability (default: the model's recommendation)")
+	seed        = flag.Uint64("seed", 0, "sampling seed (0: random)")
+	maxTokens   = flag.Int("max-tokens", 4096, "the most tokens in a reply")
+	maxContext  = flag.Int("context", 8192, "the most tokens in the chat")
+	stats       = flag.Bool("stats", true, "print the speed after each reply")
+)
+
+func main() {
+	flag.Parse()
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	if *seed == 0 {
+		*seed = rand.Uint64()
+	}
+	if *maxTokens < 1 || *maxContext < 1 {
+		return fmt.Errorf("-max-tokens and -context must be at least 1")
+	}
+
+	acc, err := wgpuops.NewAccelerator(nil)
+	if err != nil {
+		return err
+	}
+	defer acc.Close()
+	start := time.Now()
+	m, err := auto.Load(acc, *model, auto.Options{MaxContext: *maxContext})
+	if err != nil {
+		return fmt.Errorf("loading %s: %w", *model, err)
+	}
+	defer m.Close()
+
+	sampler := m.Sampler(*think)
+	if *temperature >= 0 {
+		sampler.Temperature = *temperature
+	}
+	if *topK >= 0 {
+		sampler.TopK = *topK
+	}
+	if *topP >= 0 {
+		sampler.TopP = *topP
+	}
+	sampler.Rand = rand.New(rand.NewPCG(*seed, 0))
+	log.Printf("loaded %s (%s) in %v; temperature %g, top-k %d, top-p %g, seed %d",
+		m.Dir, m.Arch, time.Since(start).Round(time.Millisecond), sampler.Temperature, sampler.TopK, sampler.TopP, *seed)
+
+	return chatcli.Run(context.Background(), m, *prompt, chatcli.Options{
+		System:    *system,
+		Think:     *think,
+		Sampler:   sampler,
+		MaxTokens: *maxTokens,
+		Stats:     *stats,
+	})
+}

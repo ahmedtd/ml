@@ -64,17 +64,26 @@ func TestErrors(t *testing.T) {
 	}
 }
 
-// TestMatchesComfyUI checks Qwen3-4B against ComfyUI's text encoding for
-// Z-Image (fp32 on the CPU), on the GPU.
-func TestMatchesComfyUI(t *testing.T) {
-	dir := os.Getenv("ML_TEXT_ENCODERS_DIR")
-	if dir == "" {
-		t.Skip("ML_TEXT_ENCODERS_DIR not set")
-	}
-	path := filepath.Join(dir, "qwen_3_4b.safetensors")
-	if _, err := os.Stat(path); err != nil {
+// qwen3_4BDir returns the directory of Qwen/Qwen3-4B (see DefaultDir), or
+// skips the test if it isn't there.
+func qwen3_4BDir(t testing.TB) string {
+	t.Helper()
+	dir, err := DefaultDir()
+	if err != nil {
 		t.Skip(err)
 	}
+	if _, err := os.Stat(filepath.Join(dir, "config.json")); err != nil {
+		t.Skip(err)
+	}
+	return dir
+}
+
+// TestMatchesComfyUI checks Qwen3-4B against ComfyUI's text encoding for
+// Z-Image (fp32 on the CPU), on the GPU. ComfyUI's qwen_3_4b.safetensors
+// differs from Qwen/Qwen3-4B only in the last layer, which Z-Image doesn't
+// use.
+func TestMatchesComfyUI(t *testing.T) {
+	path := qwen3_4BDir(t)
 	refPath := filepath.Join(golden.Dir(), "zimage_text.safetensors")
 	if _, err := os.Stat(refPath); err != nil {
 		t.Skipf("%v; run python/gen_zimage_golden.py text", err)

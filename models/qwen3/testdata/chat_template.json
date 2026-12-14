@@ -1,0 +1,104 @@
+[
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of France?"
+   }
+  ],
+  "enable_thinking": false,
+  "text": "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "  Write a haiku about rain.  "
+   },
+   {
+    "role": "assistant",
+    "content": "Rain on the tin roof"
+   },
+   {
+    "role": "user",
+    "content": "Another?"
+   }
+  ],
+  "enable_thinking": false,
+  "text": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n  Write a haiku about rain.  <|im_end|>\n<|im_start|>assistant\nRain on the tin roof<|im_end|>\n<|im_start|>user\nAnother?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Think about it."
+   }
+  ],
+  "enable_thinking": true,
+  "text": "<|im_start|>user\nThink about it.<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "Greet back.",
+    "content": "Hello!"
+   },
+   {
+    "role": "user",
+    "content": "Again"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nSame.\n</think>\n\nHello!"
+   },
+   {
+    "role": "user",
+    "content": "Bye"
+   }
+  ],
+  "enable_thinking": true,
+  "text": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nAgain<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "Greet back.",
+    "content": "Hello!"
+   }
+  ],
+  "enable_thinking": true,
+  "text": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\nGreet back.\n</think>\n\nHello!<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Bye"
+   }
+  ],
+  "enable_thinking": false,
+  "text": "<|im_start|>user\nHi<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ }
+]

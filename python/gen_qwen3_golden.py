@@ -11,12 +11,15 @@ Subcommands:
         generation from it: the generated tokens, and the logits of each.
         Committed to the repo: models/qwen3/testdata/tiny_lm.safetensors.
 
-  chat  The same for Qwen3-4B (text_encoders/qwen_3_4b.safetensors) and the
-        chat prompts in CHATS, written to testdata/golden/qwen3_chat.safetensors,
-        with the prompts and replies as text in qwen3_chat.json (gitignored).
+  chat  The same for Qwen3-4B and the chat prompts in CHATS, written to
+        testdata/golden/qwen3_chat.safetensors, with the prompts and replies as
+        text in qwen3_chat.json (gitignored).
 
-Checkpoints are read from $ML_FLUX_DIR (default ~/project/ComfyUI/models), in
-ComfyUI's layout.
+  template  The chat template's text for CHAT_TEMPLATE_CASES. A small JSON
+            file committed to the repo: models/qwen3/testdata/chat_template.json.
+
+Qwen3-4B is read from $ML_QWEN3_DIR, by default the Hugging Face cache's
+snapshot of Qwen/Qwen3-4B ("hf download Qwen/Qwen3-4B").
 """
 
 import argparse
@@ -24,13 +27,20 @@ import json
 import os
 
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 
-COMFY = os.path.expanduser("~/project/ComfyUI")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODELS = os.environ.get("ML_FLUX_DIR", os.path.join(COMFY, "models"))
 GOLDEN = os.path.join(REPO, "testdata/golden")
-TOKENIZER = os.path.join(COMFY, "comfy/text_encoders/qwen25_tokenizer")
+
+
+def model_dir():
+    d = os.environ.get("ML_QWEN3_DIR")
+    if d:
+        return d
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download("Qwen/Qwen3-4B", local_files_only=True)
+
 
 # Chat prompts, as Qwen3's chat template writes them, and how many tokens to
 # generate from each.
@@ -46,6 +56,68 @@ CHATS = [
         40,
     ),
 ]
+
+
+# Chats for the chat template, as messages for apply_chat_template.
+CHAT_TEMPLATE_CASES = [
+    dict(messages=[{"role": "user", "content": "What is the capital of France?"}], enable_thinking=False),
+    dict(
+        messages=[
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "  Write a haiku about rain.  "},
+            {"role": "assistant", "content": "Rain on the tin roof"},
+            {"role": "user", "content": "Another?"},
+        ],
+        enable_thinking=False,
+    ),
+    dict(messages=[{"role": "user", "content": "Think about it."}], enable_thinking=True),
+    # Reasoning before the last query is dropped, whether it's given apart or
+    # in the content.
+    dict(
+        messages=[
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "reasoning_content": "Greet back.", "content": "Hello!"},
+            {"role": "user", "content": "Again"},
+            {"role": "assistant", "content": "<think>\nSame.\n</think>\n\nHello!"},
+            {"role": "user", "content": "Bye"},
+        ],
+        enable_thinking=True,
+    ),
+    # After it, it's kept.
+    dict(
+        messages=[
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "reasoning_content": "Greet back.", "content": "Hello!"},
+        ],
+        enable_thinking=True,
+    ),
+    # A system message other than the first.
+    dict(
+        messages=[
+            {"role": "user", "content": "Hi"},
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Bye"},
+        ],
+        enable_thinking=False,
+    ),
+]
+
+
+def cmd_template(args):
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(model_dir())
+    chats = []
+    for case in CHAT_TEMPLATE_CASES:
+        text = tok.apply_chat_template(
+            case["messages"], tokenize=False, add_generation_prompt=True, enable_thinking=case["enable_thinking"]
+        )
+        chats.append(dict(case, text=text))
+    path = os.path.join(REPO, "models/qwen3/testdata/chat_template.json")
+    with open(path, "w") as f:
+        json.dump(chats, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+    print("wrote", path)
 
 
 def write_tensors(path, out):
@@ -115,34 +187,14 @@ def cmd_tiny(args):
 
 
 def cmd_chat(args):
-    from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
+    from transformers import AutoTokenizer, Qwen3ForCausalLM
 
-    # The tokenizer that ComfyUI uses for Qwen3, with its added tokens.
-    tok = AutoTokenizer.from_pretrained(TOKENIZER)
+    tok = AutoTokenizer.from_pretrained(model_dir())
     assert tok.convert_tokens_to_ids("<think>") == 151667
-
-    cfg = Qwen3Config(
-        vocab_size=151936,
-        hidden_size=2560,
-        intermediate_size=9728,
-        num_hidden_layers=36,
-        num_attention_heads=32,
-        num_key_value_heads=8,
-        head_dim=128,
-        rope_theta=1e6,
-        rms_norm_eps=1e-6,
-        max_position_embeddings=40960,
-        tie_word_embeddings=True,
-        eos_token_id=None,
-    )
-    with torch.device("meta"):
-        model = Qwen3ForCausalLM(cfg)
-    sd = load_file(os.path.join(MODELS, "text_encoders/qwen_3_4b.safetensors"))
-    model.load_state_dict({k: v.float() for k, v in sd.items()}, strict=False, assign=True)
-    del sd
-    model.tie_weights()
-    model.model.rotary_emb = type(model.model.rotary_emb)(cfg)  # its buffers were on the meta device
-    model.eval()
+    model = Qwen3ForCausalLM.from_pretrained(model_dir(), dtype=torch.float32).eval()
+    # Generate every step greedily, without generation_config.json's end
+    # tokens, which min_new_tokens would otherwise suppress.
+    model.generation_config.eos_token_id = None
 
     out, texts = {}, []
     for i, (text, steps) in enumerate(CHATS):
@@ -164,6 +216,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("tiny").set_defaults(fn=cmd_tiny)
     sub.add_parser("chat").set_defaults(fn=cmd_chat)
+    sub.add_parser("template").set_defaults(fn=cmd_template)
     args = p.parse_args()
     args.fn(args)
 

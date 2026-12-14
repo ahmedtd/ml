@@ -70,10 +70,12 @@ type tracePoint struct {
 }
 
 // LoadVAE reads a VAE's decoder weights (all of them F32, about 200 MB).
-// Convolution weights are reordered from PyTorch's (out, in, kh, kw) to
-// (out, kh, kw, in).
+// path is a file with BFL's tensor names (ae.safetensors), or a directory of
+// diffusers' AutoencoderKL (such as the vae directory of
+// Tongyi-MAI/Z-Image-Turbo). Convolution weights are reordered from
+// PyTorch's (out, in, kh, kw) to (out, kh, kw, in).
 func LoadVAE(acc toolbox.Accelerator, path string, cfg VAEConfig) (*VAE, error) {
-	f, err := array.MapSafeTensors(path)
+	f, err := array.MapCheckpoint(path)
 	if err != nil {
 		return nil, err
 	}
@@ -90,6 +92,9 @@ func LoadVAE(acc toolbox.Accelerator, path string, cfg VAEConfig) (*VAE, error) 
 		if !ok {
 			continue
 		}
+		if key, ok = bflName(key, len(cfg.ChannelMult)); !ok {
+			return nil, fmt.Errorf("%s: unexpected tensor %s", path, name)
+		}
 		a, err := f.ReadAF32(name)
 		if err != nil {
 			return nil, err
@@ -103,6 +108,51 @@ func LoadVAE(acc toolbox.Accelerator, path string, cfg VAEConfig) (*VAE, error) 
 		return nil, fmt.Errorf("%s: no decoder weights", path)
 	}
 	return v, nil
+}
+
+// bflName returns the name in BFL's checkpoints of a decoder tensor named
+// as diffusers' AutoencoderKL names it, which has levels of resolution. BFL's
+// names are returned as they are.
+func bflName(name string, levels int) (string, bool) {
+	parts := strings.Split(name, ".")
+	at := func(i int) string {
+		if i < len(parts) {
+			return parts[i]
+		}
+		return ""
+	}
+	// The renames within a resnet or attention block.
+	inner := strings.NewReplacer(
+		"conv_shortcut.", "nin_shortcut.",
+		"group_norm.", "norm.", "to_q.", "q.", "to_k.", "k.", "to_v.", "v.", "to_out.0.", "proj_out.")
+	switch at(0) {
+	case "conv_norm_out":
+		return "norm_out." + strings.Join(parts[1:], "."), true
+	case "mid_block":
+		rest := strings.Join(parts[3:], ".")
+		switch {
+		case at(1) == "resnets" && (at(2) == "0" || at(2) == "1"):
+			return fmt.Sprintf("mid.block_%d.%s", map[string]int{"0": 1, "1": 2}[at(2)], inner.Replace(rest)), true
+		case at(1) == "attentions" && at(2) == "0":
+			return "mid.attn_1." + inner.Replace(rest), true
+		}
+		return "", false
+	case "up_blocks":
+		var k int
+		if _, err := fmt.Sscan(at(1), &k); err != nil || k < 0 || k >= levels {
+			return "", false
+		}
+		// Diffusers counts up from the lowest resolution, BFL down.
+		level := levels - 1 - k
+		switch {
+		case at(2) == "resnets":
+			return fmt.Sprintf("up.%d.block.%s.%s", level, at(3), inner.Replace(strings.Join(parts[4:], "."))), true
+		case at(2) == "upsamplers" && at(3) == "0":
+			return fmt.Sprintf("up.%d.upsample.%s", level, strings.Join(parts[4:], ".")), true
+		}
+		return "", false
+	}
+	return name, true
 }
 
 // convWeight reorders w (out, in, kh, kw) to (out, kh, kw, in).

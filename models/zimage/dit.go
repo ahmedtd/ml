@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/ahmedtd/ml/models/flux"
 	"github.com/ahmedtd/ml/models/internal/stream"
@@ -105,6 +106,11 @@ type DiT struct {
 
 	capPad, imgPad *array.AF32 // (1, Hidden): the padding tokens
 
+	// fusedQKV says whether the attention's queries, keys and values are
+	// one matrix, qkv, as in ComfyUI's checkpoints, rather than diffusers'
+	// to_q, to_k and to_v.
+	fusedQKV bool
+
 	ones *autograd.Value // (Hidden) ones, for modulation's 1 + scale
 
 	graphs map[[3]int]*ditGraphs // by the image's rows and columns of tokens, and text tokens
@@ -112,8 +118,9 @@ type DiT struct {
 
 // LoadDiT maps the checkpoint at path and prepares the model on acc. The file
 // stays mapped until Close. Its weights may be BF16, F16 or (unscaled)
-// F8_E4M3. Tensor names are ComfyUI's, optionally prefixed with
-// "model.diffusion_model.".
+// F8_E4M3. path is ComfyUI's file, whose tensor names may be prefixed with
+// "model.diffusion_model.", or the transformer directory of the diffusers
+// release (Tongyi-MAI/Z-Image-Turbo).
 func LoadDiT(acc toolbox.Accelerator, path string, cfg DiTConfig) (*DiT, error) {
 	weights, err := stream.Open(acc, path)
 	if err != nil {
@@ -143,6 +150,23 @@ func (d *DiT) init() error {
 	if !d.weights.FindPrefix("cap_embedder.1.weight") {
 		return fmt.Errorf("not a Z-Image diffusion model: no tensor cap_embedder.1.weight")
 	}
+	if err := d.alias(); err != nil {
+		return err
+	}
+	_, d.fusedQKV = d.weights.Info(jointLayers + ".0.attention.qkv.weight")
+	qkv := []struct {
+		suffix string
+		shape  []int
+	}{{"attention.qkv.weight", []int{3 * c.Hidden, c.Hidden}}}
+	if !d.fusedQKV {
+		qkv = qkv[:0]
+		for _, p := range []string{"to_q", "to_k", "to_v"} {
+			qkv = append(qkv, struct {
+				suffix string
+				shape  []int
+			}{"attention." + p + ".weight", []int{c.Hidden, c.Hidden}})
+		}
+	}
 	if err := d.weights.CheckFormats(); err != nil {
 		return err
 	}
@@ -155,17 +179,16 @@ func (d *DiT) init() error {
 		}
 	}
 	// All blocks are loaded into the same leaves.
-	for _, w := range []struct {
+	for _, w := range append(qkv, []struct {
 		suffix string
 		shape  []int
 	}{
-		{"attention.qkv.weight", []int{3 * c.Hidden, c.Hidden}},
 		{"attention.out.weight", []int{c.Hidden, c.Hidden}},
 		{"feed_forward.w1.weight", nil},
 		{"feed_forward.w2.weight", nil},
 		{"feed_forward.w3.weight", nil},
 		{"adaLN_modulation.0.weight", []int{4 * c.Hidden, c.TimeEmbed}},
-	} {
+	}...) {
 		first, ok := d.weights.Info(jointLayers + ".0." + w.suffix)
 		if !ok {
 			return fmt.Errorf("no tensor %s.0.%s", jointLayers, w.suffix)
@@ -202,6 +225,35 @@ func (d *DiT) init() error {
 		ones.V[i] = 1
 	}
 	d.ones = autograd.Concrete(ones)
+	return nil
+}
+
+// alias names the checkpoint's tensors as the model uses them, which are
+// ComfyUI's. Diffusers' names some differently, and has the attention's
+// queries, keys and values as separate to_q, to_k and to_v rather than
+// ComfyUI's qkv, which the model uses as they are (see fusedQKV).
+func (d *DiT) alias() error {
+	var aliases [][2]string // name, source
+	for _, name := range d.weights.Names() {
+		if block, ok := strings.CutSuffix(name, ".attention.to_out.0.weight"); ok {
+			aliases = append(aliases, [2]string{block + ".attention.out.weight", name})
+			continue
+		}
+		if block, part, ok := strings.Cut(name, ".attention.norm_"); ok {
+			aliases = append(aliases, [2]string{block + ".attention." + strings.TrimSuffix(part, ".weight") + "_norm.weight", name})
+			continue
+		}
+		for _, p := range [][2]string{{"all_x_embedder.2-1.", "x_embedder."}, {"all_final_layer.2-1.", "final_layer."}} {
+			if rest, ok := strings.CutPrefix(name, p[0]); ok {
+				aliases = append(aliases, [2]string{p[1] + rest, name})
+			}
+		}
+	}
+	for _, a := range aliases {
+		if err := d.weights.Alias(a[0], a[1]); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -321,7 +373,15 @@ func (d *DiT) buildBlock(kind string, pos [][3]float64) blockGraph {
 	cos, sin := autograd.Concrete(cosTable), autograd.Concrete(sinTable)
 
 	attention := func(x *autograd.Value) *autograd.Value {
-		parts := autograd.Split(linear(x, "attention.qkv"), 1, c.Hidden, c.Hidden, c.Hidden)
+		// One matrix multiply is faster than three.
+		var parts []*autograd.Value
+		if d.fusedQKV {
+			parts = autograd.Split(linear(x, "attention.qkv"), 1, c.Hidden, c.Hidden, c.Hidden)
+		} else {
+			for _, name := range []string{"attention.to_q", "attention.to_k", "attention.to_v"} {
+				parts = append(parts, linear(x, name))
+			}
+		}
 		for i, p := range parts {
 			parts[i] = autograd.Reshape(p, t, c.Heads, dh)
 		}

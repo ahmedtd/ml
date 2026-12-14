@@ -214,7 +214,8 @@ func TestCheckTensors(t *testing.T) {
 	}{
 		{name: "BF16", dtype: "BF16"},
 		{name: "prefixed fp8", prefix: "model.diffusion_model.", dtype: "F8_E4M3"},
-		{name: "F32", dtype: "F32", wantErr: "only BF16, F16 and F8_E4M3"},
+		{name: "F32", dtype: "F32"},
+		{name: "F64", dtype: "F64", wantErr: "only BF16, F16, F8_E4M3 and F32"},
 		{name: "unknown prefix", prefix: "x.", dtype: "BF16", wantErr: "not a Flux diffusion model"},
 		{name: "schnell", dtype: "BF16", wantErr: "guidance", change: func(m map[string]array.SafeTensorInfo) {
 			delete(m, "guidance_in.in_layer.weight")
@@ -241,8 +242,12 @@ func TestCheckTensors(t *testing.T) {
 			if c.change != nil {
 				c.change(m)
 			}
-			d := &DiT{Config: cfg, weights: stream.New(nil, &array.MappedSafeTensors{SafeTensorsFile: &array.SafeTensorsFile{Tensors: m}})}
-			err := d.checkTensors()
+			file, err := array.CheckpointOf(&array.MappedSafeTensors{SafeTensorsFile: &array.SafeTensorsFile{Tensors: m}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := &DiT{Config: cfg, weights: stream.New(nil, file)}
+			err = d.checkTensors()
 			if c.wantErr == "" && err != nil || c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)) {
 				t.Errorf("error %v, want %q", err, c.wantErr)
 			}

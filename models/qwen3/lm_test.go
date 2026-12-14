@@ -209,14 +209,7 @@ func TestAppendErrors(t *testing.T) {
 // CPU), on the GPU: the prompts' tokens, and the logits of each step of
 // greedy generation, given HF's tokens so far.
 func TestChatMatchesHF(t *testing.T) {
-	dir := os.Getenv("ML_TEXT_ENCODERS_DIR")
-	if dir == "" {
-		t.Skip("ML_TEXT_ENCODERS_DIR not set")
-	}
-	path := filepath.Join(dir, "qwen_3_4b.safetensors")
-	if _, err := os.Stat(path); err != nil {
-		t.Skip(err)
-	}
+	path := qwen3_4BDir(t)
 	refPath := filepath.Join(golden.Dir(), "qwen3_chat.safetensors")
 	if _, err := os.Stat(refPath); err != nil {
 		t.Skipf("%v; run python/gen_qwen3_golden.py chat", err)
@@ -283,15 +276,12 @@ func TestChatMatchesHF(t *testing.T) {
 // contexts of several lengths. Run it with -benchtime of a few tens of
 // steps (30x), since each adds to the context.
 func BenchmarkDecode(b *testing.B) {
-	dir := os.Getenv("ML_TEXT_ENCODERS_DIR")
-	if dir == "" {
-		b.Skip("ML_TEXT_ENCODERS_DIR not set")
-	}
+	dir := qwen3_4BDir(b)
 	acc, ok := golden.Accelerators(b)["wgpu"]
 	if !ok {
 		b.Skip("no GPU")
 	}
-	m, err := Load(acc, filepath.Join(dir, "qwen_3_4b.safetensors"), Qwen3_4B)
+	m, err := Load(acc, dir, Qwen3_4B)
 	if err != nil {
 		b.Fatal(err)
 	}

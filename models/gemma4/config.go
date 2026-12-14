@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"github.com/ahmedtd/ml/models/hfhub"
 )
 
 // Config is the shape of a Gemma 4 language model, from the text_config of
@@ -200,23 +201,5 @@ func DefaultDir() (string, error) {
 	if d := os.Getenv("ML_GEMMA4_DIR"); d != "" {
 		return d, nil
 	}
-	hub := os.Getenv("HF_HUB_CACHE")
-	if hub == "" {
-		home := os.Getenv("HF_HOME")
-		if home == "" {
-			h, err := os.UserHomeDir()
-			if err != nil {
-				return "", err
-			}
-			home = filepath.Join(h, ".cache/huggingface")
-		}
-		hub = filepath.Join(home, "hub")
-	}
-	repo := filepath.Join(hub, "models--google--gemma-4-12B-it")
-	// refs/main names the snapshot of the main branch.
-	ref, err := os.ReadFile(filepath.Join(repo, "refs/main"))
-	if err != nil {
-		return "", fmt.Errorf("no Gemma 4 model in the Hugging Face cache (set ML_GEMMA4_DIR): %w", err)
-	}
-	return filepath.Join(repo, "snapshots", strings.TrimSpace(string(ref))), nil
+	return hfhub.Snapshot("google/gemma-4-12B-it")
 }
