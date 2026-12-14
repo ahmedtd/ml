@@ -68,6 +68,8 @@ func TestFindAndRender(t *testing.T) {
 		{"mediaType":"application/vnd.ollama.image.template","digest":"sha256:t0"},
 		{"mediaType":"application/vnd.ollama.image.system","digest":"sha256:s0"},
 		{"mediaType":"application/vnd.ollama.image.params","digest":"sha256:p0"},
+		{"mediaType":"application/vnd.ollama.image.draft","digest":"sha256:d0"},
+		{"mediaType":"application/vnd.ollama.manifest.list.v2+json","digest":"sha256:l0"},
 		{"mediaType":"application/vnd.docker.distribution.manifest.v2+json","digest":"sha256:x0"}]}`
 	dir := filepath.Join(store, "manifests", "registry.ollama.ai", "someone", "model")
 	os.MkdirAll(dir, 0o755)
@@ -82,7 +84,7 @@ func TestFindAndRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Weights != filepath.Join(store, "blobs", "sha256-m0") || m.Family != "gemma4" || m.System != "Be brief." {
+	if m.Weights != filepath.Join(store, "blobs", "sha256-m0") || m.Draft != filepath.Join(store, "blobs", "sha256-d0") || m.Family != "gemma4" || m.System != "Be brief." {
 		t.Errorf("model %+v", m)
 	}
 	p := m.Params

@@ -78,6 +78,9 @@ type Model struct {
 	Weights string
 	// Projector is the path of its vision projector, if any.
 	Projector string
+	// Draft is the path of its draft model, a smaller GGUF model for
+	// speculative decoding, if any.
+	Draft string
 	// Family is the model family of its config, such as "gemma4".
 	Family string
 	// Template is its chat template, if any.
@@ -190,6 +193,8 @@ func parseManifest(store string, data []byte) (*Model, error) {
 			m.Weights, err = blob(l)
 		case "projector":
 			m.Projector, err = blob(l)
+		case "draft":
+			m.Draft, err = blob(l)
 		case "template":
 			m.Template, err = text(l)
 		case "system":
