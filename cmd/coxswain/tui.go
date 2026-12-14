@@ -4,24 +4,33 @@ package main
 // component library.
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"strings"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/ahmedtd/ml/models/llm"
+	"github.com/ahmedtd/ml/models/llm/auto"
+	"github.com/ahmedtd/ml/models/llm/ollamachat"
+	"github.com/ahmedtd/ml/toolbox/wgpuops"
 	"github.com/google/subcommands"
 	"github.com/muesli/reflow/wordwrap"
+	"github.com/muesli/reflow/wrap"
 	olapi "github.com/ollama/ollama/api"
 )
 
 type TUICommand struct {
-	model string
+	backend    string
+	model      string
+	think      bool
+	maxTokens  int
+	maxContext int
 }
 
 var _ subcommands.Command = (*TUICommand)(nil)
@@ -39,7 +48,11 @@ func (*TUICommand) Usage() string {
 }
 
 func (c *TUICommand) SetFlags(f *flag.FlagSet) {
-	f.StringVar(&c.model, "model", "gemma4:12b", "Ollama model name from the registry")
+	f.StringVar(&c.backend, "backend", "ollama", `where the model runs: "ollama", through an Ollama server's API, or "local", on the GPU with this repo's models`)
+	f.StringVar(&c.model, "model", "", `the model: its name in Ollama (default "gemma4:12b") with -backend ollama, or as cmd/chat's -model takes it (default "Qwen/Qwen3-4B") with -backend local`)
+	f.BoolVar(&c.think, "think", true, "let the model reason before it answers, if it can")
+	f.IntVar(&c.maxTokens, "max-tokens", 0, "the most tokens in a reply; 0 is as many as fit in the context")
+	f.IntVar(&c.maxContext, "context", 8192, "the most tokens in the chat, with -backend local")
 }
 
 func (c *TUICommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...interface{}) subcommands.ExitStatus {
@@ -51,14 +64,64 @@ func (c *TUICommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...interfac
 }
 
 func (c *TUICommand) do(ctx context.Context) error {
-	olClient, err := olapi.ClientFromEnvironment()
-	if err != nil {
-		return fmt.Errorf("while creating Ollama client: %w", err)
+	opts := ConversationOptions{
+		Think:     c.think,
+		MaxTokens: c.maxTokens,
+	}
+	tools := []Tool{
+		&HTTPTool{},
 	}
 
-	convo := NewConversation(olClient, c.model, []Tool{
-		&HTTPTool{},
-	})
+	var chatter llm.Chatter
+	switch c.backend {
+	case "ollama":
+		if c.model == "" {
+			c.model = "gemma4:12b"
+		}
+		olClient, err := olapi.ClientFromEnvironment()
+		if err != nil {
+			return fmt.Errorf("while creating Ollama client: %w", err)
+		}
+		oc := ollamachat.New(olClient, c.model)
+		info, err := oc.Info(ctx)
+		if err != nil {
+			return fmt.Errorf("while getting the model's details: %w", err)
+		}
+		opts.Sampler = info.Sampler
+		if !info.Thinking {
+			opts.Think = false
+		}
+		if !info.Tools {
+			tools = nil
+		}
+		chatter = oc
+
+	case "local":
+		if c.model == "" {
+			c.model = "Qwen/Qwen3-4B"
+		}
+		acc, err := wgpuops.NewAccelerator(nil)
+		if err != nil {
+			return fmt.Errorf("while creating accelerator: %w", err)
+		}
+		defer acc.Close()
+		m, err := auto.Load(acc, c.model, auto.Options{MaxContext: c.maxContext})
+		if err != nil {
+			return fmt.Errorf("while loading %s: %w", c.model, err)
+		}
+		defer m.Close()
+		opts.Sampler = m.Sampler(c.think)
+		opts.Sampler.Rand = rand.New(rand.NewPCG(rand.Uint64(), 0))
+		chatter = m
+		if !m.CanCallTools() {
+			tools = nil
+		}
+
+	default:
+		return fmt.Errorf("unknown -backend %q", c.backend)
+	}
+
+	convo := NewConversation(chatter, opts, tools)
 
 	mdl := &Model{
 		convo: convo,
@@ -112,11 +175,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "enter":
+			if strings.TrimSpace(m.textInput.Value()) == "" {
+				break
+			}
 			m.convo.AddUserMessage(m.textInput.Value())
 			m.textInput.Reset()
+			m.err = nil
 			cmds = append(cmds, pumpConvoCmd(m.convo))
 
-		case "ctrl+c", "esc":
+		case "esc":
+			// Stop the reply being generated, if there is one, or quit.
+			if m.convo.Pumping() {
+				m.convo.Cancel()
+				break
+			}
+			m.quitting = true
+			cmds = append(cmds, tea.Quit)
+
+		case "ctrl+c":
+			m.convo.Cancel()
 			m.quitting = true
 			cmds = append(cmds, tea.Quit)
 		}
@@ -142,7 +219,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 
-		m.messagePane.Height = msg.Height - lipgloss.Height(m.textInput.View()) - 1 // Assume 1 is the height of the input bar
+		// Leave room for the status line and the input bar.
+		m.messagePane.Height = msg.Height - lipgloss.Height(m.textInput.View()) - 2
 		m.messagePane.Width = msg.Width
 
 		m.textInput.SetWidth(m.width)
@@ -166,7 +244,7 @@ type pumpFinishedMsg struct {
 func pumpConvoCmd(convo *Conversation) tea.Cmd {
 	return func() tea.Msg {
 		ctx := context.Background()
-		if err := convo.Pump(ctx, true); err != nil {
+		if err := convo.Pump(ctx); err != nil {
 			return pumpFinishedMsg{err: err}
 		}
 		return pumpFinishedMsg{}
@@ -187,8 +265,16 @@ func convoWaitForChangeCmd(convo *Conversation) tea.Cmd {
 }
 
 var (
-	boldStyle = lipgloss.NewStyle().Bold(true)
+	roleStyle     = lipgloss.NewStyle().Bold(true)
+	thinkingStyle = lipgloss.NewStyle().Faint(true).Italic(true)
+	toolCallStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
+	toolStyle     = lipgloss.NewStyle().Faint(true)
+	statusStyle   = lipgloss.NewStyle().Faint(true)
+	errorStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
 )
+
+// maxToolLines is the most lines of a tool's result that are shown.
+const maxToolLines = 8
 
 func (m Model) View() tea.View {
 	var v tea.View
@@ -202,92 +288,60 @@ func (m Model) View() tea.View {
 	v.SetContent(lipgloss.JoinVertical(
 		lipgloss.Left,
 		m.messagePane.View(),
+		m.statusView(),
 		m.textInput.View(),
 	))
 
 	return v
 }
 
-type messageRun struct {
-	Role string
-	Msgs []olapi.Message
-}
-
-func makeMessageCards(msgs []olapi.Message) []MessageCardModel {
-	// Group messages into runs of messages with the same role.
-	var runs []messageRun
+func makeMessageCards(msgs []llm.Message) []MessageCardModel {
+	var cards []MessageCardModel
 	for _, msg := range msgs {
-		switch msg.Role {
-		case "assistant", "user", "system": // Can collapse into runs
-			if len(runs) == 0 {
-				runs = append(runs, messageRun{
-					Role: msg.Role,
-				})
-			}
-			if runs[len(runs)-1].Role != msg.Role {
-				runs = append(runs, messageRun{
-					Role: msg.Role,
-				})
-			}
-
-			runs[len(runs)-1].Msgs = append(runs[len(runs)-1].Msgs, msg)
-
-			// Tool calls break runs
-			if len(msg.ToolCalls) != 0 {
-				runs = append(runs, messageRun{
-					Role: msg.Role,
-				})
-			}
-
-		default: // Other roles don't collapse
-			runs = append(runs, messageRun{
-				Role: msg.Role,
-				Msgs: []olapi.Message{msg},
+		card := MessageCardModel{
+			Role:             string(msg.Role),
+			Thinking:         msg.Thinking,
+			Content:          msg.Content,
+			ToolResponseID:   msg.ToolCallID,
+			ToolResponseName: msg.ToolName,
+		}
+		for _, tc := range msg.ToolCalls {
+			card.ToolCalls = append(card.ToolCalls, ToolCallModel{
+				ID:   tc.ID,
+				Name: tc.Name,
+				Args: string(tc.Arguments),
 			})
 		}
-	}
-
-	var cards []MessageCardModel
-	for _, run := range runs {
-		card := MessageCardModel{
-			Role: run.Role,
-		}
-
-		// Collapse the content of the run
-		buf := &bytes.Buffer{}
-		for _, msg := range run.Msgs {
-			buf.WriteString(msg.Content)
-		}
-		card.Content = buf.String()
-
-		// Pick the tool response information (tool responses should be in runs
-		// all by themselves).
-		for _, msg := range run.Msgs {
-			card.ToolResponseID = msg.ToolCallID
-			card.ToolResponseName = msg.ToolName
-		}
-
-		// Pick all tool call information (tools calls should all be
-		// concentrated in the last message of the run).
-		for _, msg := range run.Msgs {
-			for _, tc := range msg.ToolCalls {
-				argJSON, err := json.MarshalIndent(tc.Function.Arguments, "", "  ")
-				if err != nil {
-					argJSON = []byte("Marshal Error: " + err.Error())
-				}
-
-				card.ToolCalls = append(card.ToolCalls, ToolCallModel{
-					ID:   tc.ID,
-					Name: tc.Function.Name,
-					Args: string(argJSON),
-				})
-			}
-		}
-
 		cards = append(cards, card)
 	}
-
 	return cards
+}
+
+// statusView is a line that says whether a reply is being generated, or what
+// went wrong with the last one.
+func (m Model) statusView() string {
+	switch {
+	case m.convo.Pumping():
+		return statusStyle.Render("generating… (esc to stop)")
+	case errors.Is(m.err, context.Canceled):
+		return statusStyle.Render("stopped")
+	case m.err != nil:
+		return errorStyle.Render(truncate("error: "+m.err.Error(), m.width))
+	}
+	return ""
+}
+
+// truncate cuts s to its first line, and to at most width cells.
+func truncate(s string, width int) string {
+	s, _, _ = strings.Cut(s, "\n")
+	if lipgloss.Width(s) <= width {
+		return s
+	}
+	r := []rune(s)
+	for len(r) > 0 && lipgloss.Width(string(r))+1 > width {
+		r = r[:len(r)-1]
+	}
+	return string(r) + "…"
 }
 
 type MessagePaneModel struct {
@@ -334,7 +388,8 @@ func (m MessagePaneModel) View() string {
 type MessageCardModel struct {
 	Role string
 
-	Content string
+	Thinking string
+	Content  string
 
 	ToolCalls []ToolCallModel
 
@@ -343,16 +398,38 @@ type MessageCardModel struct {
 }
 
 func (m MessageCardModel) View(width int) string {
-	roleSignifier := m.Role + "> "
-	dataStr := lipgloss.JoinVertical(lipgloss.Left, roleSignifier)
+	prefix := m.Role + "> "
+	if m.ToolResponseName != "" {
+		prefix = m.Role + "[" + m.ToolResponseName + "]> "
+	}
+	w := max(width-lipgloss.Width(prefix), 10)
+	fill := func(text string) string {
+		return wrap.String(wordwrap.String(strings.TrimSpace(text), w), w)
+	}
 
-	contentStr := wordwrap.String(m.Content, width-lipgloss.Width(dataStr))
+	var sections []string
+	if m.Thinking != "" {
+		sections = append(sections, thinkingStyle.Render(fill(m.Thinking)))
+	}
+	if m.Content != "" {
+		content := fill(m.Content)
+		if m.Role == string(llm.Tool) {
+			lines := strings.Split(content, "\n")
+			if len(lines) > maxToolLines {
+				lines = append(lines[:maxToolLines], fmt.Sprintf("… (%d more lines)", len(lines)-maxToolLines))
+			}
+			content = toolStyle.Render(strings.Join(lines, "\n"))
+		}
+		sections = append(sections, content)
+	}
+	for _, tc := range m.ToolCalls {
+		sections = append(sections, toolCallStyle.Render(fill("→ "+tc.Name+" "+tc.Args)))
+	}
 
-	rendered := lipgloss.JoinHorizontal(lipgloss.Top, dataStr, contentStr)
+	rendered := lipgloss.JoinHorizontal(lipgloss.Top, roleStyle.Render(prefix), strings.Join(sections, "\n"))
 	if !strings.HasSuffix(rendered, "\n") {
 		rendered += "\n"
 	}
-
 	return rendered
 }
 

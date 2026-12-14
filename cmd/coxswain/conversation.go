@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 
-	"github.com/ahmedtd/ml/internal/ptr"
+	"github.com/ahmedtd/ml/models/llm"
 	"github.com/google/jsonschema-go/jsonschema"
-	olapi "github.com/ollama/ollama/api"
 )
 
 type Tool interface {
@@ -122,86 +122,55 @@ func (t *HTTPTool) Call(ctx context.Context, inputBytes []byte) ([]byte, error) 
 	return outputBytes, nil
 }
 
-func convertTools(tools []Tool) []olapi.Tool {
-	var olapiTools []olapi.Tool
-
+func toolSpecs(tools []Tool) ([]llm.ToolSpec, error) {
+	var specs []llm.ToolSpec
 	for _, tool := range tools {
 		info := tool.Describe()
-
-		olapiProperties := olapi.NewToolPropertiesMap()
-		for k, v := range info.InputSchema.Properties {
-			olapiProperties.Set(k, convertToolProperty(v))
+		params, err := json.Marshal(info.InputSchema)
+		if err != nil {
+			return nil, fmt.Errorf("while marshaling input schema of tool %s: %w", info.Name, err)
 		}
-
-		olapiTool := olapi.Tool{
-			Type: "function",
-			Function: olapi.ToolFunction{
-				Name:        info.Name,
-				Description: info.Description,
-				Parameters: olapi.ToolFunctionParameters{
-					Type:       info.InputSchema.Type,
-					Defs:       info.InputSchema.Defs,
-					Items:      info.InputSchema.Items,
-					Required:   info.InputSchema.Required,
-					Properties: olapiProperties,
-				},
-			},
-		}
-
-		olapiTools = append(olapiTools, olapiTool)
+		specs = append(specs, llm.ToolSpec{
+			Name:        info.Name,
+			Description: info.Description,
+			Parameters:  params,
+		})
 	}
-
-	return olapiTools
+	return specs, nil
 }
 
-func convertToolProperty(schema *jsonschema.Schema) olapi.ToolProperty {
-	var olapiType []string
-	if schema.Type != "" {
-		olapiType = []string{schema.Type}
-	} else {
-		olapiType = schema.Types
-	}
-
-	var olapiAnyOf []olapi.ToolProperty
-	for _, v := range schema.AnyOf {
-		olapiAnyOf = append(olapiAnyOf, convertToolProperty(v))
-	}
-
-	olapiProperties := olapi.NewToolPropertiesMap()
-	for k, v := range schema.Properties {
-		olapiProperties.Set(k, convertToolProperty(v))
-	}
-
-	return olapi.ToolProperty{
-		Type:        olapiType,
-		AnyOf:       olapiAnyOf,
-		Items:       schema.Items,
-		Description: schema.Description,
-		Enum:        schema.Enum,
-		Properties:  olapiProperties,
-	}
+// ConversationOptions are the settings of each request a Conversation makes.
+type ConversationOptions struct {
+	Think     bool
+	Sampler   llm.Sampler
+	MaxTokens int
 }
 
 type Conversation struct {
-	// Lock guards access to all fields once the conversation is initialized.
+	chatter llm.Chatter
+	opts    ConversationOptions
+	tools   []Tool
+
+	// Lock guards access to all fields below.
 	lock sync.Mutex
 
-	model string
+	messageHistory      []llm.Message
+	unsubmittedMessages []llm.Message
 
-	messageHistory      []olapi.Message
-	unsubmittedMessages []olapi.Message
+	// partial is the reply that is being generated, if one is.
+	partial *llm.Message
+
+	// pumping is whether Pump is running, and cancel cancels it.
+	pumping bool
+	cancel  context.CancelFunc
 
 	changeChan chan struct{}
-
-	client *olapi.Client
-
-	tools []Tool
 }
 
-func NewConversation(olClient *olapi.Client, model string, tools []Tool) *Conversation {
+func NewConversation(chatter llm.Chatter, opts ConversationOptions, tools []Tool) *Conversation {
 	return &Conversation{
-		model:      model,
-		client:     olClient,
+		chatter:    chatter,
+		opts:       opts,
 		changeChan: make(chan struct{}),
 		tools:      tools,
 	}
@@ -221,17 +190,23 @@ func (c *Conversation) notifySubscribersLocked() {
 	c.changeChan = make(chan struct{})
 }
 
-func (c *Conversation) MessageHistory() []olapi.Message {
+// MessageHistory returns a copy of the submitted messages, followed by the
+// reply being generated, if there is one.
+func (c *Conversation) MessageHistory() []llm.Message {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	return c.messageHistory[:]
+	history := slices.Clone(c.messageHistory)
+	if c.partial != nil {
+		history = append(history, *c.partial)
+	}
+	return history
 }
 
 func (c *Conversation) AddSystemMessage(content string) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	c.unsubmittedMessages = append(c.unsubmittedMessages, olapi.Message{
-		Role:    "system",
+	c.unsubmittedMessages = append(c.unsubmittedMessages, llm.Message{
+		Role:    llm.System,
 		Content: content,
 	})
 	c.notifySubscribersLocked()
@@ -240,14 +215,14 @@ func (c *Conversation) AddSystemMessage(content string) {
 func (c *Conversation) AddUserMessage(content string) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	c.unsubmittedMessages = append(c.unsubmittedMessages, olapi.Message{
-		Role:    "user",
+	c.unsubmittedMessages = append(c.unsubmittedMessages, llm.Message{
+		Role:    llm.User,
 		Content: content,
 	})
 	c.notifySubscribersLocked()
 }
 
-func (c *Conversation) addMessage(msg olapi.Message) {
+func (c *Conversation) addMessage(msg llm.Message) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	c.messageHistory = append(c.messageHistory, msg)
@@ -256,111 +231,140 @@ func (c *Conversation) addMessage(msg olapi.Message) {
 
 // Pump handles multiple rounds of generation and tool calls.  It stops when
 // more user input is necessary to drive the conversation forward.
-func (c *Conversation) Pump(ctx context.Context, streaming bool) error {
-	// Put all currently-unsubmitted messages into the message history, then
-	// start the inference call.
-	func() {
+//
+// Only one Pump runs at a time: if one is already running, Pump returns
+// at once, and the running one submits the new messages once the model has
+// finished its current reply.
+func (c *Conversation) Pump(ctx context.Context) error {
+	c.lock.Lock()
+	if c.pumping {
+		c.lock.Unlock()
+		return nil
+	}
+	c.pumping = true
+	ctx, c.cancel = context.WithCancel(ctx)
+	c.lock.Unlock()
+	defer func() {
 		c.lock.Lock()
-		defer c.lock.Unlock()
-		c.messageHistory = append(c.messageHistory, c.unsubmittedMessages...)
-		c.unsubmittedMessages = nil
+		c.cancel()
+		c.pumping = false
+		c.cancel = nil
+		c.partial = nil
 		c.notifySubscribersLocked()
+		c.lock.Unlock()
 	}()
 
-	toolDescriptions := convertTools(c.tools)
-
-	pendingToolCalls := []*PendingToolCall{}
-
-	for {
-		chatReq := &olapi.ChatRequest{
-			Model:    c.model,
-			Messages: c.messageHistory,
-			Tools:    toolDescriptions,
-			Stream:   ptr.To(streaming),
-		}
-		err := c.client.Chat(ctx, chatReq, func(resp olapi.ChatResponse) error {
-			c.addMessage(resp.Message)
-
-			switch resp.Message.Role {
-			case "assistant":
-				if len(resp.Message.ToolCalls) != 0 {
-					for _, tc := range resp.Message.ToolCalls {
-						pendingToolCalls = append(pendingToolCalls, &PendingToolCall{
-							ID:   tc.ID,
-							Name: tc.Function.Name,
-							Args: tc.Function.Arguments.ToMap(),
-						})
-					}
-				}
-			}
-
-			return nil
-		})
-		if err != nil {
-			return fmt.Errorf("while calling olClient.Chat: %w", err)
-		}
-
-		// If the model didn't emit any tool calls, we're done.
-		if len(pendingToolCalls) == 0 {
-			break
-		}
-
-		// If the model emitted tool calls, handle them, then ask the model for
-		// more generation.
-
-		for _, tc := range pendingToolCalls {
-			var chosenTool Tool
-			for _, tool := range c.tools {
-				desc := tool.Describe()
-				if tc.Name == desc.Name {
-					chosenTool = tool
-					break
-				}
-			}
-
-			if chosenTool == nil {
-				c.addMessage(olapi.Message{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					ToolName:   tc.Name,
-					Content:    "Error: unknown tool",
-				})
-				continue
-			}
-
-			// TODO: This is ridiculous.  Rewrite the ollama client so that it
-			// uses jsontext.Value to represent the input parameters.
-			inputBytes, err := json.Marshal(tc.Args)
-			if err != nil {
-				return fmt.Errorf("while marshaling input args: %w", err)
-			}
-			outputBytes, err := chosenTool.Call(ctx, inputBytes)
-			if err != nil {
-				c.addMessage(olapi.Message{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					ToolName:   tc.Name,
-					Content:    "Error while calling tool " + tc.Name + ": " + err.Error(),
-				})
-			} else {
-				c.addMessage(olapi.Message{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					ToolName:   tc.Name,
-					Content:    string(outputBytes),
-				})
-			}
-
-		}
-		pendingToolCalls = []*PendingToolCall{}
-
+	toolSpecs, err := toolSpecs(c.tools)
+	if err != nil {
+		return err
 	}
 
-	return nil
+	for {
+		// Put all currently-unsubmitted messages into the message history,
+		// then take a snapshot of it for the inference call.
+		c.lock.Lock()
+		c.messageHistory = append(c.messageHistory, c.unsubmittedMessages...)
+		c.unsubmittedMessages = nil
+		history := slices.Clone(c.messageHistory)
+		c.partial = &llm.Message{Role: llm.Assistant}
+		c.notifySubscribersLocked()
+		c.lock.Unlock()
+
+		resp, err := c.generate(ctx, &llm.ChatRequest{
+			Messages:  history,
+			Think:     c.opts.Think,
+			Sampler:   c.opts.Sampler,
+			MaxTokens: c.opts.MaxTokens,
+			Tools:     toolSpecs,
+		})
+		c.lock.Lock()
+		c.partial = nil
+		if resp != nil {
+			c.messageHistory = append(c.messageHistory, resp.Message)
+		}
+		c.notifySubscribersLocked()
+		more := len(c.unsubmittedMessages) != 0
+		c.lock.Unlock()
+		if err != nil {
+			return fmt.Errorf("while generating a reply: %w", err)
+		}
+
+		for _, tc := range resp.Message.ToolCalls {
+			c.addMessage(c.callTool(ctx, tc))
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		// If the model didn't emit any tool calls, and the user didn't add
+		// any messages meanwhile, we're done.
+		if len(resp.Message.ToolCalls) == 0 && !more {
+			return nil
+		}
+	}
 }
 
-type PendingToolCall struct {
-	ID   string
-	Name string
-	Args map[string]any
+// Pumping reports whether Pump is running.
+func (c *Conversation) Pumping() bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return c.pumping
+}
+
+// Cancel stops the running Pump, if there is one: the reply so far is kept,
+// and Pump returns the context's error.
+func (c *Conversation) Cancel() {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.cancel != nil {
+		c.cancel()
+	}
+}
+
+// generate runs one request, updating the partial reply as it streams in.
+func (c *Conversation) generate(ctx context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+	updates := make(chan llm.Delta)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for d := range updates {
+			c.lock.Lock()
+			c.partial.Thinking += d.Thinking
+			c.partial.Content += d.Content
+			c.notifySubscribersLocked()
+			c.lock.Unlock()
+		}
+	}()
+	resp, err := c.chatter.Chat(ctx, req, updates)
+	<-done
+	return resp, err
+}
+
+// callTool runs a tool call, and returns its result as a message.
+func (c *Conversation) callTool(ctx context.Context, tc llm.ToolCall) llm.Message {
+	result := llm.Message{
+		Role:       llm.Tool,
+		ToolCallID: tc.ID,
+		ToolName:   tc.Name,
+	}
+
+	var chosenTool Tool
+	for _, tool := range c.tools {
+		if tool.Describe().Name == tc.Name {
+			chosenTool = tool
+			break
+		}
+	}
+	if chosenTool == nil {
+		result.Content = "Error: unknown tool"
+		return result
+	}
+
+	outputBytes, err := chosenTool.Call(ctx, tc.Arguments)
+	if err != nil {
+		result.Content = "Error while calling tool " + tc.Name + ": " + err.Error()
+		return result
+	}
+	result.Content = string(outputBytes)
+	return result
 }
