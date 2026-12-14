@@ -6,6 +6,7 @@ import (
 
 	"github.com/ahmedtd/ml/bpe"
 	"github.com/ahmedtd/ml/models/llm"
+	"github.com/ahmedtd/ml/toolbox/gguf"
 )
 
 // MaxContext returns the most tokens that the context can hold.
@@ -19,6 +20,29 @@ func NewChat(m *Model, tok *bpe.GemmaTokenizer) (*llm.ChatModel, error) {
 		return nil, err
 	}
 	return llm.NewChatModel(m, format), nil
+}
+
+// TokenizerGGUF reads the tokenizer from a Gemma 4 GGUF file, and returns
+// it with the text that llama.cpp starts prompts with: <bos>, if the file's
+// add_bos_token says so, or nothing.
+func TokenizerGGUF(f *gguf.File) (tok *bpe.GemmaTokenizer, bos string, err error) {
+	if model, _ := f.String("tokenizer.ggml.model"); model != "gemma4" {
+		return nil, "", fmt.Errorf("tokenizer %q isn't supported; gemma4 is", model)
+	}
+	tokens, _ := f.KV["tokenizer.ggml.tokens"].([]string)
+	merges, _ := f.KV["tokenizer.ggml.merges"].([]string)
+	types, _ := f.KV["tokenizer.ggml.token_type"].([]int64)
+	if tok, err = bpe.NewGemmaTokenizerGGUF(tokens, merges, types); err != nil {
+		return nil, "", err
+	}
+	if add, _ := f.KV["tokenizer.ggml.add_bos_token"].(bool); add {
+		id, ok := f.Int("tokenizer.ggml.bos_token_id")
+		if !ok || id < 0 || id >= len(tokens) {
+			return nil, "", fmt.Errorf("add_bos_token, but no bos_token_id")
+		}
+		bos = tokens[id]
+	}
+	return tok, bos, nil
 }
 
 // ChatFormat is how Gemma 4 writes chats.

@@ -24,6 +24,7 @@ import (
 	"github.com/ahmedtd/ml/toolbox/act"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/gguf"
 	"github.com/ahmedtd/ml/toolbox/matmul"
 )
 
@@ -81,7 +82,7 @@ type Model struct {
 
 	mu     sync.Mutex
 	acc    toolbox.Accelerator
-	file   *array.MappedCheckpoint // nil once closed
+	w      weights // nil once closed
 	opts   Options
 	layers []layer
 	norm   *autograd.Value // (Width)
@@ -121,31 +122,64 @@ const prefix = "model.language_model."
 
 // Load reads a Gemma 4 model from a directory with HF's config.json and
 // model.safetensors (or shards of it: see array.MapCheckpoint), as
-// google/gemma-4-12B-it has them, and uploads its weights to acc.  The checkpoint's matrices must be BF16; they're
-// converted to F8_E4M3 with a scale per row (see
-// array.QuantizeF8E4M3Rows).  The computation is in float32.
+// google/gemma-4-12B-it has them, and uploads its weights to acc.  The
+// checkpoint's matrices must be BF16; they're converted to F8_E4M3 with a
+// scale per row (see array.QuantizeF8E4M3Rows).  The computation is in
+// float32.
 func Load(acc toolbox.Accelerator, dir string, opts Options) (*Model, error) {
 	cfg, err := LoadConfig(dir)
 	if err != nil {
 		return nil, err
 	}
+	file, err := array.MapCheckpoint(dir)
+	if err != nil {
+		return nil, err
+	}
+	m, err := load(acc, cfg, safetensors{file}, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", dir, err)
+	}
+	return m, nil
+}
+
+// LoadGGUF reads a Gemma 4 model from a GGUF file, as llama.cpp converts
+// them and Ollama stores them, and uploads its weights to acc.  The weights
+// may be quantized (F32, F16, BF16, Q8_0, Q4_K and Q6_K are supported): they're
+// dequantized, rounded to BF16 and converted to F8_E4M3 as Load's are, so
+// the model is no more accurate than the GGUF's quantization allows, and a
+// little less.
+func LoadGGUF(acc toolbox.Accelerator, path string, opts Options) (*Model, error) {
+	f, err := gguf.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := ggufConfig(f)
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	m, err := load(acc, cfg, ggufWeights{f}, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return m, nil
+}
+
+// load makes a model of the weights, which it closes if it fails.
+func load(acc toolbox.Accelerator, cfg Config, w weights, opts Options) (*Model, error) {
 	if opts.Layers > 0 && opts.Layers < cfg.Layers() {
 		cfg.Global = cfg.Global[:opts.Layers]
 	}
 	if opts.MaxContext == 0 {
 		opts.MaxContext = 8192
 	}
-	file, err := array.MapCheckpoint(dir)
-	if err != nil {
-		return nil, err
-	}
 	m := &Model{
-		Config: cfg, acc: acc, file: file, opts: opts, chunk: 256,
+		Config: cfg, acc: acc, w: w, opts: opts, chunk: 256,
 		in: autograd.NewInferrer(acc), steps: map[int]*graph{}, zeros: map[int]*autograd.Value{},
 	}
 	if err := m.load(); err != nil {
 		m.Close()
-		return nil, fmt.Errorf("%s: %w", dir, err)
+		return nil, err
 	}
 	return m, nil
 }
@@ -154,7 +188,7 @@ const embedding = prefix + "embed_tokens.weight"
 
 func (m *Model) load() error {
 	cfg := m.Config
-	l := loader{file: m.file}
+	l := loader{w: m.w}
 	l.check(embedding, cfg.VocabSize, cfg.Width)
 	for i, global := range cfg.Global {
 		a := cfg.attention(global)
@@ -207,7 +241,7 @@ func (m *Model) load() error {
 		softcap = 1
 	}
 	m.out = l.matrix(embedding, cfg.VocabSize, cfg.Width, nil, nil, 1/softcap)
-	if _, untied := m.file.Tensors["lm_head.weight"]; untied && l.err == nil {
+	if _, err := m.w.shape("lm_head.weight"); err == nil && l.err == nil {
 		l.err = fmt.Errorf("the checkpoint has a separate lm_head.weight, which isn't supported")
 	}
 	if l.err != nil {
@@ -245,22 +279,20 @@ func (m *Model) parameters() []*autograd.Value {
 
 // loader reads tensors, remembering the first error.
 type loader struct {
-	file *array.MappedCheckpoint
-	err  error
+	w   weights
+	err error
 }
 
 func (l *loader) check(name string, shape ...int) bool {
 	if l.err != nil {
 		return false
 	}
-	info, ok := l.file.Tensors[name]
+	got, err := l.w.shape(name)
 	switch {
-	case !ok:
-		l.err = fmt.Errorf("no tensor named %q", name)
-	case !slices.Equal(info.Shape, shape):
-		l.err = fmt.Errorf("tensor %q has shape %v, want %v", name, info.Shape, shape)
-	case info.DType != "BF16":
-		l.err = fmt.Errorf("tensor %q is %s; only BF16 is supported", name, info.DType)
+	case err != nil:
+		l.err = err
+	case !slices.Equal(got, shape):
+		l.err = fmt.Errorf("tensor %q has shape %v, want %v", name, got, shape)
 	}
 	return l.err == nil
 }
@@ -269,12 +301,12 @@ func (l *loader) vector(name string, n int) *autograd.Value {
 	if !l.check(name, n) {
 		return nil
 	}
-	a, err := l.file.ReadAF32(name)
+	v, err := l.w.vector(name)
 	if err != nil {
 		l.err = err
 		return nil
 	}
-	return autograd.Concrete(a)
+	return autograd.Concrete(&array.AF32{Shape: []int{n}, V: v})
 }
 
 // matrix reads a (out, in) weight, reordering its rows and columns if rows
@@ -285,30 +317,56 @@ func (l *loader) matrix(name string, out, in int, rows, cols []int, scale float3
 	if !l.check(name, out, in) {
 		return matrix{}
 	}
-	bits, _, err := l.file.View16(name)
+	if rows == nil && cols == nil {
+		return l.chunked(name, out, in, scale)
+	}
+	bits, err := l.w.rows(name, 0, out)
 	if err != nil {
 		l.err = err
 		return matrix{}
 	}
-	if rows != nil || cols != nil {
-		perm := make([]uint16, len(bits))
-		for i := range out {
-			src := i
-			if rows != nil {
-				src = rows[i]
-			}
-			row, dst := bits[src*in:(src+1)*in], perm[i*in:(i+1)*in]
-			if cols == nil {
-				copy(dst, row)
-				continue
-			}
-			for j, c := range cols {
-				dst[j] = row[c]
-			}
+	perm := make([]uint16, len(bits))
+	for i := range out {
+		src := i
+		if rows != nil {
+			src = rows[i]
 		}
-		bits = perm
+		row, dst := bits[src*in:(src+1)*in], perm[i*in:(i+1)*in]
+		if cols == nil {
+			copy(dst, row)
+			continue
+		}
+		for j, c := range cols {
+			dst[j] = row[c]
+		}
 	}
-	q, s := array.QuantizeF8E4M3Rows(bits, out, in)
+	q, s := array.QuantizeF8E4M3Rows(perm, out, in)
+	for i := range s {
+		s[i] *= scale
+	}
+	return matrix{
+		w:     autograd.Concrete8(q, out, in),
+		scale: autograd.Concrete(&array.AF32{Shape: []int{out}, V: s}),
+	}
+}
+
+// chunked is matrix for a matrix whose rows and columns stay in order,
+// reading it a few rows at a time, so that a quantized checkpoint's largest
+// matrix (the embedding) isn't all dequantized at once.
+func (l *loader) chunked(name string, out, in int, scale float32) matrix {
+	const chunk = 8192
+	q := make([]uint8, 0, out*in)
+	s := make([]float32, 0, out)
+	for i := 0; i < out; i += chunk {
+		n := min(chunk, out-i)
+		bits, err := l.w.rows(name, i, n)
+		if err != nil {
+			l.err = err
+			return matrix{}
+		}
+		cq, cs := array.QuantizeF8E4M3Rows(bits, n, in)
+		q, s = append(q, cq...), append(s, cs...)
+	}
 	for i := range s {
 		s[i] *= scale
 	}
@@ -649,7 +707,7 @@ func (m *Model) Append(tokens []int) ([]float32, error) {
 }
 
 func (m *Model) check(tokens []int) error {
-	if m.file == nil {
+	if m.w == nil {
 		return fmt.Errorf("gemma4: the model is closed")
 	}
 	if len(tokens) == 0 {
@@ -930,16 +988,14 @@ func (m *Model) Truncate(n int) {
 // embed looks up the tokens' embeddings, (1, len(tokens), Width), which are
 // scaled by √Width.
 func (m *Model) embed(tokens []int) (*array.AF32, error) {
-	bits, _, err := m.file.View16(embedding)
-	if err != nil {
-		return nil, err
-	}
 	w := m.Config.Width
 	scale := float32(math.Sqrt(float64(w)))
 	x := array.MakeAF32(1, len(tokens), w)
 	for i, id := range tokens {
 		row := x.V[i*w : (i+1)*w]
-		array.BF16ToF32(row, bits[id*w:(id+1)*w])
+		if err := m.w.row(embedding, id, row); err != nil {
+			return nil, err
+		}
 		for j := range row {
 			row[j] *= scale
 		}
@@ -952,7 +1008,7 @@ func (m *Model) embed(tokens []int) (*array.AF32, error) {
 func (m *Model) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.file == nil {
+	if m.w == nil {
 		return
 	}
 	for _, g := range m.steps {
@@ -969,6 +1025,6 @@ func (m *Model) Close() {
 	m.steps, m.cache, m.tokens, m.pos, m.written, m.base = nil, nil, nil, 0, 0, 0
 	m.slotsSliding, m.slotsGlobal = nil, nil
 	m.layers, m.norm, m.out, m.zeros = nil, nil, matrix{}, nil
-	m.file.Close()
-	m.file = nil
+	m.w.close()
+	m.w = nil
 }

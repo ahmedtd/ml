@@ -19,8 +19,49 @@ type Sampler struct {
 	// TopP keeps only the most likely tokens whose probabilities, after
 	// TopK, add up to at least TopP, if it's in (0, 1).
 	TopP float64
+	// RepeatPenalty, if above 1, makes the tokens among the last
+	// RepeatLastN of the context less likely, as llama.cpp's repeat
+	// penalty does: their positive logits are divided by it and their
+	// negative ones multiplied.  It's applied by SampleAfter, not Sample.
+	RepeatPenalty float64
+	// RepeatLastN is the number of tokens RepeatPenalty looks back over: 64
+	// if 0, as Ollama's default, and the whole context if negative.
+	RepeatLastN int
 	// Rand is the source of randomness; nil means the global one.
 	Rand *rand.Rand
+}
+
+// SampleAfter chooses a token to follow context, applying RepeatPenalty.
+// It doesn't change logits.
+func (s *Sampler) SampleAfter(logits []float32, context []int) int {
+	if s.RepeatPenalty <= 1 {
+		return s.Sample(logits)
+	}
+	n := s.RepeatLastN
+	if n == 0 {
+		n = 64
+	}
+	if n > 0 && n < len(context) {
+		context = context[len(context)-n:]
+	}
+	saved := map[int]float32{}
+	for _, id := range context {
+		if _, done := saved[id]; done || id < 0 || id >= len(logits) {
+			continue
+		}
+		saved[id] = logits[id]
+		if logits[id] > 0 {
+			logits[id] /= float32(s.RepeatPenalty)
+		} else {
+			logits[id] *= float32(s.RepeatPenalty)
+		}
+	}
+	defer func() {
+		for id, x := range saved {
+			logits[id] = x
+		}
+	}()
+	return s.Sample(logits)
 }
 
 // Sample chooses a token: an index into logits.

@@ -66,3 +66,23 @@ func BenchmarkSample(b *testing.B) {
 		s.Sample(logits)
 	}
 }
+
+func TestRepeatPenalty(t *testing.T) {
+	logits := []float32{2, 1.9, -1, -1.05}
+	s := Sampler{RepeatPenalty: 1.1}
+	if got := s.SampleAfter(logits, []int{0, 0, 2}); got != 1 {
+		t.Errorf("chose %d; 2/1.1 < 1.9", got)
+	}
+	if logits[0] != 2 || logits[2] != -1 {
+		t.Errorf("logits changed: %v", logits)
+	}
+	s.RepeatLastN = 1
+	if got := s.SampleAfter(logits, []int{0, 1}); got != 0 {
+		t.Errorf("chose %d; only token 1 is penalized", got)
+	}
+	logits = []float32{-1, -1.05}
+	s.RepeatLastN = 0
+	if got := s.SampleAfter(logits, []int{0}); got != 1 {
+		t.Errorf("chose %d; -1×1.1 < -1.05", got)
+	}
+}

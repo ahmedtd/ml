@@ -23,6 +23,22 @@ recommends. `llm/auto.Load` picks the architecture from `config.json`'s
   to about 2% of the largest logit, with the same greedy tokens. It writes
   about 28 tokens a second, and reads prompts at about 107.
 
+`cmd/chat -model ollama:eriktonon/gemma4-uncensored:12b` runs a Gemma 4 that
+`ollama pull` fetched (`models/ollama` finds its manifest and blobs). It
+chats as it does in Ollama: the Modelfile's system prompt, stop strings and
+sampling (with llama.cpp's repeat penalty), and the chat template Ollama 0.40.16
+picks. For this model Ollama picks the GGUF's Jinja template over the
+Modelfile's Go template, because the Jinja one has tools. The Jinja one is
+Google's, with thinking turned off, so `gemma4.RenderChat` renders it, and it
+matches Ollama's `_debug_render_only` output. `toolbox/gguf` reads the GGUF and
+dequantizes Q4_K, Q6_K, Q8_0, F16 and BF16. The weights are rounded to BF16 and
+then stored in F8_E4M3, like HF's. So the model takes as much GPU memory as
+google/gemma-4-12B-it, and no more accuracy than Q4_K allows. The config comes
+from the GGUF's metadata and equals HF's. The tokenizer comes from its vocab and
+matches HF's on the golden texts. Greedy replies match Ollama's for about 45
+tokens, and the first 6 layers' logits are within 0.98 cosine of HF's. It
+loads in 40 s (HF's BF16 in 26 s) and writes about 22 tokens a second.
+
 Both chat through `llm.Chatter` (`gemma4.NewChat`, `qwen3.NewChat`), which
 takes a whole chat, as Ollama's API does, and sends the reply's reasoning and
 answer on a channel as they're generated. `llm.ChatModel` keeps the last chat
@@ -94,9 +110,13 @@ session log are in its history: `git show a3b366f:flux-implementation-tracker.md
   (per-layer embeddings, keys and values shared across layers), 26B-A4B
   (mixture of experts). The 31B dense model might work as is, but its fp8
   weights wouldn't fit in 16 GB.
-- **Ollama/llama.cpp GGUF files** (Q4_K and friends) aren't supported; they'd
-  need a GGUF reader and dequantizing kernels, and would make the 12B model
-  about 7.4 GB.
+- GGUF weights are dequantized as they load, not kept quantized: the 12B model
+  could take about 7.4 GB with Q4_K kernels on the GPU, rather than 13 GB.
+- Ollama differences: a chat that ends with an assistant message isn't
+  continued as a prefix, as Ollama does with Jinja templates. Templates older
+  than `.Messages`, Ollama's built-in renderers, stop strings that aren't one
+  token, and min_p, mirostat and the other samplers aren't supported.
+  `num_ctx` is ignored in favour of `-context`.
 
 ## wgpu changes to upstream
 

@@ -163,7 +163,7 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 		if err := ctx.Err(); err != nil {
 			return finish("", err)
 		}
-		id := sampler.Sample(logits)
+		id := sampler.SampleAfter(logits, c.context)
 		if c.isStop(id) {
 			return finish(DoneStop, nil)
 		}

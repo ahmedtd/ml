@@ -1,0 +1,153 @@
+package gemma4
+
+import (
+	"encoding/json"
+	"math"
+	"os"
+	"reflect"
+	"slices"
+	"testing"
+
+	"github.com/ahmedtd/ml/bpe"
+	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/ollama"
+	"github.com/ahmedtd/ml/toolbox/gguf"
+)
+
+// ggufFile opens a Gemma 4 12B GGUF file: $ML_GEMMA4_GGUF, or else that of
+// eriktonon/gemma4-uncensored:12b in Ollama's store, an abliterated 12B
+// quantized to Q4_K_M.  It skips the test if there's neither.
+func ggufFile(t testing.TB) *gguf.File {
+	f, err := gguf.Open(ggufPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+func ggufPath(t testing.TB) string {
+	path := os.Getenv("ML_GEMMA4_GGUF")
+	if path == "" {
+		m, err := ollama.Find("eriktonon/gemma4-uncensored:12b")
+		if err != nil {
+			t.Skip("no Gemma 4 GGUF file: set ML_GEMMA4_GGUF")
+		}
+		path = m.Weights
+	}
+	return path
+}
+
+func hfDir(t testing.TB) string {
+	dir, err := DefaultDir()
+	if err == nil {
+		_, err = os.Stat(dir)
+	}
+	if err != nil {
+		t.Skip("no google/gemma-4-12B-it: set ML_GEMMA4_DIR")
+	}
+	return dir
+}
+
+func TestGGUFConfig(t *testing.T) {
+	f := ggufFile(t)
+	want, err := LoadConfig(hfDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ggufConfig(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("GGUF config\n %+v\nHF config\n %+v", got, want)
+	}
+}
+
+// TestGGUFTokenizer checks the tokenizer of the GGUF file against HF's
+// tokenization of the golden texts.
+func TestGGUFTokenizer(t *testing.T) {
+	tok, bos, err := TokenizerGGUF(ggufFile(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bos != "<bos>" {
+		t.Errorf("bos %q", bos)
+	}
+	data, err := os.ReadFile("../../bpe/testdata/gemma_tokens.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var golden struct {
+		Tokens []struct {
+			Text string
+			IDs  []int
+		}
+		Chats []struct{ Text string }
+	}
+	if err := json.Unmarshal(data, &golden); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range golden.Tokens {
+		if got := tok.Encode(c.Text); !slices.Equal(got, c.IDs) {
+			t.Errorf("Encode(%q)\n got %v\nwant %v", c.Text, got, c.IDs)
+		}
+	}
+	hf, err := bpe.LoadGemmaTokenizer(hfDir(t) + "/tokenizer.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range golden.Chats {
+		if got, want := tok.Encode(c.Text), hf.Encode(c.Text); !slices.Equal(got, want) {
+			t.Errorf("Encode(%q)\n got %v\nwant %v", c.Text, got, want)
+		}
+	}
+	for name, want := range map[string]int{"<turn|>": 106, "<|turn>": 105, "<|channel>": 100, "<channel|>": 101} {
+		if id, ok := tok.Token(name); !ok || id != want {
+			t.Errorf("Token(%q) = %d, %v, want %d", name, id, ok, want)
+		}
+	}
+}
+
+// TestGGUFLayersNearHF runs the first layers of the GGUF model on the
+// prompt of TestLayersMatchHF, and checks that its logits are near HF's for
+// google/gemma-4-12B-it.  They can't match: the GGUF's weights are quantized
+// to 4 or 6 bits (and, for the default file, abliterated).  But a misnamed
+// or misread tensor would make them far apart.
+func TestGGUFLayersNearHF(t *testing.T) {
+	path := ggufPath(t)
+	ref := golden.OpenGolden(t, "gemma4_layers.safetensors", "layers")
+	tokens, _ := golden.Ints(t, ref, "tokens")
+	want := rows(t, ref, "logits")
+	acc := golden.Accelerators(t)["wgpu"]
+	if acc == nil {
+		t.Skip("no GPU")
+	}
+	m, err := LoadGGUF(acc, path, Options{Layers: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	prompt := len(tokens) - len(want) + 1
+	next := tokens[:prompt]
+	for i, w := range want {
+		got, err := m.Append(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dot, gg, ww float64
+		for j := range w {
+			dot += float64(got[j]) * float64(w[j])
+			gg += float64(got[j]) * float64(got[j])
+			ww += float64(w[j]) * float64(w[j])
+		}
+		cos := dot / math.Sqrt(gg*ww)
+		t.Logf("after %d tokens: cosine similarity %.5f", prompt+i, cos)
+		if cos < 0.95 { // it's about 0.98 to 0.998; a misread tensor makes it 0.1 to 0.25
+			t.Errorf("after %d tokens: cosine similarity %.5f to HF's logits", prompt+i, cos)
+		}
+		if i+1 < len(want) {
+			next = tokens[prompt+i : prompt+i+1]
+		}
+	}
+}

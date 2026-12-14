@@ -8,13 +8,19 @@
 //
 // -model is a model's directory as Hugging Face has it, with config.json,
 // generation_config.json, tokenizer.json and its safetensors, or the name of
-// one in the Hugging Face cache, as "hf download" puts it.  These are
+// one in the Hugging Face cache, as "hf download" puts it (which may be
+// written hf:org/name).  It can also be ollama: and the name of a model that
+// "ollama pull" has fetched, such as ollama:eriktonon/gemma4-uncensored:12b;
+// that model chats as it does in Ollama, with its Modelfile's system prompt,
+// stop strings and sampling, and Ollama's choice of chat template.  These are
 // supported:
 //
 //   - Qwen3 (such as Qwen/Qwen3-4B, which needs about 9 GB of GPU memory, and
 //     288 KiB more for each token of the chat)
 //   - Gemma 4 (google/gemma-4-12B-it, which needs about 13 GB, and 32 KiB more
-//     for each token)
+//     for each token), also from Ollama, quantized as F16, BF16, Q8_0, Q4_K
+//     or Q6_K: it's dequantized as it's loaded, so it needs as much memory as
+//     google/gemma-4-12B-it does
 //
 // The models can think before they answer; -think turns that on.  The
 // defaults of -temperature, -top-k and -top-p are the model's
@@ -38,7 +44,7 @@ import (
 )
 
 var (
-	model       = flag.String("model", "Qwen/Qwen3-4B", "the model's directory, or its name in the Hugging Face cache")
+	model       = flag.String("model", "Qwen/Qwen3-4B", "the model's directory, its name in the Hugging Face cache, or ollama: and its name in Ollama")
 	prompt      = flag.String("prompt", "", "a message to answer, then exit; if empty, chat in the terminal")
 	system      = flag.String("system", "", "a system prompt")
 	think       = flag.Bool("think", false, "let the model reason before it answers")
@@ -89,8 +95,12 @@ func run() error {
 		sampler.TopP = *topP
 	}
 	sampler.Rand = rand.New(rand.NewPCG(*seed, 0))
-	log.Printf("loaded %s (%s) in %v; temperature %g, top-k %d, top-p %g, seed %d",
-		m.Dir, m.Arch, time.Since(start).Round(time.Millisecond), sampler.Temperature, sampler.TopK, sampler.TopP, *seed)
+	penalty := ""
+	if sampler.RepeatPenalty > 1 {
+		penalty = fmt.Sprintf(", repeat penalty %g", sampler.RepeatPenalty)
+	}
+	log.Printf("loaded %s (%s) in %v; temperature %g, top-k %d, top-p %g%s, seed %d",
+		m.Dir, m.Arch, time.Since(start).Round(time.Millisecond), sampler.Temperature, sampler.TopK, sampler.TopP, penalty, *seed)
 
 	return chatcli.Run(context.Background(), m, *prompt, chatcli.Options{
 		System:    *system,

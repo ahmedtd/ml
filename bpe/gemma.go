@@ -97,9 +97,59 @@ func newGemmaTokenizer(data []byte) (*GemmaTokenizer, error) {
 		return nil, fmt.Errorf("model is %s with byte_fallback %v, want BPE with byte fallback", file.Model.Type, file.Model.ByteFallback)
 	}
 
+	var added []gemmaAdded
+	for _, a := range file.AddedTokens {
+		if a.Normalized || a.Lstrip || a.Rstrip {
+			return nil, fmt.Errorf("added token %q has flags this tokenizer doesn't implement", a.Content)
+		}
+		added = append(added, gemmaAdded{a.Content, a.ID})
+	}
+	return buildGemmaTokenizer(file.Model.Vocab, file.Model.Merges, added)
+}
+
+// NewGemmaTokenizerGGUF makes a Gemma 4 tokenizer from the vocab of a GGUF
+// file, as llama.cpp converts it: tokenizer.ggml.tokens, merges ("a b") and
+// token_type, whose control (3) and user-defined (4) tokens are the added
+// tokens, recognized in text.  Its merges may differ from those of the
+// model's tokenizer.json, as llama.cpp's converter adds some; the tokenizer
+// matches llama.cpp's.
+func NewGemmaTokenizerGGUF(tokens, merges []string, types []int64) (*GemmaTokenizer, error) {
+	if len(types) != len(tokens) {
+		return nil, fmt.Errorf("%d token types for %d tokens", len(types), len(tokens))
+	}
+	vocab := make(map[string]int, len(tokens))
+	var added []gemmaAdded
+	for id, tok := range tokens {
+		if _, dup := vocab[tok]; dup {
+			return nil, fmt.Errorf("token %q appears twice", tok)
+		}
+		vocab[tok] = id
+		if types[id] == 3 || types[id] == 4 {
+			added = append(added, gemmaAdded{tok, id})
+		}
+	}
+	pairs := make([][2]string, len(merges))
+	for i, m := range merges {
+		// Tokens have ▁ for spaces, so the first space after the first
+		// character is the separator.
+		j := strings.IndexByte(m[min(1, len(m)):], ' ') + 1
+		if j <= 0 {
+			return nil, fmt.Errorf("merge %d (%q) isn't two tokens", i, m)
+		}
+		pairs[i] = [2]string{m[:j], m[j+1:]}
+	}
+	return buildGemmaTokenizer(vocab, pairs, added)
+}
+
+type gemmaAdded struct {
+	content string
+	id      int
+}
+
+func buildGemmaTokenizer(vocab map[string]int, merges [][2]string, added []gemmaAdded) (*GemmaTokenizer, error) {
 	t := &GemmaTokenizer{
-		vocab:   file.Model.Vocab,
-		merges:  make(map[[2]int32]gemmaMerge, len(file.Model.Merges)),
+		vocab:   vocab,
+		merges:  make(map[[2]int32]gemmaMerge, len(merges)),
 		addedID: map[string]int{},
 	}
 	t.tokens = make([][]byte, len(t.vocab))
@@ -117,7 +167,7 @@ func newGemmaTokenizer(data []byte) (*GemmaTokenizer, error) {
 		t.byteID[b] = id
 		t.tokens[id] = []byte{byte(b)}
 	}
-	for rank, m := range file.Model.Merges {
+	for rank, m := range merges {
 		a, aok := t.vocab[m[0]]
 		b, bok := t.vocab[m[1]]
 		ab, abok := t.vocab[m[0]+m[1]]
@@ -129,16 +179,13 @@ func newGemmaTokenizer(data []byte) (*GemmaTokenizer, error) {
 			t.merges[pair] = gemmaMerge{int32(rank), int32(ab)}
 		}
 	}
-	for _, a := range file.AddedTokens {
-		if a.Normalized || a.Lstrip || a.Rstrip {
-			return nil, fmt.Errorf("added token %q has flags this tokenizer doesn't implement", a.Content)
+	for _, a := range added {
+		if a.id < 0 || a.id >= len(t.tokens) {
+			return nil, fmt.Errorf("added token %q has id %d, outside the vocab", a.content, a.id)
 		}
-		if a.ID < 0 || a.ID >= len(t.tokens) {
-			return nil, fmt.Errorf("added token %q has id %d, outside the vocab", a.Content, a.ID)
-		}
-		t.added = append(t.added, a.Content)
-		t.addedID[a.Content] = a.ID
-		t.tokens[a.ID] = []byte(a.Content)
+		t.added = append(t.added, a.content)
+		t.addedID[a.content] = a.id
+		t.tokens[a.id] = []byte(a.content)
 	}
 	// At a position where two added tokens match, the longer wins.
 	slices.SortStableFunc(t.added, func(a, b string) int { return len(b) - len(a) })
