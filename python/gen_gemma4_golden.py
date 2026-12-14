@@ -79,6 +79,56 @@ TOKENIZER_PROMPTS = [
     "\n" * 40 + " " * 40 + "\t" * 40,
 ]
 
+# Tools for the chat template's cases.
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Gets the weather in a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "The city's name, as in \"Paris\"."},
+                "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+            },
+            "required": ["city"],
+        },
+    },
+}
+SEARCH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search",
+        "description": "Searches the web — carefully.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "q": {"type": "string"},
+                "n": {"type": "integer", "description": "How many results.", "nullable": True},
+                "Filters": {
+                    "type": "object",
+                    "description": "Filters.",
+                    "properties": {"lang": {"type": "string"}, "safe": {"type": "boolean"}},
+                    "required": ["lang"],
+                },
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "ranges": {
+                    "type": "array",
+                    "description": "Ranges.",
+                    "items": {
+                        "type": "object",
+                        "properties": {"lo": {"type": "number"}, "hi": {"type": "number"}},
+                        "required": ["lo"],
+                    },
+                },
+                "extra": {"type": "object"},
+            },
+            "required": ["q"],
+        },
+    },
+}
+NOW_TOOL = {"type": "function", "function": {"name": "now", "description": "The time.", "parameters": {}}}
+
 CHAT_TEMPLATE_CASES = [
     dict(messages=[{"role": "user", "content": "What is the capital of France?"}]),
     dict(
@@ -98,6 +148,88 @@ CHAT_TEMPLATE_CASES = [
             {"role": "user", "content": "Bye"},
         ],
         enable_thinking=True,
+    ),
+    # Tools, without a system message.
+    dict(
+        messages=[{"role": "user", "content": "What's the weather in Paris?"}],
+        tools=[WEATHER_TOOL, SEARCH_TOOL, NOW_TOOL],
+    ),
+    # Calls and their results, matched by id, after which the model goes on
+    # in the same turn, thinking.
+    dict(
+        messages=[
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Compare Paris and Zürich."},
+            {
+                "role": "assistant",
+                "reasoning_content": "I need both.",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}},
+                    {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": {"unit": "celsius", "city": "Zürich"}},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": '{"temp": 18}'},
+            {"role": "tool", "tool_call_id": "c2", "content": "12 degrees"},
+        ],
+        tools=[WEATHER_TOOL],
+        enable_thinking=True,
+    ),
+    # The same without thinking, then the answer, with content and a call
+    # whose result is matched by name, and the next query.
+    dict(
+        messages=[
+            {"role": "user", "content": "Search for cats."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "search",
+                            "arguments": {
+                                "q": 'cats "and" dogs\n',
+                                "n": 3,
+                                "Filters": {"b": True, "a": None, "C": [1.5, 1e-05, 100000.0, 1e16, -0.25, 12345678901234567890]},
+                            },
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "name": "search", "content": "No results."},
+            {
+                "role": "assistant",
+                "content": "Nothing found; trying again.",
+                "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "search", "arguments": {"q": "cat"}}}],
+            },
+            {"role": "tool", "tool_call_id": "c2", "content": "One result."},
+            {"role": "assistant", "content": "Found one."},
+            {"role": "user", "content": "Thanks."},
+        ],
+        tools=[SEARCH_TOOL],
+    ),
+    # Tool results last, without thinking: no generation prompt.
+    dict(
+        messages=[
+            {"role": "user", "content": "Time?"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "now", "arguments": {}}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "noon"},
+        ],
+        tools=[NOW_TOOL],
+    ),
+    # A call without its result yet.
+    dict(
+        messages=[
+            {"role": "user", "content": "Time?"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "now", "arguments": {}}}]},
+        ],
+        tools=[NOW_TOOL],
     ),
 ]
 
@@ -121,7 +253,11 @@ def cmd_tokens(args):
     chats = []
     for c in CHAT_TEMPLATE_CASES:
         text = tok.apply_chat_template(
-            c["messages"], tokenize=False, add_generation_prompt=True, enable_thinking=c.get("enable_thinking", False)
+            c["messages"],
+            tools=c.get("tools"),
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=c.get("enable_thinking", False),
         )
         chats.append({**c, "text": text})
     write_json(os.path.join(REPO, "bpe/testdata/gemma_tokens.json"), {"tokens": tokens, "chats": chats})

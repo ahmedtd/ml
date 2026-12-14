@@ -48,7 +48,7 @@ func TokenizerGGUF(f *gguf.File) (tok *bpe.GemmaTokenizer, bos string, err error
 // ChatFormat is how Gemma 4 writes chats.
 func ChatFormat(tok *bpe.GemmaTokenizer) (llm.Format, error) {
 	ids := map[string]int{}
-	for _, name := range []string{"<eos>", "<turn|>", "<tool_response|>", "<|channel>", "<channel|>"} {
+	for _, name := range []string{"<eos>", "<turn|>", "<|tool_response>", "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>"} {
 		id, ok := tok.Token(name)
 		if !ok {
 			return llm.Format{}, fmt.Errorf("gemma4: the tokenizer has no %s", name)
@@ -57,32 +57,50 @@ func ChatFormat(tok *bpe.GemmaTokenizer) (llm.Format, error) {
 	}
 	return llm.Format{
 		Tokenizer: tok,
-		// Tools is nil, so tools is always empty.
-		Render: func(msgs []llm.Message, tools []llm.ToolSpec, think bool) (string, error) {
-			return RenderChat(msgs, think)
-		},
-		// As in the model's generation_config.json.
-		Stop:        []int{ids["<eos>"], ids["<turn|>"], ids["<tool_response|>"]},
+		Render:    RenderChat,
+		// As in the model's generation_config.json: after its tool
+		// calls, the model starts their results, for the caller to write.
+		Stop:        []int{ids["<eos>"], ids["<turn|>"], ids["<|tool_response>"]},
 		ThinkStart:  ids["<|channel>"],
 		ThinkEnd:    ids["<channel|>"],
 		ThinkHeader: "thought\n",
+		Tools: &llm.ToolFormat{
+			Start: ids["<|tool_call>"],
+			End:   ids["<tool_call|>"],
+			Parse: ParseToolCall,
+		},
 	}, nil
 }
 
-// RenderChat writes a chat as Gemma 4's chat template does, with the start of
-// the model's reply, without tools.  If think is false, the reply starts
-// with an empty thought, which keeps the model from thinking.
-func RenderChat(msgs []llm.Message, think bool) (string, error) {
+// RenderChat writes a chat as Gemma 4's chat template does, with the tools
+// that the model may call, and the start of the model's reply.  If think is
+// false, the reply starts with an empty thought, which keeps the model from
+// thinking.
+//
+// The results of an assistant's tool calls, the messages with Role
+// llm.Tool that follow it, are written in its turn, which goes on after
+// them.  A result is matched to its call by ID, or else by ToolName.
+func RenderChat(msgs []llm.Message, tools []llm.ToolSpec, think bool) (string, error) {
 	var b strings.Builder
 	b.WriteString("<bos>")
-	if think || len(msgs) > 0 && msgs[0].Role == llm.System {
+	// prevType is what was written last, as the template tracks it.
+	prevType := ""
+	system := len(msgs) > 0 && msgs[0].Role == llm.System
+	if think || len(tools) > 0 || system {
 		b.WriteString("<|turn>system\n")
 		if think {
 			b.WriteString("<|think|>\n")
+			prevType = "think"
 		}
-		if len(msgs) > 0 && msgs[0].Role == llm.System {
+		if system {
 			b.WriteString(strings.TrimSpace(msgs[0].Content))
 			msgs = msgs[1:]
+		}
+		for _, t := range tools {
+			if err := writeDeclaration(&b, t); err != nil {
+				return "", err
+			}
+			prevType = "tool"
 		}
 		b.WriteString("<turn|>\n")
 	}
@@ -93,7 +111,12 @@ func RenderChat(msgs []llm.Message, think bool) (string, error) {
 			lastUser = i
 		}
 	}
+	var prevRole llm.Role // of the last message that isn't a tool's result
 	for i, msg := range msgs {
+		if msg.Role == llm.Tool {
+			continue // written with the calls
+		}
+		prevType = ""
 		var role string
 		switch msg.Role {
 		case llm.System, llm.User:
@@ -103,26 +126,82 @@ func RenderChat(msgs []llm.Message, think bool) (string, error) {
 		default:
 			return "", fmt.Errorf("gemma4: unsupported role %q", msg.Role)
 		}
-		// Messages from the assistant in a row are one turn.
-		if !(msg.Role == llm.Assistant && i > 0 && msgs[i-1].Role == llm.Assistant) {
+		// Messages from the assistant in a row, but for tools' results,
+		// are one turn.
+		if !(msg.Role == llm.Assistant && prevRole == llm.Assistant) {
 			b.WriteString("<|turn>" + role + "\n")
-		}
-		if msg.Role != llm.Assistant {
-			b.WriteString(strings.TrimSpace(msg.Content) + "<turn|>\n")
-			continue
 		}
 		if msg.Thinking != "" && i > lastUser {
 			b.WriteString("<|channel>thought\n" + msg.Thinking + "\n<channel|>")
 		}
-		b.WriteString(stripThinking(msg.Content))
-		if !(i+1 < len(msgs) && msgs[i+1].Role == llm.Assistant) {
+		for _, tc := range msg.ToolCalls {
+			if err := writeToolCall(&b, tc); err != nil {
+				return "", err
+			}
+			prevType = "tool_call"
+		}
+		responded := false
+		if len(msg.ToolCalls) > 0 {
+			for _, result := range msgs[i+1:] {
+				if result.Role != llm.Tool {
+					break
+				}
+				name := result.ToolName
+				if name == "" {
+					name = "unknown"
+				}
+				for _, tc := range msg.ToolCalls {
+					if tc.ID == result.ToolCallID {
+						name = tc.Name
+					}
+				}
+				writeToolResponse(&b, name, result.Content)
+				responded = true
+				prevType = "tool_response"
+			}
+		}
+
+		var content string
+		if msg.Role == llm.Assistant {
+			content = stripThinking(msg.Content)
+		} else {
+			content = strings.TrimSpace(msg.Content)
+		}
+		b.WriteString(content)
+
+		var nextRole llm.Role // of the next message that isn't a tool's result
+		for _, next := range msgs[i+1:] {
+			if next.Role != llm.Tool {
+				nextRole = next.Role
+				break
+			}
+		}
+		continues := msg.Role == llm.Assistant && nextRole == llm.Assistant && (len(msg.ToolCalls) == 0 || responded)
+		switch {
+		case prevType == "tool_call" && !responded:
+			// The calls' results are to follow.
+			b.WriteString("<|tool_response>")
+		case continues:
+		case responded && content == "" && nextRole == "":
+			// The model goes on after the results.
+		default:
 			b.WriteString("<turn|>\n")
 		}
+		prevRole = msg.Role
 	}
 
-	b.WriteString("<|turn>model\n")
-	if !think {
-		b.WriteString("<|channel>thought\n<channel|>")
+	switch prevType {
+	case "tool_response":
+		// The model goes on in its turn.
+		if think {
+			b.WriteString("<|channel>thought\n")
+		}
+	case "tool_call":
+	default:
+		b.WriteString("<|turn>model\n")
+		if !think {
+			b.WriteString("<|channel>thought\n<channel|>")
+		}
 	}
 	return b.String(), nil
 }

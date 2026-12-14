@@ -719,6 +719,406 @@
    ],
    "enable_thinking": true,
    "text": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nBye<turn|>\n<|turn>model\n"
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Gets the weather in a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "The city's name, as in \"Paris\"."
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Searches the web — carefully.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "n": {
+         "type": "integer",
+         "description": "How many results.",
+         "nullable": true
+        },
+        "Filters": {
+         "type": "object",
+         "description": "Filters.",
+         "properties": {
+          "lang": {
+           "type": "string"
+          },
+          "safe": {
+           "type": "boolean"
+          }
+         },
+         "required": [
+          "lang"
+         ]
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "ranges": {
+         "type": "array",
+         "description": "Ranges.",
+         "items": {
+          "type": "object",
+          "properties": {
+           "lo": {
+            "type": "number"
+           },
+           "hi": {
+            "type": "number"
+           }
+          },
+          "required": [
+           "lo"
+          ]
+         }
+        },
+        "extra": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "q"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time.",
+      "parameters": {}
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Gets the weather in a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name, as in \"Paris\".<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:search{description:<|\"|>Searches the web — carefully.<|\"|>,parameters:{properties:{extra:{properties:{},type:<|\"|>OBJECT<|\"|>},Filters:{description:<|\"|>Filters.<|\"|>,properties:{lang:{type:<|\"|>STRING<|\"|>},safe:{type:<|\"|>BOOLEAN<|\"|>}},required:[<|\"|>lang<|\"|>],type:<|\"|>OBJECT<|\"|>},n:{description:<|\"|>How many results.<|\"|>,nullable:true,type:<|\"|>INTEGER<|\"|>},q:{type:<|\"|>STRING<|\"|>},ranges:{description:<|\"|>Ranges.<|\"|>,items:{properties:{hi:{type:<|\"|>NUMBER<|\"|>},lo:{type:<|\"|>NUMBER<|\"|>}},required:[<|\"|>lo<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>q<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time.<|\"|>}<tool|><turn|>\n<|turn>user\nWhat's the weather in Paris?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "Compare Paris and Zürich."
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "I need both.",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "unit": "celsius",
+         "city": "Zürich"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "{\"temp\": 18}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "12 degrees"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Gets the weather in a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "The city's name, as in \"Paris\"."
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "enable_thinking": true,
+   "text": "<bos><|turn>system\n<|think|>\nYou are a helpful assistant.<|tool>declaration:get_weather{description:<|\"|>Gets the weather in a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name, as in \"Paris\".<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nCompare Paris and Zürich.<turn|>\n<|turn>model\n<|channel>thought\nI need both.\n<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{city:<|\"|>Zürich<|\"|>,unit:<|\"|>celsius<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"temp\": 18}<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>12 degrees<|\"|>}<tool_response|><|channel>thought\n"
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Search for cats."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": "cats \"and\" dogs\n",
+         "n": 3,
+         "Filters": {
+          "b": true,
+          "a": null,
+          "C": [
+           1.5,
+           1e-05,
+           100000.0,
+           1e+16,
+           -0.25,
+           12345678901234567890
+          ]
+         }
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "name": "search",
+     "content": "No results."
+    },
+    {
+     "role": "assistant",
+     "content": "Nothing found; trying again.",
+     "tool_calls": [
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": "cat"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "One result."
+    },
+    {
+     "role": "assistant",
+     "content": "Found one."
+    },
+    {
+     "role": "user",
+     "content": "Thanks."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Searches the web — carefully.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "n": {
+         "type": "integer",
+         "description": "How many results.",
+         "nullable": true
+        },
+        "Filters": {
+         "type": "object",
+         "description": "Filters.",
+         "properties": {
+          "lang": {
+           "type": "string"
+          },
+          "safe": {
+           "type": "boolean"
+          }
+         },
+         "required": [
+          "lang"
+         ]
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "ranges": {
+         "type": "array",
+         "description": "Ranges.",
+         "items": {
+          "type": "object",
+          "properties": {
+           "lo": {
+            "type": "number"
+           },
+           "hi": {
+            "type": "number"
+           }
+          },
+          "required": [
+           "lo"
+          ]
+         }
+        },
+        "extra": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "q"
+       ]
+      }
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:search{description:<|\"|>Searches the web — carefully.<|\"|>,parameters:{properties:{extra:{properties:{},type:<|\"|>OBJECT<|\"|>},Filters:{description:<|\"|>Filters.<|\"|>,properties:{lang:{type:<|\"|>STRING<|\"|>},safe:{type:<|\"|>BOOLEAN<|\"|>}},required:[<|\"|>lang<|\"|>],type:<|\"|>OBJECT<|\"|>},n:{description:<|\"|>How many results.<|\"|>,nullable:true,type:<|\"|>INTEGER<|\"|>},q:{type:<|\"|>STRING<|\"|>},ranges:{description:<|\"|>Ranges.<|\"|>,items:{properties:{hi:{type:<|\"|>NUMBER<|\"|>},lo:{type:<|\"|>NUMBER<|\"|>}},required:[<|\"|>lo<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>q<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nSearch for cats.<turn|>\n<|turn>model\n<|tool_call>call:search{Filters:{a:null,b:true,C:[1.5,1e-05,100000.0,1e+16,-0.25,12345678901234567890]},n:3,q:<|\"|>cats \"and\" dogs\n<|\"|>}<tool_call|><|tool_response>response:search{value:<|\"|>No results.<|\"|>}<tool_response|><|tool_call>call:search{q:<|\"|>cat<|\"|>}<tool_call|><|tool_response>response:search{value:<|\"|>One result.<|\"|>}<tool_response|>Nothing found; trying again.Found one.<turn|>\n<|turn>user\nThanks.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Time?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "now",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "noon"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time.",
+      "parameters": {}
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:now{description:<|\"|>The time.<|\"|>}<tool|><turn|>\n<|turn>user\nTime?<turn|>\n<|turn>model\n<|tool_call>call:now{}<tool_call|><|tool_response>response:now{value:<|\"|>noon<|\"|>}<tool_response|>"
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Time?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "now",
+        "arguments": {}
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "The time.",
+      "parameters": {}
+     }
+    }
+   ],
+   "text": "<bos><|turn>system\n<|tool>declaration:now{description:<|\"|>The time.<|\"|>}<tool|><turn|>\n<|turn>user\nTime?<turn|>\n<|turn>model\n<|tool_call>call:now{}<tool_call|><|tool_response>"
   }
  ]
 }

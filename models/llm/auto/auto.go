@@ -161,14 +161,14 @@ func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, err
 	if err != nil {
 		return nil, fmt.Errorf("%s (%s): %w", om.Name, om.Weights, err)
 	}
-	// The format has no Tools, so tools is always empty.
 	var render func([]llm.Message, []llm.ToolSpec, bool) (string, error)
+	tools := true
 	if om.PrefersGGUFTemplate(chatTemplate) {
 		// Gemma 4's template, which RenderChat implements, though a
 		// GGUF's may have thinking turned off for good.
 		thinks := strings.Contains(chatTemplate, "enable_thinking")
-		render = func(msgs []llm.Message, _ []llm.ToolSpec, think bool) (string, error) {
-			return gemma4.RenderChat(om.WithSystem(msgs), think && thinks)
+		render = func(msgs []llm.Message, tools []llm.ToolSpec, think bool) (string, error) {
+			return gemma4.RenderChat(om.WithSystem(msgs), tools, think && thinks)
 		}
 	} else {
 		tmpl, err := om.ChatTemplate()
@@ -176,7 +176,9 @@ func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, err
 			return nil, err
 		}
 		// Ollama's templates leave <bos> to the tokenizer, as
-		// llama.cpp's add_bos_token says.
+		// llama.cpp's add_bos_token says.  Tools aren't supported in
+		// them.
+		tools = false
 		render = func(msgs []llm.Message, _ []llm.ToolSpec, think bool) (string, error) {
 			s, err := tmpl.Render(msgs, think)
 			return bos + s, err
@@ -200,6 +202,9 @@ func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, err
 		return nil, err
 	}
 	format.Render = render
+	if !tools {
+		format.Tools = nil
+	}
 	for _, stop := range om.Params.Stop {
 		id, ok := tok.Token(stop)
 		if !ok {
