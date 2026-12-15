@@ -43,6 +43,14 @@
 // style.safetensors:0.8. As with ComfyUI's LoraLoader, it applies to the
 // diffusion model and, if the LoRA has changes for it, CLIP-L.
 //
+// -enhance rewrites the prompt first, with Z-Image's prompt enhancer (the
+// instructions of its Hugging Face spaces, translated from Chinese; see
+// zimage.Enhance), into a detailed visual description, which is what's
+// generated. The space uses Qwen3-Max through Alibaba's API; here, -enhancer
+// is a chat model as cmd/chat's -model takes it, google/gemma-4-12B-it by
+// default. It runs on the GPU, and is freed before the image's models load.
+// The rewrite is seeded by -seed, and logged.
+//
 // On GPUs with tensor cores, sampling multiplies matrices in bf16, which is
 // many times faster; -fp32 turns that off. See wgpuops.Accelerator.SetBF16.
 //
@@ -72,6 +80,8 @@ import (
 
 	"github.com/ahmedtd/ml/models/diffusion"
 	"github.com/ahmedtd/ml/models/diffusion/auto"
+	llmauto "github.com/ahmedtd/ml/models/llm/auto"
+	"github.com/ahmedtd/ml/models/zimage"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
@@ -95,6 +105,8 @@ var (
 	out      = flag.String("o", "image.jpg", "output image: JPEG, or PNG if it ends in .png")
 	fp32     = flag.Bool("fp32", false, "sample in fp32 even if the GPU has fast bf16 hardware (much slower)")
 	quality  = flag.Int("quality", 95, "JPEG quality, 1 to 100")
+	enhance  = flag.Bool("enhance", false, "rewrite the prompt with Z-Image's prompt enhancer first")
+	enhancer = flag.String("enhancer", "google/gemma-4-12B-it", "the chat model for -enhance, as cmd/chat's -model")
 	loras    []auto.LoRA
 )
 
@@ -157,6 +169,11 @@ func run(ctx context.Context) error {
 	for _, l := range m.LoRAs {
 		log.Printf("using LoRA %s", l)
 	}
+	if *enhance {
+		if *prompt, err = enhancePrompt(ctx, acc, *prompt); err != nil {
+			return fmt.Errorf("enhancing the prompt: %w", err)
+		}
+	}
 
 	start := time.Now()
 	stageStart := start
@@ -209,6 +226,27 @@ func run(ctx context.Context) error {
 	}
 	log.Printf("wrote %s in %v", *out, time.Since(start).Round(time.Second))
 	return nil
+}
+
+// enhancePrompt rewrites prompt with Z-Image's prompt enhancer, on -enhancer,
+// which it frees before returning.
+func enhancePrompt(ctx context.Context, acc *wgpuops.Accelerator, prompt string) (string, error) {
+	start := time.Now()
+	lm, err := llmauto.Load(acc, *enhancer, llmauto.Options{MaxContext: 4096})
+	if err != nil {
+		return "", err
+	}
+	defer lm.Close()
+	log.Printf("loaded %s (%s) in %v; enhancing the prompt", lm.Dir, lm.Arch, time.Since(start).Round(time.Millisecond))
+	start = time.Now()
+	sampler := zimage.EnhancerSampler
+	sampler.Rand = rand.New(rand.NewPCG(*seed, 1))
+	enhanced, err := zimage.Enhance(ctx, lm, prompt, sampler, nil)
+	if err != nil {
+		return "", err
+	}
+	log.Printf("enhanced the prompt in %v:\n%s", time.Since(start).Round(time.Millisecond), enhanced)
+	return enhanced, nil
 }
 
 // parseSize parses an image size, WIDTHxHEIGHT. Both must be multiples of 16:
