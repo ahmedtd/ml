@@ -1,0 +1,213 @@
+// Package auto loads a text-to-image model, whichever of the supported
+// architectures it is, from its diffusion model's file or its directory.
+package auto
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/ahmedtd/ml/models/diffusion"
+	"github.com/ahmedtd/ml/models/flux"
+	"github.com/ahmedtd/ml/models/hfhub"
+	"github.com/ahmedtd/ml/models/zimage"
+	"github.com/ahmedtd/ml/toolbox"
+	"github.com/ahmedtd/ml/toolbox/array"
+)
+
+// The architectures that Load supports.
+const (
+	// Flux is Flux-dev and its finetunes.
+	Flux = "flux"
+	// ZImage is Z-Image-Turbo.
+	ZImage = "zimage"
+)
+
+// Options say where a model's other files are, if not where Load would look,
+// and how it runs. Options that don't apply to the model are errors.
+type Options struct {
+	// TextEncoder is Z-Image's text encoder, Qwen3-4B: a directory or
+	// .safetensors file.
+	TextEncoder string
+	// CLIP and T5 are Flux's text encoders' .safetensors files.
+	CLIP, T5 string
+	// VAE is the VAE: a directory or .safetensors file.
+	VAE string
+	// LoRAs apply to a Flux model.
+	LoRAs []LoRA
+	// FP32 samples in fp32 even if the accelerator can multiply matrices
+	// in bf16, which is many times faster.
+	FP32 bool
+}
+
+// LoRA is a LoRA to apply, and how strongly.
+type LoRA struct {
+	// Path is the LoRA's file. A file name alone that isn't in the current
+	// directory is looked for in ComfyUI's loras directory, next to the
+	// model's.
+	Path     string
+	Strength float32
+}
+
+// Model is a text-to-image model on an accelerator.
+type Model struct {
+	diffusion.Generator
+	// Arch is the model's architecture: Flux or ZImage.
+	Arch string
+	// DiT is the diffusion model's file or directory.
+	DiT string
+	// LoRAs are the paths of the LoRAs that were found.
+	LoRAs []string
+}
+
+// Arch returns the architecture of the diffusion model at path: a
+// .safetensors file, whose tensor names tell, or a diffusers pipeline's
+// directory, whose model_index.json does.
+func Arch(path string) (string, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if st.IsDir() {
+		data, err := os.ReadFile(filepath.Join(path, "model_index.json"))
+		if err != nil {
+			return "", err
+		}
+		var index struct {
+			ClassName string `json:"_class_name"`
+		}
+		if err := json.Unmarshal(data, &index); err != nil {
+			return "", fmt.Errorf("%s: %w", filepath.Join(path, "model_index.json"), err)
+		}
+		if index.ClassName == "ZImagePipeline" {
+			return ZImage, nil
+		}
+		return "", fmt.Errorf("%s: pipeline %q isn't supported; ZImagePipeline is (and Flux as a .safetensors file)", path, index.ClassName)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	header, err := array.OpenSafeTensors(f)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	for name := range header.Tensors {
+		// ComfyUI's checkpoints may prefix the names with
+		// "model.diffusion_model.".
+		name = strings.TrimPrefix(name, "model.diffusion_model.")
+		switch {
+		case strings.HasPrefix(name, "img_in."):
+			return Flux, nil
+		case strings.HasPrefix(name, "cap_embedder."):
+			return ZImage, nil
+		}
+	}
+	return "", fmt.Errorf("%s isn't a Flux or Z-Image diffusion model: it has neither img_in nor cap_embedder", path)
+}
+
+// Load loads a text-to-image model to run on acc. name is
+//
+//   - the diffusion model's .safetensors file, Flux-dev's or Z-Image-Turbo's,
+//     as ComfyUI has them; its other files are found as ComfyUI lays them
+//     out, next to the file's directory: ../text_encoders/clip_l.safetensors
+//     and ../text_encoders/t5xxl_fp16.safetensors for Flux,
+//     ../text_encoders/qwen_3_4b.safetensors for Z-Image, and
+//     ../vae/ae.safetensors.
+//   - or a diffusers pipeline's directory, or its name in the Hugging Face
+//     cache, which may be written with an "hf:" prefix, such as
+//     Tongyi-MAI/Z-Image-Turbo (only Z-Image is supported this way).
+//
+// opts may name the other files instead.
+func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
+	var path string
+	if st, err := os.Stat(name); err == nil && !st.IsDir() {
+		path = name
+	} else if path, err = hfhub.Resolve(strings.TrimPrefix(name, "hf:")); err != nil {
+		return nil, err
+	}
+	arch, err := Arch(path)
+	if err != nil {
+		return nil, err
+	}
+	// ComfyUI's layout: models/{diffusion_models,text_encoders,vae,loras}.
+	modelsDir := filepath.Dir(filepath.Dir(path))
+	comfy := func(elem ...string) string {
+		return filepath.Join(append([]string{modelsDir}, elem...)...)
+	}
+	m := &Model{Arch: arch, DiT: path}
+
+	switch arch {
+	case Flux:
+		if opts.TextEncoder != "" {
+			return nil, fmt.Errorf("%s is Flux, whose text encoders are CLIP and T5, not one TextEncoder", path)
+		}
+		cfg := flux.GeneratorConfig{
+			DiT:  path,
+			CLIP: cmp.Or(opts.CLIP, comfy("text_encoders", "clip_l.safetensors")),
+			T5:   cmp.Or(opts.T5, comfy("text_encoders", "t5xxl_fp16.safetensors")),
+			VAE:  cmp.Or(opts.VAE, comfy("vae", "ae.safetensors")),
+			FP32: opts.FP32,
+		}
+		if err := exist(cfg.CLIP, cfg.T5, cfg.VAE); err != nil {
+			return nil, err
+		}
+		for _, l := range opts.LoRAs {
+			p := l.Path
+			if _, err := os.Stat(p); err != nil && filepath.Base(p) == p {
+				p = filepath.Join(modelsDir, "loras", p)
+			}
+			lora, err := flux.LoadLoRA(p, l.Strength, flux.Dev)
+			if err != nil {
+				return nil, err
+			}
+			cfg.LoRAs = append(cfg.LoRAs, lora)
+			m.LoRAs = append(m.LoRAs, p)
+		}
+		m.Generator = flux.NewGenerator(acc, cfg)
+
+	case ZImage:
+		if opts.CLIP != "" || opts.T5 != "" {
+			return nil, fmt.Errorf("%s is Z-Image, whose text encoder is Qwen3-4B, not CLIP or T5", path)
+		}
+		if len(opts.LoRAs) > 0 {
+			return nil, fmt.Errorf("LoRAs for Z-Image aren't supported")
+		}
+		cfg := zimage.GeneratorConfig{DiT: path, FP32: opts.FP32}
+		if !isDir(path) {
+			cfg.TextEncoder = cmp.Or(opts.TextEncoder, comfy("text_encoders", "qwen_3_4b.safetensors"))
+			cfg.VAE = cmp.Or(opts.VAE, comfy("vae", "ae.safetensors"))
+		} else {
+			// The diffusers release's layout.
+			cfg.DiT = filepath.Join(path, "transformer")
+			cfg.TextEncoder = cmp.Or(opts.TextEncoder, filepath.Join(path, "text_encoder"))
+			cfg.VAE = cmp.Or(opts.VAE, filepath.Join(path, "vae"))
+		}
+		if err := exist(cfg.DiT, cfg.TextEncoder, cfg.VAE); err != nil {
+			return nil, err
+		}
+		m.DiT = cfg.DiT
+		m.Generator = zimage.NewGenerator(acc, cfg)
+	}
+	return m, nil
+}
+
+func isDir(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.IsDir()
+}
+
+// exist returns an error if any of paths doesn't exist.
+func exist(paths ...string) error {
+	for _, p := range paths {
+		if _, err := os.Stat(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}

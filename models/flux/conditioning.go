@@ -1,8 +1,8 @@
 // Package flux runs Black Forest Labs' Flux image models as ComfyUI does:
 // the text conditioning (TextEncoders, ComfyUI's CLIPTextEncodeFlux), the
 // diffusion transformer (DiT), the sampling schedule and Euler sampler
-// (Sigmas, SampleEuler), and the VAE decoder (VAE). See cmd/flux-generate
-// for them put together.
+// (Sigmas, SampleEuler), and the VAE decoder (VAE). Generator puts them
+// together.
 package flux
 
 import (

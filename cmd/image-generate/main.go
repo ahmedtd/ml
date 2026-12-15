@@ -1,0 +1,236 @@
+// Command image-generate generates an image from a text prompt on the GPU,
+// with Flux-dev or Z-Image-Turbo, as ComfyUI's workflows for them do.
+//
+//	go run ./cmd/image-generate -prompt "a red fox in the snow" -o fox.jpg
+//	go run ./cmd/image-generate -model .../flux1-dev.safetensors \
+//		-prompt "a red fox in the snow" -o fox.jpg
+//
+// -model is the diffusion model. It's one of:
+//
+//   - A diffusers pipeline's directory, or its name in the Hugging Face cache
+//     ("hf download Tongyi-MAI/Z-Image-Turbo"), such as
+//     Tongyi-MAI/Z-Image-Turbo, the default. Only Z-Image is supported this
+//     way. Its transformer, text_encoder and vae directories are used.
+//   - ComfyUI's diffusion model, a .safetensors file with BF16, F16 or
+//     unscaled fp8 (F8_E4M3) weights: Flux-dev, a finetune of it, or
+//     Z-Image-Turbo. Its tensors tell which. Its text encoders and VAE are
+//     found as ComfyUI lays them out, next to the model's directory:
+//     ../text_encoders/clip_l.safetensors and
+//     ../text_encoders/t5xxl_fp16.safetensors for Flux,
+//     ../text_encoders/qwen_3_4b.safetensors for Z-Image, and
+//     ../vae/ae.safetensors.
+//
+// -clip and -t5 (Flux), -text-encoder (Z-Image) and -vae override where
+// those are found. Each stage loads its model and frees it before the next:
+// they don't all fit in GPU memory at once.
+//
+// -steps, -shift and -guidance default to the model's: for Flux-dev, 20
+// steps, ModelSamplingFlux's shift for the size and guidance 3.5; for
+// Z-Image-Turbo, 8 steps and shift 3. Z-Image-Turbo has no guidance.
+//
+// -lora applies a LoRA to a Flux model, and can be repeated. Its value is a
+// file, or the name of one in ../loras from the model's directory, optionally
+// followed by a colon and a strength (1 by default): -lora
+// style.safetensors:0.8. As with ComfyUI's LoraLoader, it applies to the
+// diffusion model and, if the LoRA has changes for it, CLIP-L.
+//
+// On GPUs with tensor cores, sampling multiplies matrices in bf16, which is
+// many times faster; -fp32 turns that off. See wgpuops.Accelerator.SetBF16.
+//
+// The image is written as a JPEG, or as a PNG if -o ends in .png.
+//
+// The noise is seeded, but not as ComfyUI seeds it, so the same seed gives a
+// different image than ComfyUI's.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"log"
+	"math/rand/v2"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ahmedtd/ml/models/diffusion"
+	"github.com/ahmedtd/ml/models/diffusion/auto"
+	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/wgpuops"
+)
+
+var (
+	model    = flag.String("model", "Tongyi-MAI/Z-Image-Turbo", "the diffusion model: a .safetensors file, a diffusers directory, or its name in the Hugging Face cache")
+	clipPath = flag.String("clip", "", "Flux's CLIP-L .safetensors (default: ../text_encoders/clip_l.safetensors from -model's directory)")
+	t5Path   = flag.String("t5", "", "Flux's T5-XXL .safetensors (default: ../text_encoders/t5xxl_fp16.safetensors from -model's directory)")
+	textPath = flag.String("text-encoder", "", "Z-Image's text encoder, Qwen3-4B: a directory or .safetensors file (default: -model's)")
+	vaePath  = flag.String("vae", "", "the VAE: a directory or .safetensors file (default: -model's)")
+	prompt   = flag.String("prompt", "", "the prompt (required); for Flux, in ComfyUI's syntax (\"(text:1.2)\" weights text)")
+	t5Prompt = flag.String("t5-prompt", "", "a different prompt for Flux's T5-XXL (default: -prompt)")
+	size     = flag.String("size", "1024x1024", "image size, WIDTHxHEIGHT, multiples of 16")
+	steps    = flag.Int("steps", 0, "sampling steps (default: the model's)")
+	shift    = flag.Float64("shift", 0, "schedule shift (default: the model's)")
+	guidance = flag.Float64("guidance", 0, "Flux's distilled guidance, FluxGuidance (default: 3.5)")
+	seed     = flag.Uint64("seed", 0, "noise seed (0: random)")
+	out      = flag.String("o", "image.jpg", "output image: JPEG, or PNG if it ends in .png")
+	fp32     = flag.Bool("fp32", false, "sample in fp32 even if the GPU has fast bf16 hardware (much slower)")
+	quality  = flag.Int("quality", 95, "JPEG quality, 1 to 100")
+	loras    []auto.LoRA
+)
+
+func main() {
+	flag.Func("lora", "a LoRA to apply to Flux, FILE or FILE:STRENGTH; a file name alone is also looked for in ../loras from -model's directory (repeatable)", func(s string) error {
+		loras = append(loras, parseLoRA(s))
+		return nil
+	})
+	flag.Parse()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if err := run(ctx); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// parseLoRA parses a -lora argument, FILE or FILE:STRENGTH.
+func parseLoRA(s string) auto.LoRA {
+	if i := strings.LastIndexByte(s, ':'); i >= 0 {
+		if v, err := strconv.ParseFloat(s[i+1:], 32); err == nil {
+			return auto.LoRA{Path: s[:i], Strength: float32(v)}
+		}
+	}
+	return auto.LoRA{Path: s, Strength: 1}
+}
+
+func run(ctx context.Context) error {
+	if *prompt == "" {
+		return fmt.Errorf("-prompt is required")
+	}
+	if *quality < 1 || *quality > 100 {
+		return fmt.Errorf("bad -quality %d: want 1 to 100", *quality)
+	}
+	width, height, err := parseSize(*size)
+	if err != nil {
+		return err
+	}
+	if *seed == 0 {
+		*seed = rand.Uint64()
+	}
+
+	acc, err := wgpuops.NewAccelerator(nil)
+	if err != nil {
+		return err
+	}
+	defer acc.Close()
+	m, err := auto.Load(acc, *model, auto.Options{
+		TextEncoder: *textPath,
+		CLIP:        *clipPath,
+		T5:          *t5Path,
+		VAE:         *vaePath,
+		LoRAs:       loras,
+		FP32:        *fp32,
+	})
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+	for _, l := range m.LoRAs {
+		log.Printf("using LoRA %s", l)
+	}
+
+	start := time.Now()
+	stageStart := start
+	req := m.Defaults(diffusion.Request{
+		Prompt:   *prompt,
+		T5Prompt: *t5Prompt,
+		Width:    width,
+		Height:   height,
+		Steps:    *steps,
+		Shift:    *shift,
+		Guidance: *guidance,
+		Seed:     *seed,
+		Progress: func(p diffusion.Progress) {
+			elapsed := time.Since(stageStart).Round(time.Millisecond)
+			stageStart = time.Now()
+			switch {
+			case p.Stage == diffusion.Encoding:
+				log.Printf("encoding the prompt")
+			case p.Stage == diffusion.Sampling && p.Step == 0:
+				log.Printf("encoded in %v", elapsed)
+				precision := "fp32"
+				if p.BF16 {
+					precision = "bf16"
+				}
+				log.Printf("sampling in %s", precision)
+			case p.Stage == diffusion.Sampling:
+				log.Printf("step %d/%d took %v", p.Step, p.Steps, elapsed)
+			case p.Stage == diffusion.Decoding:
+				log.Printf("decoding")
+			}
+		},
+	})
+	settings := fmt.Sprintf("%d steps, seed %d, shift %.4g", req.Steps, req.Seed, req.Shift)
+	if req.Guidance != 0 {
+		settings += fmt.Sprintf(", guidance %g", req.Guidance)
+	}
+	log.Printf("generating %dx%d with %s (%s): %s", width, height, m.DiT, m.Arch, settings)
+
+	img, err := m.Generate(ctx, req)
+	if err != nil {
+		return err
+	}
+	if err := write(*out, img, *quality); err != nil {
+		return err
+	}
+	log.Printf("wrote %s in %v", *out, time.Since(start).Round(time.Second))
+	return nil
+}
+
+// parseSize parses an image size, WIDTHxHEIGHT. Both must be multiples of 16:
+// the VAE's 8, times the 2 x 2 patches of the diffusion models.
+func parseSize(s string) (w, h int, err error) {
+	ws, hs, ok := strings.Cut(s, "x")
+	if ok {
+		w, err = strconv.Atoi(ws)
+		if err == nil {
+			h, err = strconv.Atoi(hs)
+		}
+	}
+	if !ok || err != nil || w < 16 || h < 16 || w%16 != 0 || h%16 != 0 {
+		return 0, 0, fmt.Errorf("bad -size %q: want WIDTHxHEIGHT, multiples of 16", s)
+	}
+	return w, h, nil
+}
+
+// write writes an image (H, W, 3) with values in [0, 1] as a PNG if path
+// ends in .png, and otherwise as a JPEG of the given quality. It converts to
+// 8 bits as ComfyUI's SaveImage does (truncating 255x).
+func write(path string, a *array.AF32, quality int) error {
+	h, w := a.Shape[0], a.Shape[1]
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			p := a.V[(y*w+x)*3:]
+			b := func(v float32) uint8 { return uint8(min(max(255*v, 0), 255)) }
+			img.SetNRGBA(x, y, color.NRGBA{b(p[0]), b(p[1]), b(p[2]), 255})
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	var err2 error
+	if strings.EqualFold(filepath.Ext(path), ".png") {
+		err2 = png.Encode(f, img)
+	} else {
+		err2 = jpeg.Encode(f, img, &jpeg.Options{Quality: quality})
+	}
+	return errors.Join(err2, f.Close())
+}

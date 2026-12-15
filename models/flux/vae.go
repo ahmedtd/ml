@@ -3,6 +3,7 @@ package flux
 import (
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"strings"
 
 	"github.com/ahmedtd/ml/toolbox"
@@ -39,6 +40,18 @@ var FluxVAE = VAEConfig{
 
 // Downscale is the ratio of image pixels to latent pixels along each axis.
 func (c VAEConfig) Downscale() int { return 1 << (len(c.ChannelMult) - 1) }
+
+// Noise returns seeded Gaussian noise in the shape of the latent (C, H, W) of
+// an image of the given size, whose sides are multiples of Downscale.
+func (c VAEConfig) Noise(seed uint64, width, height int) *array.AF32 {
+	down := c.Downscale()
+	noise := array.MakeAF32(c.LatentChannels, height/down, width/down)
+	r := rand.New(rand.NewPCG(seed, 0))
+	for i := range noise.V {
+		noise.V[i] = float32(r.NormFloat64())
+	}
+	return noise
+}
 
 const vaeNormEps = 1e-6
 

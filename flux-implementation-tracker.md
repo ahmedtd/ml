@@ -1,11 +1,14 @@
 # Image models and LLMs in Go: open items
 
-`cmd/flux-generate` generates images with Flux-dev and its finetunes, and
+`cmd/image-generate` generates images with Flux-dev and its finetunes, and
 applies LoRAs. Each stage is tested against ComfyUI. A 20-step 1024×1024 image
 takes 55 s on an RTX 5080; ComfyUI takes about 30 s.
 
-`cmd/zimage-generate` does the same for Z-Image-Turbo, without LoRAs. An 8-step
-1024×1024 image takes 23 s.
+It does the same for Z-Image-Turbo, without LoRAs. An 8-step
+1024×1024 image takes 23 s. Both are `diffusion.Generator`s
+(`flux.NewGenerator`, `zimage.NewGenerator`); `diffusion/auto.Load` picks the
+architecture from the checkpoint's tensor names, or a diffusers directory's
+`model_index.json`.
 
 `cmd/chat` chats with a model from its Hugging Face directory or the Hugging
 Face cache (`-model Qwen/Qwen3-4B`, the default, or `google/gemma-4-12B-it`),
@@ -43,7 +46,7 @@ answer on a channel as they're generated. `llm.ChatModel` keeps the last chat
 in the model's context and runs only what a request adds to it. Left for
 coxswain: tool definitions and tool calls in the chat templates and replies.
 
-`cmd/zimage-generate` runs Tongyi-MAI/Z-Image-Turbo as Tongyi releases it
+`cmd/image-generate` runs Tongyi-MAI/Z-Image-Turbo as Tongyi releases it
 (diffusers' layout, from the Hugging Face cache), or ComfyUI's files. The
 release's diffusion model is F32, which is BF16 values stored as F32: it
 matches ComfyUI's z_image_turbo_bf16.safetensors exactly, and `stream` rounds
