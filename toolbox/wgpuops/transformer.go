@@ -153,12 +153,13 @@ var (
 		"        djdx[i] = djdx[i] + djdy[i] * actDF(params.kind, x[i]);")
 )
 
-// matmulWGSL computes a batched matrix product; see package matmul.
+// matmulSmallWGSL is matmulWGSL with 16x16 tiles of y, for products with
+// too few of matmulWGSL's tiles to keep the GPU busy; see matmulKernel.
 // Workgroup (wx, wy, b) computes y[b, 16*wy .. 16*wy+16, 16*wx .. 16*wx+16].
 // It is the same tiled scheme as denseWGSL (see the comment above it), with
 // the tile loads oriented by the transpose flags so that adjacent
-// invocations always read adjacent addresses.
-const matmulWGSL = `
+// invocations always read adjacent addresses.  Its params are matmulWGSL's.
+const matmulSmallWGSL = `
 struct Params {
     M: u32,
     K: u32,
@@ -432,6 +433,13 @@ var (
             y[base + i] = (x[base + i] - mean) * rstd;
         }`)
 
+	// normalizeMulWGSL is normalizeWGSL, times w along the rows.
+	normalizeMulWGSL = rowKernelWGSL(
+		[]string{"read> x: array<f32>", "read> w: array<f32>", "read_write> y: array<f32>"},
+		normStatsWGSL+`        for (var i = lid; i < n; i = i + 256u) {
+            y[base + i] = (x[base + i] - mean) * rstd * w[i];
+        }`)
+
 	normalizeBackpropWGSL = rowKernelWGSL(
 		[]string{"read> x: array<f32>", "read> djdy: array<f32>", "read_write> djdx: array<f32>"},
 		normStatsWGSL+`        var sg = 0.0;
@@ -576,7 +584,8 @@ func (acc *Accelerator) MatMul(a, b, y tensor.Tensor, p matmul.Params) error {
 	if acc.useCoop(g.M) && !p.TransA && !p.Accumulate {
 		return acc.matMulCoop(a, b, bufs[2], g)
 	}
-	wgX, wgY := ceilDiv(g.N, tileSize), ceilDiv(g.M, tileSize)
+	k, tile := acc.matmulKernel(g.M, g.N, g.Batch)
+	wgX, wgY := ceilDiv(g.N, tile), ceilDiv(g.M, tile)
 	if err := acc.checkTiles("matmul", wgX, wgY, g.Batch); err != nil {
 		return err
 	}
@@ -590,7 +599,7 @@ func (acc *Accelerator) MatMul(a, b, y tensor.Tensor, p matmul.Params) error {
 	if p.Accumulate {
 		flags |= 4
 	}
-	return acc.run(acc.matmul, grid{uint32(wgX), uint32(wgY), uint32(g.Batch)}, bufs,
+	return acc.run(k, grid{uint32(wgX), uint32(wgY), uint32(g.Batch)}, bufs,
 		[]uint32{uint32(g.M), uint32(g.K), uint32(g.N), flags, math.Float32bits(p.EffectiveScale()),
 			uint32(g.M * g.K), 0, uint32(g.M * g.N), 0}, false)
 }
@@ -642,11 +651,16 @@ func (acc *Accelerator) rowKernel(k *kernel, names []string, ts []tensor.Tensor,
 	if len(s) == 0 {
 		return fmt.Errorf("%s must have rank at least 1", names[0])
 	}
-	n := s[len(s)-1]
-	if n == 0 || bufs[0].n == 0 {
+	return acc.runRows(k, bufs, s[len(s)-1], bufs[0].n, eps, center)
+}
+
+// runRows runs one of the last-axis kernels over size elements in rows of
+// n, with bindings bufs.
+func (acc *Accelerator) runRows(k *kernel, bufs []*buffer, n, size int, eps float32, center bool) error {
+	if n == 0 || size == 0 {
 		return nil
 	}
-	rows := bufs[0].n / n
+	rows := size / n
 	var c uint32
 	if center {
 		c = 1
@@ -670,6 +684,28 @@ func (acc *Accelerator) SoftmaxBackprop(y, djdy, djdx tensor.Tensor) error {
 // without an affine transform.  See toolbox.Accelerator.
 func (acc *Accelerator) Normalize(x, y tensor.Tensor, eps float32, center bool) error {
 	return acc.rowKernel(acc.normalize, []string{"x", "y"}, []tensor.Tensor{x, y}, eps, center)
+}
+
+// NormalizeMul computes y = Normalize(x) * w, with w a vector along x's
+// last axis, in one dispatch.  See autograd.Inferrer, which uses it for
+// RMSNorm and LayerNorm's scale.
+func (acc *Accelerator) NormalizeMul(x, w, y tensor.Tensor, eps float32, center bool) error {
+	bufs, err := acc.buffers([]string{"x", "w", "y"}, x, w, y)
+	if err != nil {
+		return err
+	}
+	s := x.Shape()
+	if len(s) == 0 {
+		return fmt.Errorf("x must have rank at least 1")
+	}
+	if err := tensor.CheckShape("y", y, s...); err != nil {
+		return err
+	}
+	n := s[len(s)-1]
+	if tensor.Size(w.Shape()) != n {
+		return fmt.Errorf("w has shape %v, want %d elements, as x's last axis", w.Shape(), n)
+	}
+	return acc.runRows(acc.normalizeMul, bufs, n, bufs[0].n, eps, center)
 }
 
 // NormalizeBackprop adds the gradient with respect to a Normalize's input

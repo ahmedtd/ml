@@ -180,8 +180,9 @@ func TestMatMul(t *testing.T) {
 		{nil, 3, 5, 7},
 		{[]int{2}, 17, 33, 16},
 		{[]int{2, 3}, 5, 64, 9},
-		{[]int{1}, 77, 64, 77}, // CLIP attention scores, one head.
-		{nil, 4, 0, 3},         // Empty sum: y = 0.
+		{[]int{1}, 77, 64, 77},   // CLIP attention scores, one head.
+		{nil, 4, 0, 3},           // Empty sum: y = 0.
+		{[]int{2}, 150, 37, 260}, // More than one of the GPU's largest tiles.
 	}
 	shape := func(batch []int, r, c int) []int {
 		return append(append([]int(nil), batch...), r, c)

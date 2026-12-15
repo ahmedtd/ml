@@ -110,6 +110,9 @@ func (acc *Accelerator) gemv(w tensor.Tensor, x, b, y *buffer, batchSize, inputS
 	rows := gemvRowsPerWorkgroup
 	if w.DType().IsQuant() {
 		rows = gemvQuantRowsPerWorkgroup
+		if _, ok := gemvDecoders32[w.DType()]; ok {
+			rows = gemvQuant32RowsPerWorkgroup
+		}
 	}
 	g, err := acc.tiledGrid("gemv", ceilDiv(outputSize, rows), 1)
 	if err != nil {

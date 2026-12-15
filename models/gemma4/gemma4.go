@@ -59,11 +59,16 @@ type layer struct {
 
 // matrix is a weight w (out, in) in F8_E4M3, or block-quantized, and its row
 // scales (out).
+// matrix is a weight, and the scales of its rows' products, which are nil
+// if they're all 1.
 type matrix struct{ w, scale *autograd.Value }
 
 func (m matrix) values() []*autograd.Value {
 	if m.w == nil {
 		return nil
+	}
+	if m.scale == nil {
+		return []*autograd.Value{m.w}
 	}
 	return []*autograd.Value{m.w, m.scale}
 }
@@ -396,8 +401,8 @@ func (l *loader) matrix(name string, out, in int, rows, cols []int, scale float3
 
 // quantized is matrix for a matrix that the weights hold in a block-quantized
 // format, which it keeps, reordering only its rows, whose blocks are whole.
-// Its scales are all scale.  It returns false if the matrix isn't
-// block-quantized.
+// Its scales are all scale, so nil if that's 1.  It returns false if the
+// matrix isn't block-quantized.
 func (l *loader) quantized(name string, out, in int, rows []int, scale float32) (matrix, bool) {
 	dtype, b, ok := l.w.quantized(name)
 	if !ok {
@@ -411,11 +416,16 @@ func (l *loader) quantized(name string, out, in int, rows []int, scale float32) 
 		}
 		b = perm
 	}
+	w := autograd.ConcreteQuant(dtype, b, out, in)
+	if scale == 1 {
+		// Multiplying by 1 would cost a dispatch per product.
+		return matrix{w: w}, true
+	}
 	s := array.MakeAF32(out)
 	for i := range s.V {
 		s.V[i] = scale
 	}
-	return matrix{w: autograd.ConcreteQuant(dtype, b, out, in), scale: autograd.Concrete(s)}, true
+	return matrix{w: w, scale: autograd.Concrete(s)}, true
 }
 
 // chunked is matrix for a matrix whose rows and columns stay in order,
@@ -578,7 +588,11 @@ func (m *Model) build(n int, c *kvCache) *graph {
 			b = autograd.Concrete(array.MakeAF32(out))
 			m.zeros[out] = b
 		}
-		return autograd.Mul(autograd.Linear(x, w.w, b), w.scale)
+		y := autograd.Linear(x, w.w, b)
+		if w.scale == nil {
+			return y
+		}
+		return autograd.Mul(y, w.scale)
 	}
 	// With one token, these permutes are reshapes.
 	byHead := func(x *autograd.Value) *autograd.Value { // (1, n, KVHeads, HeadDim) to (1, KVHeads, n, HeadDim)

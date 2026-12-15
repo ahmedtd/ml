@@ -875,13 +875,20 @@ func (in *Inferrer) Infer(roots []*Value) error {
 	order := TopologicalSort(roots)
 	slices.Reverse(order)
 
-	// How many consumers of each node haven't run yet.
+	// How many consumers of each node haven't run yet, and one of them.
 	pending := map[*Value]int{}
+	consumer := map[*Value]*Value{}
 	for _, cur := range order {
 		for _, inp := range distinct(cur.X) {
 			pending[inp]++
+			consumer[inp] = cur
 		}
 	}
+	// fused marks the OpMul nodes whose product the OpNormalize node they
+	// multiply has already computed, into its own tensor.  See
+	// fusesNormalizeMul.
+	nm, _ := acc.(normalizeMuler)
+	fused := map[*Value]bool{}
 
 	// recycled marks the nodes whose tensors Infer took from the pool or
 	// allocated, and so may return to the pool.  Tensors are pooled by size,
@@ -930,6 +937,19 @@ func (in *Inferrer) Infer(roots []*Value) error {
 	}()
 
 	for _, cur := range order {
+		if fused[cur] {
+			// Take the product from the OpNormalize node, which has no
+			// other consumer, as a reshape takes its input's tensor.
+			inp, w := cur.X[0], cur.X[1]
+			demand[key(cur.Shape)]--
+			cur.acc, cur.Y = acc, inp.Y
+			inp.acc, inp.Y = nil, nil
+			pending[inp], recycled[inp] = 0, false
+			pending[w]--
+			recycled[cur] = true
+			in.last[cur] = in.slot[cur.Y]
+			continue
+		}
 		var y toolbox.Tensor
 		if inp := firstInput(cur); cur.Op == OpReshape && needsTensor(cur) && recycled[inp] && pending[inp] == 1 {
 			// The reshape is the last reader of its input, so it can have
@@ -982,7 +1002,12 @@ func (in *Inferrer) Infer(roots []*Value) error {
 			}
 			in.last[cur] = in.slot[cur.Y]
 		}
-		if err := evaluate(acc, cur); err != nil {
+		if m := consumer[cur]; nm != nil && recycled[cur] && pending[cur] == 1 && fusesNormalizeMul(cur, m) && needsTensor(m) {
+			if err := nm.NormalizeMul(cur.X[0].Y, m.X[1].Y, cur.Y, cur.Eps, cur.Center); err != nil {
+				return err
+			}
+			fused[m] = true
+		} else if err := evaluate(acc, cur); err != nil {
 			return err
 		}
 		for _, inp := range distinct(cur.X) {
@@ -998,6 +1023,26 @@ func (in *Inferrer) Infer(roots []*Value) error {
 		}
 	}
 	return nil
+}
+
+// normalizeMuler is implemented by accelerators that can compute
+// Mul(Normalize(x), w), for w along x's last axis, in one operation, as for
+// RMSNorm.
+type normalizeMuler interface {
+	NormalizeMul(x, w, y toolbox.Tensor, eps float32, center bool) error
+}
+
+// fusesNormalizeMul reports whether OpNormalize node n's product with a
+// weight, OpMul node m, can be computed with NormalizeMul: m multiplies n by
+// a vector along its last axis, already on the accelerator.  (The caller
+// checks that m is n's only consumer.)
+func fusesNormalizeMul(n, m *Value) bool {
+	if n.Op != OpNormalize || m == nil || m.Op != OpMul || m.X[0] != n {
+		return false
+	}
+	w := m.X[1]
+	return w != n && w.Op == OpConcrete && w.Y != nil && len(n.Shape) > 0 &&
+		tensor.Size(w.Shape) == n.Shape[len(n.Shape)-1]
 }
 
 // distinct returns vs without repeats, preserving order.

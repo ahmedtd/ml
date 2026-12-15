@@ -42,13 +42,23 @@ func TestFoldedGrids(t *testing.T) {
 		compare(t, name, results[0], results[1], 1e-4)
 	}
 
-	// Dense: 300 rows is 19 row tiles, folded to 5x4.
+	// Dense: 300 rows is 3 of denseBigWGSL's row tiles; the gradients'
+	// kernels have 16-row tiles, so it's 19, folded to 5x4.
 	const batchSize, inputSize, outputSize = 300, 40, 37
 	x := randAF32(r, batchSize, inputSize)
 	w := randAF32(r, outputSize, inputSize)
 	b := randAF32(r, outputSize)
 	djdy := randAF32(r, batchSize, outputSize)
 	check("Dense", []*array.AF32{w, x, b}, randAF32(r, batchSize, outputSize),
+		func(at accTester, in []tensor.Tensor, o tensor.Tensor) error {
+			return at.acc.Dense(in[0], in[1], in[2], o)
+		})
+	// With 128-row tiles, 700 rows is 6 row tiles, folded to 5x2.
+	const bigBatch = 700
+	if got := ceilDiv(bigBatch, denseBigRows); got <= 5 {
+		t.Fatalf("test needs more than 5 of denseBigWGSL's row tiles to fold, has %d", got)
+	}
+	check("Dense (folded)", []*array.AF32{w, randAF32(r, bigBatch, inputSize), b}, randAF32(r, bigBatch, outputSize),
 		func(at accTester, in []tensor.Tensor, o tensor.Tensor) error {
 			return at.acc.Dense(in[0], in[1], in[2], o)
 		})
@@ -91,8 +101,8 @@ func TestFoldedGrids(t *testing.T) {
 		})
 
 	// Beyond 5x5 row tiles, the fold itself runs out of room.
-	big := gat.zeros(26*tileSize, inputSize)
-	if err := acc.Dense(gat.up(w), big, gat.up(b), gat.zeros(26*tileSize, outputSize)); err == nil {
+	big := gat.zeros(26*denseBigRows, inputSize)
+	if err := acc.Dense(gat.up(w), big, gat.up(b), gat.zeros(26*denseBigRows, outputSize)); err == nil {
 		t.Errorf("Dense with 26 row tiles and a 5-workgroup limit: got nil error")
 	}
 }

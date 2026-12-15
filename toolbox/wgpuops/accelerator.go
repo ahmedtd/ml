@@ -48,14 +48,10 @@ type Accelerator struct {
 	queue    *wgpu.Queue
 	limits   gputypes.Limits
 
-	dense         *kernel
-	denseF16      *kernel
 	djdxF16       *kernel
 	embeddingF16  *kernel
-	denseBF16     *kernel
 	djdxBF16      *kernel
 	embeddingBF16 *kernel
-	denseF8       *kernel
 	djdxF8        *kernel
 	embeddingF8   *kernel
 	gemvF32       *kernel
@@ -92,13 +88,19 @@ type Accelerator struct {
 	activation           *kernel
 	activationBackprop   *kernel
 	matmul               *kernel
+	matmulSmall          *kernel
 	permute              *kernel
 	softmax              *kernel
 	softmaxBackprop      *kernel
 	normalize            *kernel
+	normalizeMul         *kernel
 	normalizeBackprop    *kernel
 	slice                *kernel
 	rope                 *kernel
+
+	// denseBig are the variants of denseBigWGSL, by format of w.  Dense
+	// decodes block-quantized w to BF16 first, or else uses denseQ.
+	denseBig weightKernels
 
 	// coop are the bfloat16 kernels, used if bf16 is set.  See SetBF16.
 	coop coopKernels
@@ -239,18 +241,18 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		wgsl     string
 		bindings []gputypes.BufferBindingType
 	}{
-		{&acc.dense, "dense", denseWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.denseBig.f32, "dense-big", denseBigWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.denseBig.f16, "dense-big-f16", denseBigF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.denseBig.bf16, "dense-big-bf16", denseBigBF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.denseBig.f8, "dense-big-f8", denseBigF8WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
 		{&acc.gemvF32, "gemv", gemvWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
 		{&acc.gemvF16, "gemv-f16", gemvF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
 		{&acc.gemvBF16, "gemv-bf16", gemvBF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
 		{&acc.gemvF8, "gemv-f8", gemvF8WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.denseF16, "dense-f16", denseF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
 		{&acc.djdxF16, "djdx-f16", djdxF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.embeddingF16, "embedding-f16", embeddingF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.denseBF16, "dense-bf16", denseBF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
 		{&acc.djdxBF16, "djdx-bf16", djdxBF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.embeddingBF16, "embedding-bf16", embeddingBF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.denseF8, "dense-f8", denseF8WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
 		{&acc.djdxF8, "djdx-f8", djdxF8WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.embeddingF8, "embedding-f8", embeddingF8WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.djdw, "djdw", djdwWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
@@ -276,10 +278,12 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		{&acc.activation, "activation", activationWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
 		{&acc.activationBackprop, "activation-backprop", activationBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.matmul, "matmul", matmulWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
+		{&acc.matmulSmall, "matmul-small", matmulSmallWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.permute, "permute", permuteWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
 		{&acc.softmax, "softmax", softmaxWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
 		{&acc.softmaxBackprop, "softmax-backprop", softmaxBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.normalize, "normalize", normalizeWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
+		{&acc.normalizeMul, "normalize-mul", normalizeMulWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.normalizeBackprop, "normalize-backprop", normalizeBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.slice, "slice", sliceWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
 		{&acc.rope, "rope", ropeWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
@@ -325,17 +329,18 @@ func (acc *Accelerator) kernels() []*kernel {
 		}
 	}
 	return append(append(ks, acc.coop.all()...),
-		acc.dense, acc.djdw, acc.djdx, acc.colSumAccumulate, acc.colSumPartial,
+		acc.djdw, acc.djdx, acc.colSumAccumulate, acc.colSumPartial,
 		acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx, acc.add, acc.addInto,
 		acc.relu, acc.reluBackprop, acc.crossEntropyGrad, acc.adam,
 		acc.embedding, acc.embeddingDjdw,
 		acc.addBroadcast, acc.mul, acc.mulAddInto, acc.colSumProductPartial,
-		acc.activation, acc.activationBackprop, acc.matmul, acc.permute,
-		acc.softmax, acc.softmaxBackprop, acc.normalize, acc.normalizeBackprop,
-		acc.denseF16, acc.djdxF16, acc.embeddingF16,
-		acc.denseBF16, acc.djdxBF16, acc.embeddingBF16,
-		acc.denseF8, acc.djdxF8, acc.embeddingF8,
+		acc.activation, acc.activationBackprop, acc.matmul, acc.matmulSmall, acc.permute,
+		acc.softmax, acc.softmaxBackprop, acc.normalize, acc.normalizeMul, acc.normalizeBackprop,
+		acc.djdxF16, acc.embeddingF16,
+		acc.djdxBF16, acc.embeddingBF16,
+		acc.djdxF8, acc.embeddingF8,
 		acc.gemvF32, acc.gemvF16, acc.gemvBF16, acc.gemvF8,
+		acc.denseBig.f32, acc.denseBig.f16, acc.denseBig.bf16, acc.denseBig.f8,
 		acc.slice, acc.rope, acc.copy,
 	)
 }
@@ -398,7 +403,7 @@ func (acc *Accelerator) Close() {
 			k.release()
 		}
 	}
-	acc.dense, acc.djdw, acc.djdx, acc.colSumAccumulate, acc.colSumPartial = nil, nil, nil, nil, nil
+	acc.djdw, acc.djdx, acc.colSumAccumulate, acc.colSumPartial = nil, nil, nil, nil
 	acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx, acc.add, acc.addInto = nil, nil, nil, nil, nil
 	acc.relu, acc.reluBackprop, acc.crossEntropyGrad, acc.adam = nil, nil, nil, nil
 	if acc.device != nil {

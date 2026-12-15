@@ -87,13 +87,10 @@ const (
 )
 
 var (
-	denseF16WGSL      = w16Variant(denseWGSL, loadF16WGSL, denseWRead)
 	djdxF16WGSL       = w16Variant(djdxWGSL, loadF16WGSL, djdxWRead)
 	embeddingF16WGSL  = w16Variant(embeddingWGSL, loadF16WGSL, embeddingWRead)
-	denseBF16WGSL     = w16Variant(denseWGSL, loadBF16WGSL, denseWRead)
 	djdxBF16WGSL      = w16Variant(djdxWGSL, loadBF16WGSL, djdxWRead)
 	embeddingBF16WGSL = w16Variant(embeddingWGSL, loadBF16WGSL, embeddingWRead)
-	denseF8WGSL       = w16Variant(denseWGSL, loadF8E4M3WGSL, denseWRead)
 	djdxF8WGSL        = w16Variant(djdxWGSL, loadF8E4M3WGSL, djdxWRead)
 	embeddingF8WGSL   = w16Variant(embeddingWGSL, loadF8E4M3WGSL, embeddingWRead)
 )

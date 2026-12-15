@@ -2,6 +2,7 @@ package wgpuops
 
 import (
 	"testing"
+	"time"
 
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/tensor"
@@ -87,4 +88,74 @@ func BenchmarkDensePrefill(b *testing.B) {
 			benchmarkProduct(b, acc, 2*T*I*O, func() error { return acc.Dense(w, x, bias, y) })
 		})
 	}
+}
+
+// BenchmarkGemvToken times the matrix-vector products of a step of Gemma 4
+// 12B, from Ollama's GGUF file (gemma4:12b), with the shapes and formats of
+// its weights.  It reports the time per token, and the rate at which the
+// products read the weights.
+func BenchmarkGemvToken(b *testing.B) {
+	type shape struct {
+		n     int // how many in a step
+		dtype tensor.DType
+		O, I  int
+	}
+	shapes := []shape{
+		{96, tensor.Q4_K, 15360, 3840}, // ffn_gate, ffn_up
+		{24, tensor.Q4_K, 3840, 15360}, // ffn_down
+		{24, tensor.Q6_K, 3840, 15360}, // ffn_down
+		{40, tensor.Q4_K, 4096, 3840},  // attn_q
+		{8, tensor.Q4_K, 8192, 3840},   // attn_q, global
+		{60, tensor.Q4_K, 2048, 3840},  // attn_k, attn_v
+		{20, tensor.Q6_K, 2048, 3840},  // attn_v
+		{8, tensor.Q4_K, 512, 3840},    // attn_k, global
+		{40, tensor.Q4_K, 3840, 4096},  // attn_output
+		{1, tensor.Q6_K, 262144, 3840}, // token_embd, as the output
+	}
+	acc := newTestAccelerator(b)
+	var total time.Duration
+	var bytes int
+	for _, s := range shapes {
+		x, bias, y := upload(b, acc, array.MakeAF32(1, s.I)), upload(b, acc, array.MakeAF32(s.O)), upload(b, acc, array.MakeAF32(1, s.O))
+		size, _ := s.dtype.QuantBytes([]int{s.O, s.I})
+		// Enough copies not to stay in the cache, as in a model.
+		ws := make([]tensor.Tensor, max(2, min(s.n, (1<<29)/size)))
+		for i := range ws {
+			var err error
+			if ws[i], err = acc.AllocQuant(s.dtype, s.O, s.I); err != nil {
+				b.Fatal(err)
+			}
+		}
+		const reps = 20
+		run := func() time.Duration {
+			start := time.Now()
+			for i := range reps {
+				if err := acc.Dense(ws[i%len(ws)], x, bias, y); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := acc.sync(); err != nil {
+				b.Fatal(err)
+			}
+			return time.Since(start) / reps
+		}
+		run()
+		d := run()
+		for range 2 {
+			d = min(d, run())
+		}
+		b.Logf("%2d x %v [%d %d]: %v each, %.0f GB/s", s.n, s.dtype, s.O, s.I, d, float64(size)/d.Seconds()/1e9)
+		total += time.Duration(s.n) * d
+		bytes += s.n * size
+		for _, w := range ws {
+			acc.Free(w)
+		}
+		for _, t := range []tensor.Tensor{x, bias, y} {
+			acc.Free(t)
+		}
+	}
+	for b.Loop() {
+	}
+	b.ReportMetric(float64(total.Microseconds())/1000, "ms/token")
+	b.ReportMetric(float64(bytes)/total.Seconds()/1e9, "GB/s")
 }

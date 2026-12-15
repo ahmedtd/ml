@@ -66,6 +66,7 @@ func (acc *Accelerator) Attention(q, k, v, y tensor.Tensor, scale float32) error
 	chunk = min(chunk, g.Tq)
 
 	coop := acc.useCoop(g.Tq)
+	// The WGSL kernels' smallest tiles bound the grid; see matmulKernel.
 	tile, softmax := tileSize, acc.softmax
 	probStride, probWords := g.Tk, g.Tk // per row
 	if coop {
@@ -98,9 +99,12 @@ func (acc *Accelerator) Attention(q, k, v, y tensor.Tensor, scale float32) error
 	// transposed if transB.  aBatch, aStart, yBatch and yStart are as in the
 	// kernels, and aStride is the length of a's rows.
 	product := func(a, b, y *buffer, M, K, N int, transB bool, scale float32, aBatch, aStart, aStride, yBatch, yStart int) error {
-		gr := grid{uint32(ceilDiv(N, tile)), uint32(ceilDiv(M, tile)), uint32(g.Batch)}
+		kern, t := acc.matmulKernel(M, N, g.Batch)
+		if coop {
+			t = coopTileSize
+		}
+		gr := grid{uint32(ceilDiv(N, t)), uint32(ceilDiv(M, t)), uint32(g.Batch)}
 		params := []uint32{uint32(M), uint32(K), uint32(N)}
-		kern := acc.matmul
 		if coop {
 			kern = acc.coop.matmul
 			if transB {

@@ -87,6 +87,7 @@ fn loadW(j: u32) -> f32 {
 
 // gemvQuantRowsPerWorkgroup is the number of output features of each
 // workgroup of gemvQuantWGSL: 8 groups of 32 threads, each computing 4.
+// (gemvQuant32WGSL's is gemvQuant32RowsPerWorkgroup.)
 const gemvQuantRowsPerWorkgroup = 32
 
 // gemvQuantWGSL is gemvWGSL for a block-quantized w.  Decoding each value
@@ -205,7 +206,8 @@ fn main(
 `
 
 // The decode8 functions of gemvQuantWGSL, by format.  Each decodes as its
-// loadW does, but leaves the scales to multiply the sums.
+// loadW does, but leaves the scales to multiply the sums.  (The K-quants
+// have gemvQuant32WGSL instead.)
 var gemvDecoders = map[tensor.DType]string{
 	// A group is a quarter of a block.
 	tensor.Q8_0: `
@@ -213,61 +215,6 @@ fn decode8(j0: u32, g: u32) -> Group {
     let b = ((j0 >> 5u) + (g >> 2u)) * 34u;
     let k = b + 2u + 8u * (g & 3u);
     return Group(ibytes(wWord(k)), ibytes(wWord(k + 4u)), wHalf(b), 0.0);
-}
-`,
-	// A group is 8 values of a sub-block of 32, s of the block's 8, t of
-	// the block's 32 groups.
-	tensor.Q4_K: `
-fn decode8(j0: u32, g: u32) -> Group {
-    // b, the block's first word, is a multiple of 4.
-    let b = ((j0 >> 8u) + (g >> 5u)) * 36u;
-    let t = g & 31u;
-    let s = t >> 2u;
-    // The scales are bytes 4 to 15.
-    let w0 = w[b + 1u];
-    let w1 = w[b + 2u];
-    var sc: u32;
-    var m: u32;
-    if (s < 4u) {
-        sc = (w0 >> (8u * s)) & 63u;
-        m = (w1 >> (8u * s)) & 63u;
-    } else {
-        let sh = 8u * (s - 4u);
-        let lo = w[b + 3u] >> sh;
-        sc = (lo & 0xfu) | (((w0 >> sh) >> 6u) & 3u) << 4u;
-        m = ((lo >> 4u) & 0xfu) | (((w1 >> sh) >> 6u) & 3u) << 4u;
-    }
-    let dm = unpack2x16float(w[b]);
-    let k = b + 4u + 8u * (s >> 1u) + 2u * (t & 3u);
-    let sh = 4u * (s & 1u);
-    let m4 = vec4<u32>(0xfu);
-    let shifts = vec4<u32>(sh, sh + 8u, sh + 16u, sh + 24u);
-    let q0 = vec4<f32>((vec4<u32>(w[k]) >> shifts) & m4);
-    let q1 = vec4<f32>((vec4<u32>(w[k + 1u]) >> shifts) & m4);
-    return Group(q0, q1, dm.x * f32(sc), dm.y * f32(m));
-}
-`,
-	// A group is 8 values of a quarter of a half of a block, t of the
-	// block's 32 groups, with one scale.
-	tensor.Q6_K: `
-fn decode8(j0: u32, g: u32) -> Group {
-    let b = ((j0 >> 8u) + (g >> 5u)) * 210u;
-    let t = g & 31u;
-    let h = t >> 4u;
-    let quarter = (t >> 2u) & 3u;
-    let ll = 8u * (t & 3u);
-    let d = wHalf(b + 208u) * wInt8(b + 192u + 8u * h + 2u * quarter + (ll >> 4u));
-    let kl = b + 64u * h + 32u * (quarter & 1u) + ll;
-    let kh = b + 128u + 32u * h + ll;
-    let ls = 4u * (quarter >> 1u);
-    let hs = 2u * quarter;
-    let lsh = vec4<u32>(ls, ls + 8u, ls + 16u, ls + 24u);
-    let hsh = vec4<u32>(hs, hs + 8u, hs + 16u, hs + 24u);
-    let m4 = vec4<u32>(0xfu);
-    let m2 = vec4<u32>(3u);
-    let q0 = ((vec4<u32>(wWord(kl)) >> lsh) & m4) | (((vec4<u32>(wWord(kh)) >> hsh) & m2) << vec4<u32>(4u));
-    let q1 = ((vec4<u32>(wWord(kl + 4u)) >> lsh) & m4) | (((vec4<u32>(wWord(kh + 4u)) >> hsh) & m2) << vec4<u32>(4u));
-    return Group(vec4<f32>(q0) - 32.0, vec4<f32>(q1) - 32.0, d, 0.0);
 }
 `,
 }
@@ -329,10 +276,14 @@ func (acc *Accelerator) dequantized(w tensor.Tensor) (_ *buffer, ok bool, _ erro
 // newGemvQuantKernels compiles gemvQuantWGSL for each block-quantized format.
 func (acc *Accelerator) newGemvQuantKernels(bindings ...gputypes.BufferBindingType) (quantKernels, error) {
 	ks := quantKernels{}
-	for dtype, decode := range gemvDecoders {
+	for dtype := range quantLoads {
+		src := gemvQuantWGSL + gemvDecoders[dtype]
+		if _, ok := gemvDecoders32[dtype]; ok {
+			src = gemvQuant32WGSL(dtype, gemvQuant32Lanes, gemvQuant32Rows)
+		}
 		k, err := newKernel(acc.device, &wgpu.ShaderModuleDescriptor{
 			Label: "gemv-" + dtype.String(),
-			WGSL:  gemvQuantWGSL + decode,
+			WGSL:  src,
 		}, bindings...)
 		if err != nil {
 			for _, k := range ks {

@@ -31,6 +31,9 @@ const tileSize = 16
 //
 // Shapes: x (B, I), w (O, I), bias (O), a (B, O).  Workgroup (wx, wy) computes
 // a[16*wy .. 16*wy+16, 16*wx .. 16*wx+16].
+//
+// Dense uses it only for block-quantized w that it doesn't decode first (see
+// denseQ); otherwise denseBigWGSL, which is much faster.
 const denseWGSL = `
 struct Params {
     B: u32,

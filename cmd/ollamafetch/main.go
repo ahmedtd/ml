@@ -213,7 +213,20 @@ func (r *registry) manifest(ctx context.Context) (*manifest.Manifest, []byte, er
 // selectManifest fetches the variant in a manifest list for runner, and
 // returns it with its digest.
 func (r *registry) selectManifest(ctx context.Context, list *manifest.Manifest, runner string) (*manifest.Manifest, string, error) {
-	child, err := manifest.SelectManifestReferenceForRunner(list.Manifests, runner)
+	// Ollama's own default order depends on the platform (MLX first on
+	// Apple Silicon), but this repo's models only read GGUF, so prefer it
+	// everywhere.
+	runners := []string{runner}
+	if runner == "" {
+		runners = []string{manifest.RunnerLlamaCPP, manifest.RunnerGGML, manifest.RunnerMLX}
+	}
+	var child *manifest.Manifest
+	var err error
+	for _, rn := range runners {
+		if child, err = manifest.SelectManifestReferenceForRunner(list.Manifests, rn); !errors.Is(err, manifest.ErrNoCompatibleManifest) {
+			break
+		}
+	}
 	if err != nil {
 		return nil, "", err
 	}

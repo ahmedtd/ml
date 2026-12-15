@@ -151,24 +151,34 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	if acc.useCoop(batchSize) {
 		return acc.denseCoop(w, x, bufs[1], bufs[2], batchSize, inputSize, outputSize)
 	}
-	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.dense, acc.denseF16, acc.denseBF16, acc.denseF8, acc.denseQ})
+	ks := acc.denseBig
+	ks.quant = acc.denseQ
+	wb, k, err := acc.weightBuffer("w", w, ks)
 	if err != nil {
 		return err
 	}
-	if w.DType().IsQuant() && batchSize > tileSize {
-		// With more than one tile of rows, decoding w once beats
-		// decoding it for each.
-		f, ok, err := acc.dequantized(w)
-		if err != nil {
-			return err
+	rows, cols := denseBigRows, denseBigCols
+	if w.DType().IsQuant() {
+		ok := false
+		if batchSize > tileSize {
+			// With more than one of denseQ's tiles of rows, decoding w
+			// once beats decoding it for each.
+			var f *buffer
+			if f, ok, err = acc.dequantized(w); err != nil {
+				return err
+			}
+			if ok {
+				wb, k = f, ks.bf16
+			}
 		}
-		if ok {
-			wb, k = f, acc.denseBF16
+		if !ok {
+			// denseQ is a variant of denseWGSL, with its smaller tiles.
+			rows, cols = tileSize, tileSize
 		}
 	}
 	bufs = []*buffer{bufs[0], wb, bufs[1], bufs[2]}
 	return acc.runTiled(k, batchSize*outputSize,
-		ceilDiv(outputSize, tileSize), ceilDiv(batchSize, tileSize), bufs,
+		ceilDiv(outputSize, cols), ceilDiv(batchSize, rows), bufs,
 		uint32(batchSize), uint32(inputSize), uint32(outputSize))
 }
 

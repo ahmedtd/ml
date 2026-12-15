@@ -82,8 +82,8 @@ func Test8BitWeights(t *testing.T) {
 				const in, out = 37, 19
 				wq, wf := up8(t, acc, rand8(r, out*in), out, in)
 				b := up(t, acc, randAF32(r, out))
-				// Batches of 10 and 1 (the GPU's matrix-vector kernel).
-				for _, batch := range [][]int{{2, 5}, {1}} {
+				// Batches of 10, 1 (the GPU's matrix-vector kernel), and 90.
+				for _, batch := range [][]int{{2, 5}, {1}, {3, 30}} {
 					x := up(t, acc, randAF32(r, append(batch, in)...))
 					yq, yf := alloc(t, acc, append(batch, out)...), alloc(t, acc, append(batch, out)...)
 					if err := acc.Dense(wq, x, b, yq); err != nil {

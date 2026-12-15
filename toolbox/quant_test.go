@@ -129,7 +129,7 @@ func TestQuantizedWeights(t *testing.T) {
 					// The GPU's tiled kernel, its matrix-vector kernel,
 					// and its tiled kernel on a copy of w in BF16 (or its
 					// cooperative matrix kernels if it has them).
-					for _, batch := range [][]int{{2, 5}, {1}, {3}, {2, 100}} {
+					for _, batch := range [][]int{{2, 5}, {1}, {3}, {2, 2}, {2, 100}} {
 						x := up(t, acc, randAF32(r, append(batch, in)...))
 						yq, yf := alloc(t, acc, append(batch, out)...), alloc(t, acc, append(batch, out)...)
 						if err := acc.Dense(wq, x, b, yq); err != nil {
