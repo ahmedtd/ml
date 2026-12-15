@@ -8,13 +8,29 @@ import (
 	"github.com/ahmedtd/ml/toolbox/array"
 )
 
-const (
-	// DefaultShift is the schedule's shift, which spends more of the steps at
-	// high noise levels.
-	DefaultShift = 3
+// DefaultShift is the schedule's shift, which spends more of the steps at
+// high noise levels: ComfyUI's for both Z-Image and Z-Image-Turbo.
+const DefaultShift = 3
 
-	// DefaultSteps is the number of steps that Z-Image-Turbo is meant for.
-	DefaultSteps = 8
+// Release is a release of Z-Image: its transformer, and how ComfyUI's workflow
+// for it samples.
+type Release struct {
+	Name string
+	DiT  DiTConfig
+	// Steps is the number of sampling steps.
+	Steps int
+	// CFG is the classifier-free guidance scale. At 1, there's none: the
+	// model runs once a step, without a negative prompt.
+	CFG float64
+}
+
+var (
+	// TurboRelease is Z-Image-Turbo, which is distilled to sample in a few
+	// steps without guidance.
+	TurboRelease = Release{Name: "Z-Image-Turbo", DiT: Turbo, Steps: 8, CFG: 1}
+	// BaseRelease is Z-Image, the undistilled model that Z-Image-Turbo was
+	// distilled from. It has the same architecture.
+	BaseRelease = Release{Name: "Z-Image", DiT: Turbo, Steps: 25, CFG: 4}
 )
 
 // Sigmas returns the noise levels for steps steps of sampling, from 1 down to

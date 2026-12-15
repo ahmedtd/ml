@@ -49,7 +49,7 @@ func NewGenerator(acc toolbox.Accelerator, cfg GeneratorConfig) *Generator {
 	return &Generator{acc: acc, cfg: cfg}
 }
 
-// Defaults implements diffusion.Generator: 20 steps, guidance 3.5, and
+// Defaults implements diffusion.Generator: 20 steps, guidance 3.5, no CFG, and
 // ModelSamplingFlux's shift for the size.
 func (g *Generator) Defaults(req diffusion.Request) diffusion.Request {
 	if req.Steps == 0 {
@@ -58,17 +58,25 @@ func (g *Generator) Defaults(req diffusion.Request) diffusion.Request {
 	if req.Guidance == 0 {
 		req.Guidance = DefaultGuidance
 	}
+	if req.CFG == 0 {
+		req.CFG = 1
+	}
 	if req.Shift == 0 && req.Width > 0 && req.Height > 0 {
 		req.Shift = Shift(req.Width, req.Height, DefaultMaxShift, DefaultBaseShift)
 	}
 	return req
 }
 
-// Generate implements diffusion.Generator.
+// Generate implements diffusion.Generator. Flux-dev is guided by
+// req.Guidance; classifier-free guidance, and so a negative prompt, isn't
+// supported.
 func (g *Generator) Generate(ctx context.Context, req diffusion.Request) (*array.AF32, error) {
 	req = g.Defaults(req)
 	if err := req.Check(); err != nil {
 		return nil, err
+	}
+	if req.CFG != 1 {
+		return nil, fmt.Errorf("classifier-free guidance (CFG %g) isn't supported for Flux; its distilled guidance is", req.CFG)
 	}
 	if req.T5Prompt == "" {
 		req.T5Prompt = req.Prompt

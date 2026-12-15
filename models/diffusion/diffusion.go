@@ -1,7 +1,7 @@
 // Package diffusion is what this repo's text-to-image models have in common:
 // a Generator makes an image from a prompt. flux.NewGenerator (Flux-dev) and
-// zimage.NewGenerator (Z-Image-Turbo) are Generators; auto.Load loads either,
-// from its files.
+// zimage.NewGenerator (Z-Image and Z-Image-Turbo) are Generators; auto.Load
+// loads any of them, from its files.
 package diffusion
 
 import (
@@ -20,6 +20,11 @@ type Request struct {
 	// T5Prompt is a different prompt for Flux's T5-XXL encoder; Prompt if
 	// empty. Models with one text encoder reject it.
 	T5Prompt string
+	// NegativePrompt describes what the image shouldn't be like. It needs
+	// classifier-free guidance (CFG other than 1); with it, an empty
+	// NegativePrompt is the empty prompt's encoding, as ComfyUI's
+	// CLIPTextEncode gives it.
+	NegativePrompt string
 
 	// Width and Height are the image's size, multiples of 16.
 	Width, Height int
@@ -27,8 +32,14 @@ type Request struct {
 	Steps int
 	// Shift shifts the noise schedule toward high noise.
 	Shift float64
-	// Guidance is Flux's distilled guidance scale. Models without it
-	// reject it.
+	// CFG is the classifier-free guidance scale, KSampler's cfg: each step,
+	// the model runs on the prompt and on the negative prompt, and the
+	// result is pushed CFG times as far from the negative's as the
+	// prompt's is. At 1 there's no guidance, and the model runs once.
+	// Models that can't guide this way reject anything but 1.
+	CFG float64
+	// Guidance is Flux's distilled guidance scale, which steers the model
+	// in one run (FluxGuidance), unlike CFG. Models without it reject it.
 	Guidance float64
 	// Seed seeds the noise. The same seed gives the same image (but not
 	// ComfyUI's image for that seed).
@@ -50,6 +61,10 @@ func (r Request) Check() error {
 		return fmt.Errorf("%d steps; want at least 1", r.Steps)
 	case r.Shift <= 0:
 		return fmt.Errorf("the shift is %g; want more than 0", r.Shift)
+	case r.CFG <= 0:
+		return fmt.Errorf("the CFG scale is %g; want more than 0", r.CFG)
+	case r.NegativePrompt != "" && r.CFG == 1:
+		return fmt.Errorf("a negative prompt needs classifier-free guidance: a CFG scale other than 1")
 	}
 	return nil
 }

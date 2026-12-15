@@ -22,13 +22,17 @@ import (
 const (
 	// Flux is Flux-dev and its finetunes.
 	Flux = "flux"
-	// ZImage is Z-Image-Turbo.
-	ZImage = "zimage"
+	// ZImageTurbo is Z-Image-Turbo.
+	ZImageTurbo = "zimage-turbo"
+	// ZImageBase is Z-Image, which Z-Image-Turbo was distilled from.
+	ZImageBase = "zimage-base"
 )
 
 // Options say where a model's other files are, if not where Load would look,
 // and how it runs. Options that don't apply to the model are errors.
 type Options struct {
+	// Arch is the model's architecture, if not the one Arch finds.
+	Arch string
 	// TextEncoder is Z-Image's text encoder, Qwen3-4B: a directory or
 	// .safetensors file.
 	TextEncoder string
@@ -55,7 +59,7 @@ type LoRA struct {
 // Model is a text-to-image model on an accelerator.
 type Model struct {
 	diffusion.Generator
-	// Arch is the model's architecture: Flux or ZImage.
+	// Arch is the model's architecture: Flux, ZImageTurbo or ZImageBase.
 	Arch string
 	// DiT is the diffusion model's file or directory.
 	DiT string
@@ -66,6 +70,12 @@ type Model struct {
 // Arch returns the architecture of the diffusion model at path: a
 // .safetensors file, whose tensor names tell, or a diffusers pipeline's
 // directory, whose model_index.json does.
+//
+// Z-Image and Z-Image-Turbo have the same tensors, so they're told apart by
+// how they're meant to be sampled: a directory's scheduler_config.json has a
+// shift of 6 for Z-Image and 3 for Z-Image-Turbo. A file is taken for
+// Z-Image-Turbo if its name says "turbo", and Z-Image otherwise, as ComfyUI
+// names them (z_image_turbo_bf16.safetensors and z_image_bf16.safetensors).
 func Arch(path string) (string, error) {
 	st, err := os.Stat(path)
 	if err != nil {
@@ -82,10 +92,10 @@ func Arch(path string) (string, error) {
 		if err := json.Unmarshal(data, &index); err != nil {
 			return "", fmt.Errorf("%s: %w", filepath.Join(path, "model_index.json"), err)
 		}
-		if index.ClassName == "ZImagePipeline" {
-			return ZImage, nil
+		if index.ClassName != "ZImagePipeline" {
+			return "", fmt.Errorf("%s: pipeline %q isn't supported; ZImagePipeline is (and Flux as a .safetensors file)", path, index.ClassName)
 		}
-		return "", fmt.Errorf("%s: pipeline %q isn't supported; ZImagePipeline is (and Flux as a .safetensors file)", path, index.ClassName)
+		return zimageRelease(path)
 	}
 
 	f, err := os.Open(path)
@@ -105,15 +115,42 @@ func Arch(path string) (string, error) {
 		case strings.HasPrefix(name, "img_in."):
 			return Flux, nil
 		case strings.HasPrefix(name, "cap_embedder."):
-			return ZImage, nil
+			if strings.Contains(strings.ToLower(filepath.Base(path)), "turbo") {
+				return ZImageTurbo, nil
+			}
+			return ZImageBase, nil
 		}
 	}
 	return "", fmt.Errorf("%s isn't a Flux or Z-Image diffusion model: it has neither img_in nor cap_embedder", path)
 }
 
+// zimageRelease tells which release a Z-Image pipeline's directory is, from
+// its scheduler's shift.
+func zimageRelease(dir string) (string, error) {
+	name := filepath.Join(dir, "scheduler", "scheduler_config.json")
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return "", fmt.Errorf("telling Z-Image from Z-Image-Turbo: %w", err)
+	}
+	var sched struct {
+		Shift float64 `json:"shift"`
+	}
+	if err := json.Unmarshal(data, &sched); err != nil {
+		return "", fmt.Errorf("%s: %w", name, err)
+	}
+	switch sched.Shift {
+	case 3:
+		return ZImageTurbo, nil
+	case 6:
+		return ZImageBase, nil
+	}
+	return "", fmt.Errorf("%s: shift %g is neither Z-Image's (6) nor Z-Image-Turbo's (3); say which it is", name, sched.Shift)
+}
+
 // Load loads a text-to-image model to run on acc. name is
 //
-//   - the diffusion model's .safetensors file, Flux-dev's or Z-Image-Turbo's,
+//   - the diffusion model's .safetensors file, Flux-dev's, Z-Image's or
+//     Z-Image-Turbo's,
 //     as ComfyUI has them; its other files are found as ComfyUI lays them
 //     out, next to the file's directory: ../text_encoders/clip_l.safetensors
 //     and ../text_encoders/t5xxl_fp16.safetensors for Flux,
@@ -123,7 +160,8 @@ func Arch(path string) (string, error) {
 //     cache, which may be written with an "hf:" prefix, such as
 //     Tongyi-MAI/Z-Image-Turbo (only Z-Image is supported this way).
 //
-// opts may name the other files instead.
+// opts may name the other files instead, and the architecture, if not the
+// one Arch finds.
 func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 	var path string
 	if st, err := os.Stat(name); err == nil && !st.IsDir() {
@@ -131,9 +169,12 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 	} else if path, err = hfhub.Resolve(strings.TrimPrefix(name, "hf:")); err != nil {
 		return nil, err
 	}
-	arch, err := Arch(path)
-	if err != nil {
-		return nil, err
+	arch := opts.Arch
+	if arch == "" {
+		var err error
+		if arch, err = Arch(path); err != nil {
+			return nil, err
+		}
 	}
 	// ComfyUI's layout: models/{diffusion_models,text_encoders,vae,loras}.
 	modelsDir := filepath.Dir(filepath.Dir(path))
@@ -171,14 +212,17 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 		}
 		m.Generator = flux.NewGenerator(acc, cfg)
 
-	case ZImage:
+	case ZImageTurbo, ZImageBase:
 		if opts.CLIP != "" || opts.T5 != "" {
 			return nil, fmt.Errorf("%s is Z-Image, whose text encoder is Qwen3-4B, not CLIP or T5", path)
 		}
 		if len(opts.LoRAs) > 0 {
 			return nil, fmt.Errorf("LoRAs for Z-Image aren't supported")
 		}
-		cfg := zimage.GeneratorConfig{DiT: path, FP32: opts.FP32}
+		cfg := zimage.GeneratorConfig{Release: zimage.TurboRelease, DiT: path, FP32: opts.FP32}
+		if arch == ZImageBase {
+			cfg.Release = zimage.BaseRelease
+		}
 		if !isDir(path) {
 			cfg.TextEncoder = cmp.Or(opts.TextEncoder, comfy("text_encoders", "qwen_3_4b.safetensors"))
 			cfg.VAE = cmp.Or(opts.VAE, comfy("vae", "ae.safetensors"))
@@ -193,6 +237,9 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 		}
 		m.DiT = cfg.DiT
 		m.Generator = zimage.NewGenerator(acc, cfg)
+
+	default:
+		return nil, fmt.Errorf("architecture %q isn't supported; %s, %s and %s are", arch, Flux, ZImageTurbo, ZImageBase)
 	}
 	return m, nil
 }

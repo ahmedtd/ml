@@ -5,7 +5,16 @@ applies LoRAs. Each stage is tested against ComfyUI. A 20-step 1024×1024 image
 takes 55 s on an RTX 5080; ComfyUI takes about 30 s.
 
 It does the same for Z-Image-Turbo, without LoRAs. An 8-step
-1024×1024 image takes 23 s. Both are `diffusion.Generator`s
+1024×1024 image takes 23 s. It runs Z-Image (Tongyi-MAI/Z-Image, the
+undistilled base) as ComfyUI's workflow does: the same transformer and
+res_multistep sampler, 25 steps, shift 3, and CFG 4 against a negative prompt
+(the empty prompt's encoding by default), each step running the model on both,
+one after the other, as ComfyUI does when their lengths differ. A 1024×1024
+image takes 83 s, 2.7 s a step, and peaks at 13 GB of GPU memory, as
+Z-Image-Turbo does. Its tensors are Z-Image-Turbo's, so `auto.Arch` tells them
+apart by the release's scheduler shift (6 for Z-Image, 3 for Turbo) or, for
+ComfyUI's files, "turbo" in the name; `-arch` overrides it. Z-Image isn't yet
+checked against ComfyUI step by step. Both are `diffusion.Generator`s
 (`flux.NewGenerator`, `zimage.NewGenerator`); `diffusion/auto.Load` picks the
 architecture from the checkpoint's tensor names, or a diffusers directory's
 `model_index.json`.

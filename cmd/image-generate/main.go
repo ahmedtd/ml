@@ -1,5 +1,6 @@
 // Command image-generate generates an image from a text prompt on the GPU,
-// with Flux-dev or Z-Image-Turbo, as ComfyUI's workflows for them do.
+// with Flux-dev, Z-Image or Z-Image-Turbo, as ComfyUI's workflows for them
+// do.
 //
 //	go run ./cmd/image-generate -prompt "a red fox in the snow" -o fox.jpg
 //	go run ./cmd/image-generate -model .../flux1-dev.safetensors \
@@ -9,10 +10,11 @@
 //
 //   - A diffusers pipeline's directory, or its name in the Hugging Face cache
 //     ("hf download Tongyi-MAI/Z-Image-Turbo"), such as
-//     Tongyi-MAI/Z-Image-Turbo, the default. Only Z-Image is supported this
-//     way. Its transformer, text_encoder and vae directories are used.
+//     Tongyi-MAI/Z-Image-Turbo, the default, or Tongyi-MAI/Z-Image. Only
+//     Z-Image is supported this way. Its transformer, text_encoder and vae
+//     directories are used.
 //   - ComfyUI's diffusion model, a .safetensors file with BF16, F16 or
-//     unscaled fp8 (F8_E4M3) weights: Flux-dev, a finetune of it, or
+//     unscaled fp8 (F8_E4M3) weights: Flux-dev, a finetune of it, Z-Image or
 //     Z-Image-Turbo. Its tensors tell which. Its text encoders and VAE are
 //     found as ComfyUI lays them out, next to the model's directory:
 //     ../text_encoders/clip_l.safetensors and
@@ -20,13 +22,20 @@
 //     ../text_encoders/qwen_3_4b.safetensors for Z-Image, and
 //     ../vae/ae.safetensors.
 //
+// Z-Image and Z-Image-Turbo have the same tensors: a directory's scheduler
+// tells them apart, and a file is taken for Z-Image-Turbo if its name says
+// "turbo". -arch (flux, zimage-turbo or zimage-base) says which instead.
+//
 // -clip and -t5 (Flux), -text-encoder (Z-Image) and -vae override where
 // those are found. Each stage loads its model and frees it before the next:
 // they don't all fit in GPU memory at once.
 //
-// -steps, -shift and -guidance default to the model's: for Flux-dev, 20
-// steps, ModelSamplingFlux's shift for the size and guidance 3.5; for
-// Z-Image-Turbo, 8 steps and shift 3. Z-Image-Turbo has no guidance.
+// -steps, -shift, -cfg and -guidance default to the model's: for Flux-dev, 20
+// steps, ModelSamplingFlux's shift for the size and distilled guidance 3.5;
+// for Z-Image-Turbo, 8 steps, shift 3 and no CFG; for Z-Image, 25 steps,
+// shift 3 and CFG 4. -cfg is classifier-free guidance, which runs the model
+// twice a step, on the prompt and on -negative-prompt; Flux doesn't support
+// it, and Z-Image has no distilled guidance.
 //
 // -lora applies a LoRA to a Flux model, and can be repeated. Its value is a
 // file, or the name of one in ../loras from the model's directory, optionally
@@ -75,9 +84,12 @@ var (
 	vaePath  = flag.String("vae", "", "the VAE: a directory or .safetensors file (default: -model's)")
 	prompt   = flag.String("prompt", "", "the prompt (required); for Flux, in ComfyUI's syntax (\"(text:1.2)\" weights text)")
 	t5Prompt = flag.String("t5-prompt", "", "a different prompt for Flux's T5-XXL (default: -prompt)")
+	negative = flag.String("negative-prompt", "", "what the image shouldn't be like, with -cfg other than 1")
+	arch     = flag.String("arch", "", "the model's architecture, flux, zimage-turbo or zimage-base (default: from its files)")
 	size     = flag.String("size", "1024x1024", "image size, WIDTHxHEIGHT, multiples of 16")
 	steps    = flag.Int("steps", 0, "sampling steps (default: the model's)")
 	shift    = flag.Float64("shift", 0, "schedule shift (default: the model's)")
+	cfg      = flag.Float64("cfg", 0, "classifier-free guidance scale; 1 is none (default: the model's)")
 	guidance = flag.Float64("guidance", 0, "Flux's distilled guidance, FluxGuidance (default: 3.5)")
 	seed     = flag.Uint64("seed", 0, "noise seed (0: random)")
 	out      = flag.String("o", "image.jpg", "output image: JPEG, or PNG if it ends in .png")
@@ -130,6 +142,7 @@ func run(ctx context.Context) error {
 	}
 	defer acc.Close()
 	m, err := auto.Load(acc, *model, auto.Options{
+		Arch:        *arch,
 		TextEncoder: *textPath,
 		CLIP:        *clipPath,
 		T5:          *t5Path,
@@ -148,14 +161,16 @@ func run(ctx context.Context) error {
 	start := time.Now()
 	stageStart := start
 	req := m.Defaults(diffusion.Request{
-		Prompt:   *prompt,
-		T5Prompt: *t5Prompt,
-		Width:    width,
-		Height:   height,
-		Steps:    *steps,
-		Shift:    *shift,
-		Guidance: *guidance,
-		Seed:     *seed,
+		Prompt:         *prompt,
+		T5Prompt:       *t5Prompt,
+		NegativePrompt: *negative,
+		Width:          width,
+		Height:         height,
+		Steps:          *steps,
+		Shift:          *shift,
+		CFG:            *cfg,
+		Guidance:       *guidance,
+		Seed:           *seed,
 		Progress: func(p diffusion.Progress) {
 			elapsed := time.Since(stageStart).Round(time.Millisecond)
 			stageStart = time.Now()
@@ -177,6 +192,9 @@ func run(ctx context.Context) error {
 		},
 	})
 	settings := fmt.Sprintf("%d steps, seed %d, shift %.4g", req.Steps, req.Seed, req.Shift)
+	if req.CFG != 1 {
+		settings += fmt.Sprintf(", CFG %g", req.CFG)
+	}
 	if req.Guidance != 0 {
 		settings += fmt.Sprintf(", guidance %g", req.Guidance)
 	}

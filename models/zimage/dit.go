@@ -1,7 +1,7 @@
-// Package zimage runs Z-Image-Turbo, Tongyi-MAI's text-to-image model: its
-// prompt encoding (with Qwen3-4B), its transformer, and its sampler. It
-// follows ComfyUI's implementation (comfy/ldm/lumina/model.py), and uses
-// Flux's VAE, from package flux.
+// Package zimage runs Z-Image and Z-Image-Turbo, Tongyi-MAI's text-to-image
+// models: their prompt encoding (with Qwen3-4B), their transformer, and their
+// sampler. It follows ComfyUI's implementation (comfy/ldm/lumina/model.py),
+// and uses Flux's VAE, from package flux.
 package zimage
 
 import (
@@ -36,7 +36,7 @@ type DiTConfig struct {
 	PadTokens int     // text and image are each padded to a multiple of this many tokens
 }
 
-// Turbo is Z-Image-Turbo's configuration. (Z-Image's is the same.)
+// Turbo is Z-Image-Turbo's configuration, and Z-Image's.
 var Turbo = DiTConfig{
 	Hidden:         3840,
 	Heads:          30,
