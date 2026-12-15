@@ -9,7 +9,7 @@ import (
 // difference of F.
 func TestDFMatchesFiniteDifference(t *testing.T) {
 	const h = 1e-5
-	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh} {
+	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue} {
 		for x := -8.0; x <= 8.0; x += 0.125 {
 			want := (a.F(x+h) - a.F(x-h)) / (2 * h)
 			if got := a.DF(x); math.Abs(got-want) > 1e-7 {
@@ -21,7 +21,9 @@ func TestDFMatchesFiniteDifference(t *testing.T) {
 
 // TestKnownValues checks F against values from PyTorch:
 // torch.nn.functional.gelu(x, approximate="tanh"), x*torch.sigmoid(1.702*x),
-// torch.nn.functional.silu(x), and torch.tanh(x).
+// torch.nn.functional.silu(x), torch.tanh(x), torch.sigmoid(x),
+// torch.nn.functional.softplus(x), 4*torch.tanh(x/4)*torch.sigmoid(x) and
+// 25*torch.tanh(x/25).
 func TestKnownValues(t *testing.T) {
 	for _, c := range []struct {
 		a    Activation
@@ -36,6 +38,15 @@ func TestKnownValues(t *testing.T) {
 		{SiLU, -2, -0.2384058440442351},
 		{Tanh, 1, 0.7615941559557649},
 		{Tanh, -2, -0.9640275800758169},
+		{Sigmoid, 1, 0.7310585786300049},
+		{Sigmoid, -2, 0.11920292202211755},
+		{Softplus, 1, 1.3132616875182228},
+		{Softplus, -2, 0.1269280110429725},
+		{Softplus, 30, 30},
+		{SiTUGate, 1, 0.7161995568672704},
+		{SiTUGate, -2, -0.22034286184779028},
+		{SiTUValue, 1, 0.9994670077790893},
+		{SiTUValue, 30, 20.84136517530388},
 	} {
 		if got := c.a.F(c.x); math.Abs(got-c.want) > 1e-9 {
 			t.Errorf("%v.F(%v) = %.15g, want %.15g", c.a, c.x, got, c.want)
@@ -44,12 +55,12 @@ func TestKnownValues(t *testing.T) {
 }
 
 func TestCheck(t *testing.T) {
-	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh} {
+	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue} {
 		if err := a.Check(); err != nil {
 			t.Errorf("%v.Check() = %v", a, err)
 		}
 	}
-	for _, a := range []Activation{0, Tanh + 1, -1} {
+	for _, a := range []Activation{0, SiTUValue + 1, -1} {
 		if err := a.Check(); err == nil {
 			t.Errorf("%v.Check() succeeded", a)
 		}

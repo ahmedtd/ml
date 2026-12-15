@@ -97,6 +97,7 @@ type Accelerator struct {
 	normalizeBackprop    *kernel
 	slice                *kernel
 	rope                 *kernel
+	deltaRule            *kernel
 
 	// denseBig are the variants of denseBigWGSL, by format of w.  Dense
 	// decodes block-quantized w to BF16 first, or else uses denseQ.
@@ -287,6 +288,7 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		{&acc.normalizeBackprop, "normalize-backprop", normalizeBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.slice, "slice", sliceWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
 		{&acc.rope, "rope", ropeWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
+		{&acc.deltaRule, "delta-rule", deltaRuleWGSL, []gputypes.BufferBindingType{ro, ro, ro, ro, ro, rw, uni}},
 	} {
 		*k.dst, err = newKernel(acc.device, &wgpu.ShaderModuleDescriptor{Label: k.label, WGSL: k.wgsl}, k.bindings...)
 		if err != nil {
@@ -341,7 +343,7 @@ func (acc *Accelerator) kernels() []*kernel {
 		acc.djdxF8, acc.embeddingF8,
 		acc.gemvF32, acc.gemvF16, acc.gemvBF16, acc.gemvF8,
 		acc.denseBig.f32, acc.denseBig.f16, acc.denseBig.bf16, acc.denseBig.f8,
-		acc.slice, acc.rope, acc.copy,
+		acc.slice, acc.rope, acc.deltaRule, acc.copy,
 	)
 }
 

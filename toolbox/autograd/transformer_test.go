@@ -166,7 +166,7 @@ func TestTransformerOpGradients(t *testing.T) {
 			return graph{Attention(q, k, v, 2, 1, bias), map[string]*Value{"q": q, "k": k, "v": v, "bias": bias}}
 		},
 	}
-	for _, f := range []act.Activation{act.GELUTanh, act.QuickGELU, act.SiLU, act.Tanh} {
+	for _, f := range []act.Activation{act.GELUTanh, act.QuickGELU, act.SiLU, act.Tanh, act.Sigmoid, act.Softplus, act.SiTUGate, act.SiTUValue} {
 		cases["Activate "+f.String()] = func(r *rand.Rand) graph {
 			x := randParam(r, 3, 4)
 			for i := range x.Init.V {

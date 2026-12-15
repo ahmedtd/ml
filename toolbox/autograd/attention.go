@@ -6,6 +6,7 @@ import (
 
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/matmul"
+	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
 // MaskedScore is the value CausalMask adds to masked-out attention scores.
@@ -119,5 +120,19 @@ func FusedAttention(q, k, v *Value, scale float32) *Value {
 		X:     []*Value{q, k, v},
 		Shape: slices.Clone(q.Shape),
 		Scale: scale,
+	}
+}
+
+// GatedDeltaRule constructs an OpGatedDeltaRule node, Gated DeltaNet's
+// linear attention over a sequence: see toolbox.Accelerator.GatedDeltaRule
+// for the definition and shapes. It's only for inference.
+func GatedDeltaRule(q, k, v, g, beta *Value) *Value {
+	if _, _, _, _, _, err := tensor.CheckDeltaRule(q.Shape, k.Shape, v.Shape, g.Shape, beta.Shape, v.Shape); err != nil {
+		panic(fmt.Sprintf("GatedDeltaRule: %v", err))
+	}
+	return &Value{
+		Op:    OpGatedDeltaRule,
+		X:     []*Value{q, k, v, g, beta},
+		Shape: slices.Clone(v.Shape),
 	}
 }

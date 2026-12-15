@@ -36,6 +36,7 @@ const (
 	OpConcat
 	OpRope
 	OpAttention
+	OpGatedDeltaRule
 )
 
 // Value is a node in a computation graph.
@@ -1111,6 +1112,9 @@ func evaluate(acc toolbox.Accelerator, cur *Value) error {
 	case OpAttention:
 		err = acc.Attention(cur.X[0].Y, cur.X[1].Y, cur.X[2].Y, cur.Y, cur.Scale)
 
+	case OpGatedDeltaRule:
+		err = acc.GatedDeltaRule(cur.X[0].Y, cur.X[1].Y, cur.X[2].Y, cur.X[3].Y, cur.X[4].Y, cur.Y)
+
 	case OpConcat:
 		start := 0
 		for _, x := range cur.X {
@@ -1274,6 +1278,9 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 
 		case OpAttention:
 			err = fmt.Errorf("FusedAttention (value %d) has no gradient; use HeadAttention", cur.ID)
+
+		case OpGatedDeltaRule:
+			err = fmt.Errorf("GatedDeltaRule (value %d) has no gradient", cur.ID)
 
 		case OpConcat:
 			start := 0

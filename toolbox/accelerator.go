@@ -195,6 +195,24 @@ type Accelerator interface {
 	//   - cos, sin: (T, D/2)
 	Rope(x, cos, sin, y Tensor, inverse, accumulate bool) error
 
+	// GatedDeltaRule computes the gated delta rule, the recurrence of Gated
+	// DeltaNet's linear attention (as in Qwen3.5), over a sequence of T
+	// tokens in order.  Each value head h has a state S (Dk, Dv), zero at
+	// first; for each token t, with q, k from key head h / (Hv/Hk):
+	//
+	//	S = exp(g[t, h]) S
+	//	S = S + k[t] ⊗ beta[t, h] (v[t, h] - Sᵀ k[t])
+	//	y[t, h] = Sᵀ q[t]
+	//
+	// g is a log decay, at most 0.  Dk must be at most 128.  It has no
+	// gradient operation.
+	//
+	// Shapes:
+	//   - q, k: (T, Hk, Dk)
+	//   - v, y: (T, Hv, Dv), with Hv a multiple of Hk
+	//   - g, beta: (T, Hv)
+	GatedDeltaRule(q, k, v, g, beta, y Tensor) error
+
 	// Softmax computes y = softmax(x) over the last axis:
 	//
 	//	y[k..., i] = exp(x[k..., i]) / sum_j exp(x[k..., j])

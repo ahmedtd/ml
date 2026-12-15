@@ -27,6 +27,21 @@ const (
 
 	// Tanh is the hyperbolic tangent.
 	Tanh
+
+	// Sigmoid is the logistic function σ(x) = 1 / (1 + exp(-x)).
+	Sigmoid
+
+	// Softplus is log(1 + exp(x)), a smooth max(x, 0).
+	Softplus
+
+	// SiTUGate and SiTUValue are the parts of MOSS-Image's SiTU, a gated
+	// activation like SwiGLU with both parts soft-capped:
+	//
+	//	SiTU(h, g) = SiTUGate(g) * SiTUValue(h)
+	//	SiTUGate(x) = 4 tanh(x/4) σ(x)
+	//	SiTUValue(x) = 25 tanh(x/25)
+	SiTUGate
+	SiTUValue
 )
 
 // geluC is sqrt(2/π).
@@ -42,6 +57,14 @@ func (a Activation) String() string {
 		return "SiLU"
 	case Tanh:
 		return "Tanh"
+	case Sigmoid:
+		return "Sigmoid"
+	case Softplus:
+		return "Softplus"
+	case SiTUGate:
+		return "SiTUGate"
+	case SiTUValue:
+		return "SiTUValue"
 	}
 	return fmt.Sprintf("Activation(%d)", int(a))
 }
@@ -49,7 +72,7 @@ func (a Activation) String() string {
 // Check returns an error if a is not one of the defined activations.
 func (a Activation) Check() error {
 	switch a {
-	case GELUTanh, QuickGELU, SiLU, Tanh:
+	case GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue:
 		return nil
 	}
 	return fmt.Errorf("invalid activation %v", a)
@@ -70,6 +93,14 @@ func (a Activation) F(x float64) float64 {
 		return x * sigmoid(x)
 	case Tanh:
 		return math.Tanh(x)
+	case Sigmoid:
+		return sigmoid(x)
+	case Softplus:
+		return max(x, 0) + math.Log1p(math.Exp(-math.Abs(x)))
+	case SiTUGate:
+		return 4 * math.Tanh(x/4) * sigmoid(x)
+	case SiTUValue:
+		return 25 * math.Tanh(x/25)
 	}
 	panic(fmt.Sprintf("invalid activation %v", a))
 }
@@ -89,6 +120,17 @@ func (a Activation) DF(x float64) float64 {
 		return s * (1 + x*(1-s))
 	case Tanh:
 		t := math.Tanh(x)
+		return 1 - t*t
+	case Sigmoid:
+		s := sigmoid(x)
+		return s * (1 - s)
+	case Softplus:
+		return sigmoid(x)
+	case SiTUGate:
+		t, s := math.Tanh(x/4), sigmoid(x)
+		return (1-t*t)*s + 4*t*s*(1-s)
+	case SiTUValue:
+		t := math.Tanh(x / 25)
 		return 1 - t*t
 	}
 	panic(fmt.Sprintf("invalid activation %v", a))

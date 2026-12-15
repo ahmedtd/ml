@@ -41,6 +41,7 @@ func TestArch(t *testing.T) {
 		{"MyTurboMix.safetensors", []string{"model.diffusion_model.cap_embedder.1.weight"}, ZImageTurbo},
 		{"z_image_bf16.safetensors", []string{"cap_embedder.1.weight"}, ZImageBase},
 		{"model.safetensors", []string{"something_else.weight"}, ""},
+		{"moss_image.safetensors", []string{"shared_block_modulation.weight"}, ""},
 	} {
 		got, err := Arch(writeCheckpoint(t, tc.file, tc.names...))
 		if tc.want == "" {
@@ -65,6 +66,7 @@ func TestArchDirectory(t *testing.T) {
 		{"ZImagePipeline", `{"shift": 4.0}`, ""},
 		{"ZImagePipeline", "", ""},
 		{"FluxPipeline", `{"shift": 3.0}`, ""},
+		{"MOSSImagePipeline", `{"shift": 5.0}`, MOSSImage},
 	} {
 		dir := t.TempDir()
 		index := `{"_class_name": "` + tc.class + `"}`

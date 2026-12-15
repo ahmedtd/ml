@@ -273,6 +273,31 @@ func SliceShapes(bigName string, big Tensor, smallName string, small Tensor, axi
 	return Size(bs[:axis]), bs[axis], ss[axis], Size(bs[axis+1:]), nil
 }
 
+// DeltaRuleShapes validates the shapes of a gated delta rule (see
+// toolbox.Accelerator.GatedDeltaRule): q and k (T, Hk, Dk), v and y (T, Hv,
+// Dv), and g and beta (T, Hv), with Hv a multiple of Hk.  It returns T, Hk,
+// Hv, Dk and Dv.
+func DeltaRuleShapes(q, k, v, g, beta, y Tensor) (t, hk, hv, dk, dv int, err error) {
+	return CheckDeltaRule(q.Shape(), k.Shape(), v.Shape(), g.Shape(), beta.Shape(), y.Shape())
+}
+
+// CheckDeltaRule is DeltaRuleShapes, given the shapes.
+func CheckDeltaRule(q, k, v, g, beta, y []int) (t, hk, hv, dk, dv int, err error) {
+	if len(q) != 3 || len(v) != 3 || q[0] != v[0] || q[1] == 0 || v[1]%q[1] != 0 {
+		return 0, 0, 0, 0, 0, fmt.Errorf("q has shape %v and v %v, want (T, Hk, Dk) and (T, Hv, Dv) with Hv a multiple of Hk", q, v)
+	}
+	t, hk, dk, hv, dv = q[0], q[1], q[2], v[1], v[2]
+	for _, c := range []struct {
+		name       string
+		got, shape []int
+	}{{"k", k, q}, {"y", y, v}, {"g", g, []int{t, hv}}, {"beta", beta, []int{t, hv}}} {
+		if !slices.Equal(c.got, c.shape) {
+			return 0, 0, 0, 0, 0, fmt.Errorf("%s has shape %v, want %v", c.name, c.got, c.shape)
+		}
+	}
+	return t, hk, hv, dk, dv, nil
+}
+
 // RopeShapes validates the shapes of a rotary embedding: x (Batch..., T, H,
 // D) with D even, an output y of the same shape, and cos and sin tables
 // (T, D/2).  It returns T, H, and D/2.

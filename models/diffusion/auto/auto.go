@@ -13,6 +13,7 @@ import (
 	"github.com/ahmedtd/ml/models/diffusion"
 	"github.com/ahmedtd/ml/models/flux"
 	"github.com/ahmedtd/ml/models/hfhub"
+	"github.com/ahmedtd/ml/models/mossimage"
 	"github.com/ahmedtd/ml/models/zimage"
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
@@ -26,6 +27,8 @@ const (
 	ZImageTurbo = "zimage-turbo"
 	// ZImageBase is Z-Image, which Z-Image-Turbo was distilled from.
 	ZImageBase = "zimage-base"
+	// MOSSImage is MOSS-Image-Base and MOSS-Image-SFT.
+	MOSSImage = "moss-image"
 )
 
 // Options say where a model's other files are, if not where Load would look,
@@ -33,8 +36,8 @@ const (
 type Options struct {
 	// Arch is the model's architecture, if not the one Arch finds.
 	Arch string
-	// TextEncoder is Z-Image's text encoder, Qwen3-4B: a directory or
-	// .safetensors file.
+	// TextEncoder is Z-Image's text encoder, Qwen3-4B, or MOSS-Image's,
+	// Qwen3.5-9B: a directory or .safetensors file.
 	TextEncoder string
 	// CLIP and T5 are Flux's text encoders' .safetensors files.
 	CLIP, T5 string
@@ -42,6 +45,9 @@ type Options struct {
 	VAE string
 	// LoRAs apply to a Flux model.
 	LoRAs []LoRA
+	// UncondSkip are the blocks of MOSS-Image that the negative prompt's
+	// pass leaves out: mossimage.DefaultUncondSkip if nil, none if empty.
+	UncondSkip []int
 	// FP32 samples in fp32 even if the accelerator can multiply matrices
 	// in bf16, which is many times faster.
 	FP32 bool
@@ -59,7 +65,8 @@ type LoRA struct {
 // Model is a text-to-image model on an accelerator.
 type Model struct {
 	diffusion.Generator
-	// Arch is the model's architecture: Flux, ZImageTurbo or ZImageBase.
+	// Arch is the model's architecture: Flux, ZImageTurbo, ZImageBase or
+	// MOSSImage.
 	Arch string
 	// DiT is the diffusion model's file or directory.
 	DiT string
@@ -92,10 +99,13 @@ func Arch(path string) (string, error) {
 		if err := json.Unmarshal(data, &index); err != nil {
 			return "", fmt.Errorf("%s: %w", filepath.Join(path, "model_index.json"), err)
 		}
-		if index.ClassName != "ZImagePipeline" {
-			return "", fmt.Errorf("%s: pipeline %q isn't supported; ZImagePipeline is (and Flux as a .safetensors file)", path, index.ClassName)
+		switch index.ClassName {
+		case "ZImagePipeline":
+			return zimageRelease(path)
+		case "MOSSImagePipeline":
+			return MOSSImage, nil
 		}
-		return zimageRelease(path)
+		return "", fmt.Errorf("%s: pipeline %q isn't supported; ZImagePipeline and MOSSImagePipeline are (and Flux as a .safetensors file)", path, index.ClassName)
 	}
 
 	f, err := os.Open(path)
@@ -119,6 +129,8 @@ func Arch(path string) (string, error) {
 				return ZImageTurbo, nil
 			}
 			return ZImageBase, nil
+		case strings.HasPrefix(name, "shared_block_modulation."):
+			return "", fmt.Errorf("%s is MOSS-Image's transformer, which is supported as part of the release's directory (such as OpenMOSS-Team/MOSS-Image-Base), not alone", path)
 		}
 	}
 	return "", fmt.Errorf("%s isn't a Flux or Z-Image diffusion model: it has neither img_in nor cap_embedder", path)
@@ -158,7 +170,8 @@ func zimageRelease(dir string) (string, error) {
 //     ../vae/ae.safetensors.
 //   - or a diffusers pipeline's directory, or its name in the Hugging Face
 //     cache, which may be written with an "hf:" prefix, such as
-//     Tongyi-MAI/Z-Image-Turbo (only Z-Image is supported this way).
+//     Tongyi-MAI/Z-Image-Turbo or OpenMOSS-Team/MOSS-Image-Base (only
+//     Z-Image and MOSS-Image are supported this way).
 //
 // opts may name the other files instead, and the architecture, if not the
 // one Arch finds.
@@ -183,6 +196,9 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 	}
 	m := &Model{Arch: arch, DiT: path}
 
+	if arch != MOSSImage && opts.UncondSkip != nil {
+		return nil, fmt.Errorf("%s isn't MOSS-Image, whose blocks the negative prompt's pass can skip", path)
+	}
 	switch arch {
 	case Flux:
 		if opts.TextEncoder != "" {
@@ -238,8 +254,35 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 		m.DiT = cfg.DiT
 		m.Generator = zimage.NewGenerator(acc, cfg)
 
+	case MOSSImage:
+		if !isDir(path) {
+			return nil, fmt.Errorf("%s: MOSS-Image is supported as the release's directory, not a file", path)
+		}
+		if opts.CLIP != "" || opts.T5 != "" {
+			return nil, fmt.Errorf("%s is MOSS-Image, whose text encoder is Qwen3.5-9B, not CLIP or T5", path)
+		}
+		if len(opts.LoRAs) > 0 {
+			return nil, fmt.Errorf("LoRAs for MOSS-Image aren't supported")
+		}
+		cfg := mossimage.GeneratorConfig{
+			DiT:         filepath.Join(path, "transformer"),
+			TextEncoder: cmp.Or(opts.TextEncoder, filepath.Join(path, "text_encoder")),
+			VAE:         cmp.Or(opts.VAE, filepath.Join(path, "vae")),
+			UncondSkip:  opts.UncondSkip,
+			FP32:        opts.FP32,
+		}
+		cfg.Tokenizer = mossimage.TokenizerPath(path)
+		if opts.TextEncoder != "" {
+			cfg.Tokenizer = mossimage.TokenizerPath(opts.TextEncoder)
+		}
+		if err := exist(cfg.DiT, cfg.TextEncoder, cfg.Tokenizer, cfg.VAE); err != nil {
+			return nil, err
+		}
+		m.DiT = cfg.DiT
+		m.Generator = mossimage.NewGenerator(acc, cfg)
+
 	default:
-		return nil, fmt.Errorf("architecture %q isn't supported; %s, %s and %s are", arch, Flux, ZImageTurbo, ZImageBase)
+		return nil, fmt.Errorf("architecture %q isn't supported; %s, %s, %s and %s are", arch, Flux, ZImageTurbo, ZImageBase, MOSSImage)
 	}
 	return m, nil
 }

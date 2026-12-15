@@ -2,7 +2,9 @@ package bpe
 
 import (
 	_ "embed"
+	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -51,8 +53,9 @@ var qwenPretokenize = func() *regexp.Regexp {
 	return regexp.MustCompile(`^(?:(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^` + space + `\p{L}\p{N}]+[\r\n]*|[` + space + `]*[\r\n]+|([` + space + `]+))`)
 }()
 
-// QwenTokenizer is the byte-level BPE tokenizer of Qwen2.5 and Qwen3. It
-// matches the HF tokenizers implementation, which is what ComfyUI uses:
+// QwenTokenizer is the byte-level BPE tokenizer of Qwen2.5 and Qwen3, or of
+// another Qwen with a different vocab (see LoadQwenTokenizer). It matches the
+// HF tokenizers implementation, which is what ComfyUI uses:
 //
 //  1. Split out the added tokens, such as <|im_start|>.
 //  2. Normalize the rest to NFC.
@@ -64,6 +67,11 @@ var qwenPretokenize = func() *regexp.Regexp {
 type QwenTokenizer struct {
 	bpe   *byteLevel
 	added map[string]int
+	// matched are the added tokens, longest first, so that one isn't
+	// taken for another that it starts with.
+	matched []string
+	// names are the added tokens, by id - len(vocab).
+	names []string
 }
 
 var newQwenTokenizer = sync.OnceValues(func() (*QwenTokenizer, error) {
@@ -74,12 +82,75 @@ var newQwenTokenizer = sync.OnceValues(func() (*QwenTokenizer, error) {
 	if len(b.vocab) != QwenEndOfText {
 		return nil, fmt.Errorf("Qwen tokenizer: the vocab has %d tokens, want %d", len(b.vocab), QwenEndOfText)
 	}
-	t := &QwenTokenizer{bpe: b, added: map[string]int{}}
-	for i, tok := range qwenAdded {
-		t.added[tok] = QwenEndOfText + i
-	}
-	return t, nil
+	return newQwen(b, qwenAdded), nil
 })
+
+// newQwen returns the tokenizer of a vocab and the tokens added after it, in
+// order of their ids.
+func newQwen(b *byteLevel, added []string) *QwenTokenizer {
+	t := &QwenTokenizer{bpe: b, added: map[string]int{}, names: added, matched: slices.Clone(added)}
+	for i, tok := range added {
+		t.added[tok] = len(b.vocab) + i
+	}
+	slices.SortStableFunc(t.matched, func(a, b string) int { return len(b) - len(a) })
+	return t
+}
+
+// LoadQwenTokenizer returns the tokenizer of a Qwen model's tokenizer.json,
+// such as Qwen3.5's. Its vocab and merges may differ from Qwen3's, but its
+// normalization and pre-tokenization must be the same.
+func LoadQwenTokenizer(path string) (*QwenTokenizer, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var f struct {
+		Normalizer   struct{ Type string }
+		PreTokenizer struct {
+			Type          string
+			Pretokenizers []struct {
+				Type    string
+				Pattern struct{ Regex string }
+			}
+		} `json:"pre_tokenizer"`
+		Model struct {
+			Type   string
+			Vocab  json.RawMessage
+			Merges [][2]string
+		}
+		AddedTokens []struct {
+			ID      int
+			Content string
+		} `json:"added_tokens"`
+	}
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	pre := f.PreTokenizer.Pretokenizers
+	if f.Normalizer.Type != "NFC" || f.PreTokenizer.Type != "Sequence" || len(pre) != 2 ||
+		pre[0].Type != "Split" || pre[0].Pattern.Regex != qwenSplitRegex || pre[1].Type != "ByteLevel" || f.Model.Type != "BPE" {
+		return nil, fmt.Errorf("%s: not a Qwen tokenizer: its normalization or pre-tokenization differ", path)
+	}
+	var merges strings.Builder
+	for _, m := range f.Model.Merges {
+		fmt.Fprintf(&merges, "%s %s\n", m[0], m[1])
+	}
+	b, err := newByteLevel(f.Model.Vocab, []byte(merges.String()), "")
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	var added []string
+	for i, a := range f.AddedTokens {
+		if a.ID != len(b.vocab)+i {
+			return nil, fmt.Errorf("%s: added token %q has id %d, want %d: the added tokens must follow the vocab", path, a.Content, a.ID, len(b.vocab)+i)
+		}
+		added = append(added, a.Content)
+	}
+	return newQwen(b, added), nil
+}
+
+// qwenSplitRegex is HF's Split pattern, which qwenPretokenize implements.
+const qwenSplitRegex = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 
 // NewQwenTokenizer returns the Qwen tokenizer, built from the embedded vocab
 // and merges. The tokenizer is built once and shared.
@@ -91,7 +162,7 @@ func (t *QwenTokenizer) Encode(text string) []int {
 	text = strings.ToValidUTF8(text, "�")
 	var ids []int
 	for text != "" {
-		chunk, rest, special := SpecialTokensChunker(text, qwenAdded)
+		chunk, rest, special := SpecialTokensChunker(text, t.matched)
 		text = rest
 		if special {
 			ids = append(ids, t.added[chunk])
@@ -115,16 +186,23 @@ func (t *QwenTokenizer) Decode(tokens []int) []byte {
 	var out []byte
 	for _, id := range tokens {
 		switch {
-		case 0 <= id && id < QwenEndOfText:
+		case 0 <= id && id < len(t.bpe.vocab):
 			out = append(out, t.bpe.decode(id)...)
-		case QwenEndOfText <= id && id < QwenEndOfText+len(qwenAdded):
-			out = append(out, qwenAdded[id-QwenEndOfText]...)
+		case len(t.bpe.vocab) <= id && id < len(t.bpe.vocab)+len(t.names):
+			out = append(out, t.names[id-len(t.bpe.vocab)]...)
 		}
 	}
 	return out
 }
 
-// QwenToken returns the id of an added token, such as "<|im_end|>".
+// Token returns the id of an added token, such as "<|im_end|>".
+func (t *QwenTokenizer) Token(name string) (int, bool) {
+	id, ok := t.added[name]
+	return id, ok
+}
+
+// QwenToken returns the id of an added token of Qwen3's, such as
+// "<|im_end|>".
 func QwenToken(name string) (int, bool) {
 	i := slices.Index(qwenAdded, name)
 	if i < 0 {

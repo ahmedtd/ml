@@ -38,6 +38,19 @@ var FluxVAE = VAEConfig{
 	Shift:          0.1159,
 }
 
+// Flux2VAE is the FLUX.2 VAE's decoder (diffusers' AutoencoderKLFlux2, as in
+// black-forest-labs/FLUX.2-klein-4B), which MOSS-Image uses. Its checkpoint
+// has a post_quant_conv. Its latents are normalized by batch norm statistics
+// rather than Scale and Shift; see package mossimage.
+var Flux2VAE = VAEConfig{
+	LatentChannels: 32,
+	Channels:       96,
+	ChannelMult:    []int{1, 2, 4, 4},
+	ResBlocks:      2,
+	Groups:         32,
+	Scale:          1,
+}
+
 // Downscale is the ratio of image pixels to latent pixels along each axis.
 func (c VAEConfig) Downscale() int { return 1 << (len(c.ChannelMult) - 1) }
 
@@ -85,8 +98,9 @@ type tracePoint struct {
 // LoadVAE reads a VAE's decoder weights (all of them F32, about 200 MB).
 // path is a file with BFL's tensor names (ae.safetensors), or a directory of
 // diffusers' AutoencoderKL (such as the vae directory of
-// Tongyi-MAI/Z-Image-Turbo). Convolution weights are reordered from
-// PyTorch's (out, in, kh, kw) to (out, kh, kw, in).
+// Tongyi-MAI/Z-Image-Turbo) or AutoencoderKLFlux2. A post_quant_conv, if the
+// checkpoint has one, is applied before the decoder. Convolution weights are
+// reordered from PyTorch's (out, in, kh, kw) to (out, kh, kw, in).
 func LoadVAE(acc toolbox.Accelerator, path string, cfg VAEConfig) (*VAE, error) {
 	f, err := array.MapCheckpoint(path)
 	if err != nil {
@@ -102,10 +116,11 @@ func LoadVAE(acc toolbox.Accelerator, path string, cfg VAEConfig) (*VAE, error) 
 	}
 	for name := range f.Tensors {
 		key, ok := strings.CutPrefix(name, "decoder.")
-		if !ok {
+		if strings.HasPrefix(name, "post_quant_conv.") {
+			key = name
+		} else if !ok {
 			continue
-		}
-		if key, ok = bflName(key, len(cfg.ChannelMult)); !ok {
+		} else if key, ok = bflName(key, len(cfg.ChannelMult)); !ok {
 			return nil, fmt.Errorf("%s: unexpected tensor %s", path, name)
 		}
 		a, err := f.ReadAF32(name)
@@ -252,7 +267,11 @@ func (v *VAE) graph(h, w int) *vaeGraph {
 	trace := func(name string, x *autograd.Value) {
 		g.traced = append(g.traced, tracePoint{name, x})
 	}
-	x := v.conv(g.z, "conv_in")
+	x := g.z
+	if _, ok := v.weights["post_quant_conv.weight"]; ok {
+		x = v.conv(x, "post_quant_conv")
+	}
+	x = v.conv(x, "conv_in")
 	trace("conv_in", x)
 	x = v.resBlock(x, "mid.block_1")
 	trace("mid.block_1", x)

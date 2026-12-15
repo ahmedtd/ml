@@ -67,6 +67,14 @@ qwen_3_4b.safetensors, is Qwen/Qwen3-4B with rows of the last layer's MLP
 zeroed (59% of `up_proj`'s, 16% of `down_proj`'s); Z-Image doesn't use that
 layer, but it's no good for chat.
 
+It also runs MOSS-Image (OpenMOSS-Team/MOSS-Image-Base, `mossimage`) as the
+release's diffusers pipeline does: Qwen3.5-9B's text model encodes the prompt
+(`qwen35`, with its Gated DeltaNet layers), the 5B single-stream DiT samples
+50 Euler steps at shift 5 with CFG 3 against the empty prompt, skipping block
+22 in the negative pass, and FLUX.2's VAE decodes. The text encoder, DiT and
+VAE each match the reference within 1e-5 relative. A 1024×1024 image takes
+2m14s: 4.7 s to encode, 2.4 s a step (both passes), 3 s to decode.
+
 This file lists only what's left. The plan, design notes, measurements and
 session log are in its history: `git show a3b366f:flux-implementation-tracker.md`.
 
@@ -75,6 +83,18 @@ session log are in its history: `git show a3b366f:flux-implementation-tracker.md
 - Not implemented: LoRAs, guidance and negative prompts (which the undistilled
   Z-Image needs), and editing.
 - Scaled fp8 checkpoints are rejected, as for Flux.
+
+## Gaps in MOSS-Image support
+
+- Loads only the release directory (`hf download OpenMOSS-Team/MOSS-Image-Base`);
+  there's no single-file or ComfyUI format.
+- Not implemented: LoRAs, editing, and skipping layers in the positive pass
+  (`-uncond-skip` only affects the negative one).
+- The noise comes from Go's PCG, not torch's generator, so a seed doesn't
+  reproduce the reference pipeline's image.
+- The text encoder runs in fp32 and is reloaded every run. Its Gated DeltaNet
+  is a sequential recurrence (`GatedDeltaRule`), not the chunked form, which
+  is fine for prompts but would be slow for long contexts.
 
 ## Gaps in LLM support
 
@@ -218,6 +238,15 @@ They also need reference outputs in `testdata/golden` (gitignored), written by
 `~/project/ComfyUI/venv/bin/python -I`. The Gemma 4 tests find the model in
 the Hugging Face cache, or `$ML_GEMMA4_DIR`; `chat` needs about 30 GB of RAM.
 The Qwen3 tests find Qwen/Qwen3-4B there too, or in `$ML_QWEN3_DIR`.
+
+The MOSS-Image and Qwen3.5 tests find OpenMOSS-Team/MOSS-Image-Base in the
+Hugging Face cache, or in `$ML_MOSS_DIR`. Their goldens come from
+`python/gen_mossimage_golden.py text`, `dit` and `vae` (`tokens` and `tiny`
+write the committed small ones). That script needs diffusers, which the
+ComfyUI venv lacks: make a venv from ComfyUI's python, add a `.pth` file
+pointing at the ComfyUI venv's site-packages, and
+`pip install 'huggingface-hub<2' 'diffusers<0.40'` (a newer huggingface-hub
+breaks transformers).
 
 - **To do:** one command that fetches or generates everything the tests need, so
   that they don't depend on a local ComfyUI install.

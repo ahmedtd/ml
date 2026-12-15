@@ -77,10 +77,14 @@ func (w *Weights) Close() { w.file.Close() }
 const checkpointPrefix = "model.diffusion_model."
 
 // FindPrefix finds out whether the checkpoint's names are prefixed, given the
-// name of a tensor that it must have. It returns false if there's no such
-// tensor either way.
-func (w *Weights) FindPrefix(name string) bool {
-	for _, w.prefix = range []string{"", checkpointPrefix} {
+// name of a tensor that it must have, and the prefixes it may have: by
+// default none, or ComfyUI's. It returns false if there's no such tensor with
+// any of them.
+func (w *Weights) FindPrefix(name string, prefixes ...string) bool {
+	if len(prefixes) == 0 {
+		prefixes = []string{"", checkpointPrefix}
+	}
+	for _, w.prefix = range prefixes {
 		if _, ok := w.Info(name); ok {
 			return true
 		}

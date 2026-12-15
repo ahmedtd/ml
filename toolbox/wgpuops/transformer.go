@@ -113,6 +113,18 @@ fn actF(kind: u32, x: f32) -> f32 {
         case 3u: { // SiLU
             return x * sigmoid(x);
         }
+        case 5u: { // Sigmoid
+            return sigmoid(x);
+        }
+        case 6u: { // Softplus
+            return max(x, 0.0) + log(1.0 + exp(-abs(x)));
+        }
+        case 7u: { // SiTUGate
+            return 4.0 * stableTanh(0.25 * x) * sigmoid(x);
+        }
+        case 8u: { // SiTUValue
+            return 25.0 * stableTanh(x / 25.0);
+        }
         default: { // Tanh
             return stableTanh(x);
         }
@@ -132,6 +144,22 @@ fn actDF(kind: u32, x: f32) -> f32 {
         case 3u: { // SiLU
             let s = sigmoid(x);
             return s * (1.0 + x * (1.0 - s));
+        }
+        case 5u: { // Sigmoid
+            let s = sigmoid(x);
+            return s * (1.0 - s);
+        }
+        case 6u: { // Softplus
+            return sigmoid(x);
+        }
+        case 7u: { // SiTUGate
+            let t = stableTanh(0.25 * x);
+            let s = sigmoid(x);
+            return (1.0 - t * t) * s + 4.0 * t * s * (1.0 - s);
+        }
+        case 8u: { // SiTUValue
+            let t = stableTanh(x / 25.0);
+            return 1.0 - t * t;
         }
         default: { // Tanh
             let t = stableTanh(x);
