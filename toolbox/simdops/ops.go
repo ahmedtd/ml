@@ -82,6 +82,8 @@ func (t *cpuTensor) widen(dst []float32, off int) {
 			array.DecodeQ4_K(dst, src)
 		case tensor.Q6_K:
 			array.DecodeQ6_K(dst, src)
+		case tensor.F8B128:
+			array.DecodeF8B128(dst, src)
 		}
 		return
 	}

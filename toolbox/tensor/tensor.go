@@ -50,13 +50,21 @@ const (
 	Q8_0
 	Q4_K
 	Q6_K
+
+	// F8B128 is F8E4M3 values with a scale for each block of 128 of a
+	// row's values: a block is the scale (a little-endian float32), then
+	// the 128 values, each value being the scale times its F8E4M3.  It holds
+	// "fp8" checkpoints with block scales (weight_scale_inv) exactly, a 2-D
+	// block's scale repeated in each of its rows; 8.25 bits a value.  It's a
+	// block-quantized format like Q8_0.
+	F8B128
 )
 
 // Is16 reports whether d is one of the 16-bit storage formats, F16 and BF16.
 func (d DType) Is16() bool { return d == F16 || d == BF16 }
 
 // IsQuant reports whether d is one of the block-quantized formats.
-func (d DType) IsQuant() bool { return d == Q8_0 || d == Q4_K || d == Q6_K }
+func (d DType) IsQuant() bool { return d == Q8_0 || d == Q4_K || d == Q6_K || d == F8B128 }
 
 // Block returns the number of values in a block of a block-quantized
 // format, and the block's size in bytes.  It returns zeros for other
@@ -69,6 +77,8 @@ func (d DType) Block() (values, bytes int) {
 		return 256, 144
 	case Q6_K:
 		return 256, 210
+	case F8B128:
+		return 128, 132
 	}
 	return 0, 0
 }
@@ -105,6 +115,8 @@ func (d DType) String() string {
 		return "Q4_K"
 	case Q6_K:
 		return "Q6_K"
+	case F8B128:
+		return "F8B128"
 	}
 	return fmt.Sprintf("DType(%d)", int(d))
 }
@@ -275,14 +287,19 @@ func SliceShapes(bigName string, big Tensor, smallName string, small Tensor, axi
 
 // DeltaRuleShapes validates the shapes of a gated delta rule (see
 // toolbox.Accelerator.GatedDeltaRule): q and k (T, Hk, Dk), v and y (T, Hv,
-// Dv), and g and beta (T, Hv), with Hv a multiple of Hk.  It returns T, Hk,
-// Hv, Dk and Dv.
-func DeltaRuleShapes(q, k, v, g, beta, y Tensor) (t, hk, hv, dk, dv int, err error) {
-	return CheckDeltaRule(q.Shape(), k.Shape(), v.Shape(), g.Shape(), beta.Shape(), y.Shape())
+// Dv), g and beta (T, Hv), with Hv a multiple of Hk, and the states s (Hv,
+// Dk, Dv) unless s is nil.  It returns T, Hk, Hv, Dk and Dv.
+func DeltaRuleShapes(q, k, v, g, beta, s, y Tensor) (t, hk, hv, dk, dv int, err error) {
+	var ss []int
+	if s != nil {
+		ss = s.Shape()
+	}
+	return CheckDeltaRule(q.Shape(), k.Shape(), v.Shape(), g.Shape(), beta.Shape(), ss, y.Shape())
 }
 
-// CheckDeltaRule is DeltaRuleShapes, given the shapes.
-func CheckDeltaRule(q, k, v, g, beta, y []int) (t, hk, hv, dk, dv int, err error) {
+// CheckDeltaRule is DeltaRuleShapes, given the shapes; s is nil if there are
+// no states.
+func CheckDeltaRule(q, k, v, g, beta, s, y []int) (t, hk, hv, dk, dv int, err error) {
 	if len(q) != 3 || len(v) != 3 || q[0] != v[0] || q[1] == 0 || v[1]%q[1] != 0 {
 		return 0, 0, 0, 0, 0, fmt.Errorf("q has shape %v and v %v, want (T, Hk, Dk) and (T, Hv, Dv) with Hv a multiple of Hk", q, v)
 	}
@@ -294,6 +311,9 @@ func CheckDeltaRule(q, k, v, g, beta, y []int) (t, hk, hv, dk, dv int, err error
 		if !slices.Equal(c.got, c.shape) {
 			return 0, 0, 0, 0, 0, fmt.Errorf("%s has shape %v, want %v", c.name, c.got, c.shape)
 		}
+	}
+	if s != nil && !slices.Equal(s, []int{hv, dk, dv}) {
+		return 0, 0, 0, 0, 0, fmt.Errorf("s has shape %v, want %v", s, []int{hv, dk, dv})
 	}
 	return t, hk, hv, dk, dv, nil
 }

@@ -361,3 +361,50 @@ func TestBackpropagateSkipsUnneededGradients(t *testing.T) {
 		}
 	}
 }
+
+func TestBorrow(t *testing.T) {
+	for name, acc := range testAccelerators(t) {
+		t.Run(name, func(t *testing.T) {
+			x := Zeros(2)
+			y := Add(x, Concrete(&array.AF32{Shape: []int{2}, V: []float32{10, 20}}))
+			in := NewInferrer(acc)
+			defer in.Close()
+			got := array.MakeAF32(2)
+			for _, v := range [][]float32{{1, 2}, {3, 4}} {
+				owned, err := acc.Alloc(2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := acc.Upload(owned, &array.AF32{Shape: []int{2}, V: v}); err != nil {
+					t.Fatal(err)
+				}
+				if err := x.Borrow(acc, owned); err != nil {
+					t.Fatal(err)
+				}
+				if err := in.Infer([]*Value{y}); err != nil {
+					t.Fatal(err)
+				}
+				if err := y.Get(got); err != nil {
+					t.Fatal(err)
+				}
+				if got.V[0] != v[0]+10 || got.V[1] != v[1]+20 {
+					t.Errorf("with %v, got %v", v, got.V)
+				}
+				Release(x) // mustn't free owned
+				if err := acc.Upload(owned, &array.AF32{Shape: []int{2}, V: v}); err != nil {
+					t.Fatalf("the borrowed tensor was freed: %v", err)
+				}
+				acc.Free(owned)
+			}
+			Release(y)
+			wrong, err := acc.Alloc(3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer acc.Free(wrong)
+			if err := Zeros(2).Borrow(acc, wrong); err == nil {
+				t.Error("Borrow took a tensor of the wrong shape")
+			}
+		})
+	}
+}

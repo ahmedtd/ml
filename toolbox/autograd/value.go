@@ -112,6 +112,10 @@ type Value struct {
 	// allocated again.
 	initDropped bool
 
+	// borrowed records that Y belongs to someone else (see Borrow), so
+	// Release mustn't free it.
+	borrowed bool
+
 	// acc is the accelerator the tensors below were allocated on, or nil.
 	acc toolbox.Accelerator
 
@@ -646,6 +650,9 @@ func Release(vs ...*Value) {
 		if v.acc == nil {
 			continue
 		}
+		if v.borrowed {
+			v.Y, v.borrowed = nil, false
+		}
 		for _, t := range []toolbox.Tensor{v.Y, v.DJDY, v.AdamM, v.AdamV} {
 			if t != nil {
 				v.acc.Free(t)
@@ -668,6 +675,25 @@ func (v *Value) Set(acc toolbox.Accelerator, a *array.AF32) error {
 		return err
 	}
 	return acc.Upload(v.Y, a)
+}
+
+// Borrow makes a leaf (a Concrete or Zeros node) hold t, a tensor on acc of
+// its shape (and any type), which the caller keeps: Release and Free don't
+// free it, and the caller mustn't free it while the leaf may be evaluated.
+// It may be called again, with another tensor, to swap them: for example,
+// to run a graph with weights from a cache, or on the output of another
+// graph without copying it. The leaf mustn't hold a tensor of its own.
+func (v *Value) Borrow(acc toolbox.Accelerator, t toolbox.Tensor) error {
+	switch {
+	case v.Op != OpConcrete:
+		return fmt.Errorf("value %d isn't a leaf", v.ID)
+	case v.acc != nil && !v.borrowed:
+		return fmt.Errorf("value %d holds a tensor of its own", v.ID)
+	case !slices.Equal(t.Shape(), v.Shape):
+		return fmt.Errorf("value %d has shape %v, but the tensor has %v", v.ID, v.Shape, t.Shape())
+	}
+	v.acc, v.Y, v.borrowed = acc, t, true
+	return nil
 }
 
 // Set16 uploads raw 16-bit values into a 16-bit node (see Concrete16),
@@ -1113,7 +1139,11 @@ func evaluate(acc toolbox.Accelerator, cur *Value) error {
 		err = acc.Attention(cur.X[0].Y, cur.X[1].Y, cur.X[2].Y, cur.Y, cur.Scale)
 
 	case OpGatedDeltaRule:
-		err = acc.GatedDeltaRule(cur.X[0].Y, cur.X[1].Y, cur.X[2].Y, cur.X[3].Y, cur.X[4].Y, cur.Y)
+		var s toolbox.Tensor
+		if len(cur.X) > 5 {
+			s = cur.X[5].Y
+		}
+		err = acc.GatedDeltaRule(cur.X[0].Y, cur.X[1].Y, cur.X[2].Y, cur.X[3].Y, cur.X[4].Y, s, cur.Y)
 
 	case OpConcat:
 		start := 0

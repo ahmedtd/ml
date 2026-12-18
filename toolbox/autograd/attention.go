@@ -127,12 +127,28 @@ func FusedAttention(q, k, v *Value, scale float32) *Value {
 // linear attention over a sequence: see toolbox.Accelerator.GatedDeltaRule
 // for the definition and shapes. It's only for inference.
 func GatedDeltaRule(q, k, v, g, beta *Value) *Value {
-	if _, _, _, _, _, err := tensor.CheckDeltaRule(q.Shape, k.Shape, v.Shape, g.Shape, beta.Shape, v.Shape); err != nil {
+	if _, _, _, _, _, err := tensor.CheckDeltaRule(q.Shape, k.Shape, v.Shape, g.Shape, beta.Shape, nil, v.Shape); err != nil {
 		panic(fmt.Sprintf("GatedDeltaRule: %v", err))
 	}
 	return &Value{
 		Op:    OpGatedDeltaRule,
 		X:     []*Value{q, k, v, g, beta},
+		Shape: slices.Clone(v.Shape),
+	}
+}
+
+// GatedDeltaRuleState is GatedDeltaRule starting from the states s, (Hv, Dk,
+// Dv), which it overwrites with the states after the last token, each time
+// it's evaluated: so a sequence can be run a part at a time, with s carried
+// between the parts. s must be a leaf whose tensor nothing else in the
+// graph reads.
+func GatedDeltaRuleState(q, k, v, g, beta, s *Value) *Value {
+	if _, _, _, _, _, err := tensor.CheckDeltaRule(q.Shape, k.Shape, v.Shape, g.Shape, beta.Shape, s.Shape, v.Shape); err != nil {
+		panic(fmt.Sprintf("GatedDeltaRuleState: %v", err))
+	}
+	return &Value{
+		Op:    OpGatedDeltaRule,
+		X:     []*Value{q, k, v, g, beta, s},
 		Shape: slices.Clone(v.Shape),
 	}
 }

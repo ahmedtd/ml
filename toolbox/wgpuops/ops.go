@@ -164,11 +164,20 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 			// With more than one of denseQ's tiles of rows, decoding w
 			// once beats decoding it for each.
 			var f *buffer
-			if f, ok, err = acc.dequantized(w); err != nil {
-				return err
-			}
-			if ok {
-				wb, k = f, ks.bf16
+			if w.DType() == tensor.F8B128 {
+				if f, ok, err = acc.dequantizedF32(w); err != nil {
+					return err
+				}
+				if ok {
+					wb, k = f, ks.f32
+				}
+			} else {
+				if f, ok, err = acc.dequantized(w); err != nil {
+					return err
+				}
+				if ok {
+					wb, k = f, ks.bf16
+				}
 			}
 		}
 		if !ok {

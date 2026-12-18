@@ -9,8 +9,11 @@ import (
 // difference of F.
 func TestDFMatchesFiniteDifference(t *testing.T) {
 	const h = 1e-5
-	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue} {
+	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue, SignedSqrt} {
 		for x := -8.0; x <= 8.0; x += 0.125 {
+			if a == SignedSqrt && x == 0 {
+				continue // it jumps from -1e-3 to 1e-3 there
+			}
 			want := (a.F(x+h) - a.F(x-h)) / (2 * h)
 			if got := a.DF(x); math.Abs(got-want) > 1e-7 {
 				t.Errorf("%v.DF(%v) = %v, finite difference gives %v", a, x, got, want)
@@ -47,6 +50,11 @@ func TestKnownValues(t *testing.T) {
 		{SiTUGate, -2, -0.22034286184779028},
 		{SiTUValue, 1, 0.9994670077790893},
 		{SiTUValue, 30, 20.84136517530388},
+		// sign(x) * sqrt(max(|x|, 1e-6)), as Qwen4's PLE gate.
+		{SignedSqrt, 4, 2},
+		{SignedSqrt, -0.25, -0.5},
+		{SignedSqrt, 1e-9, 1e-3},
+		{SignedSqrt, 0, 0},
 	} {
 		if got := c.a.F(c.x); math.Abs(got-c.want) > 1e-9 {
 			t.Errorf("%v.F(%v) = %.15g, want %.15g", c.a, c.x, got, c.want)
@@ -55,12 +63,12 @@ func TestKnownValues(t *testing.T) {
 }
 
 func TestCheck(t *testing.T) {
-	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue} {
+	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue, SignedSqrt} {
 		if err := a.Check(); err != nil {
 			t.Errorf("%v.Check() = %v", a, err)
 		}
 	}
-	for _, a := range []Activation{0, SiTUValue + 1, -1} {
+	for _, a := range []Activation{0, SignedSqrt + 1, -1} {
 		if err := a.Check(); err == nil {
 			t.Errorf("%v.Check() succeeded", a)
 		}

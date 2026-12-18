@@ -70,7 +70,7 @@ func ChatFormat(tok *bpe.GemmaTokenizer) (llm.Format, error) {
 		Tools: &llm.ToolFormat{
 			Start: ids["<|tool_call>"],
 			End:   ids["<tool_call|>"],
-			Parse: ParseToolCall,
+			Parse: func(text string, _ []llm.ToolSpec) (llm.ToolCall, error) { return ParseToolCall(text) },
 		},
 	}, nil
 }

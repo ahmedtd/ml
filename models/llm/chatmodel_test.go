@@ -99,7 +99,7 @@ var toolFormat = func() Format {
 	f.Tools = &ToolFormat{
 		Start: tokCallStart,
 		End:   tokCallEnd,
-		Parse: func(text string) (ToolCall, error) {
+		Parse: func(text string, _ []ToolSpec) (ToolCall, error) {
 			name, args, ok := strings.Cut(text, " ")
 			if !ok || !jsontext.Value(args).IsValid() {
 				return ToolCall{}, errors.New("bad call")

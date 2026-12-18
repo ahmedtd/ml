@@ -20,6 +20,9 @@ type byteLevel struct {
 	byteRunes [256]string
 	// endOfWord is appended to a piece's last symbol.  It may be empty.
 	endOfWord string
+	// ignoreMerges makes a piece that's in the vocab one token, without
+	// merging its symbols, as HF's BPE ignore_merges does.
+	ignoreMerges bool
 	// tokens[id] is the bytes of the token with that id, for decoding.
 	tokens [][]byte
 
@@ -130,6 +133,17 @@ func (t *byteLevel) encode(piece string) []int {
 		syms = append(syms, t.byteRunes[piece[i]])
 	}
 	syms[len(syms)-1] += t.endOfWord
+	if t.ignoreMerges {
+		if id, ok := t.vocab[strings.Join(syms, "")]; ok {
+			ids = []int{id}
+			t.mu.Lock()
+			if len(t.cache) < 1<<16 {
+				t.cache[piece] = ids
+			}
+			t.mu.Unlock()
+			return ids
+		}
+	}
 
 	// Repeatedly merge the adjacent pair with the lowest rank (leftmost on
 	// ties). Pieces are short, so the quadratic scan is fine.

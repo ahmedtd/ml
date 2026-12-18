@@ -105,3 +105,41 @@ func f16(b []byte) float32 {
 	}
 	return math.Float32frombits(sign | uint32(exp+127-15)<<23 | man<<13)
 }
+
+// DecodeF8B128 decodes F8B128 blocks (see tensor.F8B128), 128 values each:
+// a scale (float32), then 128 F8E4M3 values, each value being the scale
+// times its F8E4M3.
+func DecodeF8B128(dst []float32, src []byte) {
+	checkBlocks("DecodeF8B128", dst, src, 128, 132)
+	t := f8e4m3Table
+	for blk := range len(dst) / 128 {
+		b, out := src[blk*132:(blk+1)*132], dst[blk*128:(blk+1)*128]
+		d := math.Float32frombits(binary.LittleEndian.Uint32(b))
+		for i, q := range b[4:] {
+			out[i] = d * t[q]
+		}
+	}
+}
+
+// PackF8B128 packs a matrix of F8E4M3 values, w (rows, cols) as stored in an
+// "fp8" checkpoint, and its block scales into F8B128 blocks in dst, which
+// must hold rows*cols/128*132 bytes. scales is (ceil(rows/blockRows),
+// cols/128), as a checkpoint's weight_scale_inv with blocks of blockRows
+// rows and 128 columns: value (i, j) is scales[i/blockRows, j/128] times its
+// F8E4M3. cols must be a multiple of 128.
+func PackF8B128(dst []byte, w []uint8, scales []float32, rows, cols, blockRows int) {
+	if cols%128 != 0 || len(w) != rows*cols || len(dst) != rows*cols/128*132 || blockRows <= 0 {
+		panic(fmt.Sprintf("PackF8B128: a %dx%d matrix in blocks of %d rows, with %d values and %d bytes", rows, cols, blockRows, len(w), len(dst)))
+	}
+	nb := cols / 128
+	if len(scales) != (rows+blockRows-1)/blockRows*nb {
+		panic(fmt.Sprintf("PackF8B128: %d scales for a %dx%d matrix in blocks of %dx128", len(scales), rows, cols, blockRows))
+	}
+	for i := range rows {
+		for jb := range nb {
+			b := dst[(i*nb+jb)*132:][:132]
+			binary.LittleEndian.PutUint32(b, math.Float32bits(scales[i/blockRows*nb+jb]))
+			copy(b[4:], w[i*cols+jb*128:][:128])
+		}
+	}
+}

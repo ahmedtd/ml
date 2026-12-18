@@ -62,8 +62,12 @@ type Accelerator struct {
 	denseQ, djdxQ, embeddingQ, gemvQ quantKernels
 	// toBF16Q convert block-quantized tensors to BF16, into dequant, or
 	// the cooperative matrix kernels' operands.
-	toBF16Q          quantKernels
-	dequant          *buffer
+	toBF16Q quantKernels
+	dequant *buffer
+	// toF32Q convert block-quantized tensors to float32, into dequant32:
+	// for F8B128, whose float32 scales BF16 would round.
+	toF32Q           quantKernels
+	dequant32        *buffer
 	djdw             *kernel
 	djdx             *kernel
 	colSumAccumulate *kernel
@@ -98,6 +102,7 @@ type Accelerator struct {
 	slice                *kernel
 	rope                 *kernel
 	deltaRule            *kernel
+	deltaRuleState       *kernel
 
 	// denseBig are the variants of denseBigWGSL, by format of w.  Dense
 	// decodes block-quantized w to BF16 first, or else uses denseQ.
@@ -139,6 +144,19 @@ type Accelerator struct {
 	// the entries that refer to it.
 	cache  map[string]*cacheEntry
 	idKeys map[uint64][]string
+	// params are the uniform buffers of the cache's entries that aren't
+	// dynamic, by their contents (and kernel), which entries share: an
+	// operation that runs on many combinations of buffers with the same
+	// params, as experts swapped into a model do, needs only one.
+	params map[string]*sharedParams
+}
+
+// sharedParams is a params buffer that refs cache entries share.
+type sharedParams struct {
+	buf  *wgpu.Buffer
+	refs int
+	key  string
+	in   map[string]*sharedParams // the Accelerator's params
 }
 
 // buffer is a GPU buffer of float32s with a unique ID.
@@ -161,8 +179,11 @@ func (t *gpuTensor) DType() tensor.DType { return t.dtype }
 
 // cacheEntry holds GPU objects cached for one operation.
 type cacheEntry struct {
-	bg      *wgpu.BindGroup
+	bg *wgpu.BindGroup
+	// params is the entry's own params buffer, if it's dynamic, or else
+	// shared is the one it shares.
 	params  *wgpu.Buffer
+	shared  *sharedParams
 	scratch *buffer
 
 	// ids are the buffers the entry is indexed under in idKeys.
@@ -192,6 +213,7 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		tensors: map[uint64]*gpuTensor{},
 		cache:   map[string]*cacheEntry{},
 		idKeys:  map[uint64][]string{},
+		params:  map[string]*sharedParams{},
 	}
 	defer func() {
 		if retErr != nil {
@@ -288,7 +310,8 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		{&acc.normalizeBackprop, "normalize-backprop", normalizeBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.slice, "slice", sliceWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
 		{&acc.rope, "rope", ropeWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.deltaRule, "delta-rule", deltaRuleWGSL, []gputypes.BufferBindingType{ro, ro, ro, ro, ro, rw, uni}},
+		{&acc.deltaRule, "delta-rule", deltaRuleWGSL(false), []gputypes.BufferBindingType{ro, ro, ro, ro, ro, rw, uni}},
+		{&acc.deltaRuleState, "delta-rule-state", deltaRuleWGSL(true), []gputypes.BufferBindingType{ro, ro, ro, ro, ro, rw, rw, uni}},
 	} {
 		*k.dst, err = newKernel(acc.device, &wgpu.ShaderModuleDescriptor{Label: k.label, WGSL: k.wgsl}, k.bindings...)
 		if err != nil {
@@ -306,6 +329,7 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		{&acc.djdxQ, "djdx", djdxWGSL, []string{djdxWRead}, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.embeddingQ, "embedding", embeddingWGSL, []string{embeddingWRead}, []gputypes.BufferBindingType{ro, ro, rw, uni}},
 		{&acc.toBF16Q, "to-bf16", toBF16WGSL, []string{"j", "j + 1u"}, []gputypes.BufferBindingType{ro, rw, uni}},
+		{&acc.toF32Q, "to-f32", toF32WGSL, []string{"i"}, []gputypes.BufferBindingType{ro, rw, uni}},
 	} {
 		if *k.dst, err = acc.newQuantKernels(k.label, k.wgsl, k.reads, k.bindings...); err != nil {
 			return nil, err
@@ -325,7 +349,7 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 
 func (acc *Accelerator) kernels() []*kernel {
 	var ks []*kernel
-	for _, q := range []quantKernels{acc.denseQ, acc.djdxQ, acc.embeddingQ, acc.gemvQ, acc.toBF16Q} {
+	for _, q := range []quantKernels{acc.denseQ, acc.djdxQ, acc.embeddingQ, acc.gemvQ, acc.toBF16Q, acc.toF32Q} {
 		for _, k := range q {
 			ks = append(ks, k)
 		}
@@ -343,14 +367,14 @@ func (acc *Accelerator) kernels() []*kernel {
 		acc.djdxF8, acc.embeddingF8,
 		acc.gemvF32, acc.gemvF16, acc.gemvBF16, acc.gemvF8,
 		acc.denseBig.f32, acc.denseBig.f16, acc.denseBig.bf16, acc.denseBig.f8,
-		acc.slice, acc.rope, acc.deltaRule, acc.copy,
+		acc.slice, acc.rope, acc.deltaRule, acc.deltaRuleState, acc.copy,
 	)
 }
 
 // grown returns the buffers that grow as needed.  See grow.
 func (acc *Accelerator) grown() []**buffer {
 	o := &acc.coop.operands
-	return []**buffer{&o[0], &o[1], &o[2], &acc.scores, &acc.probs, &acc.dequant}
+	return []**buffer{&o[0], &o[1], &o[2], &acc.scores, &acc.probs, &acc.dequant, &acc.dequant32}
 }
 
 // AdapterInfo describes the adapter the Accelerator is running on.
@@ -763,6 +787,12 @@ func (e *cacheEntry) release() {
 	if e.params != nil {
 		e.params.Release()
 	}
+	if p := e.shared; p != nil {
+		if p.refs--; p.refs == 0 {
+			p.buf.Release()
+			delete(p.in, p.key)
+		}
+	}
 	if e.scratch != nil {
 		e.scratch.buf.Release()
 	}
@@ -809,19 +839,37 @@ func (acc *Accelerator) run(k *kernel, g grid, bufs []*buffer, params []uint32, 
 	}
 	e, ok := acc.cache[key]
 	if !ok {
-		pb, err := acc.device.CreateBuffer(&wgpu.BufferDescriptor{
-			Label: k.label + " params",
-			Size:  uint64(len(data)) * 4,
-			Usage: wgpu.BufferUsageUniform | wgpu.BufferUsageCopyDst,
-		})
-		if err != nil {
-			return fmt.Errorf("while creating %s params buffer: %w", k.label, err)
+		e = &cacheEntry{}
+		pkey := cacheKey(k.label, nil, data)
+		if p := acc.params[pkey]; p != nil && !dynamic {
+			e.shared = p
+		} else {
+			pb, err := acc.device.CreateBuffer(&wgpu.BufferDescriptor{
+				Label: k.label + " params",
+				Size:  uint64(len(data)) * 4,
+				Usage: wgpu.BufferUsageUniform | wgpu.BufferUsageCopyDst,
+			})
+			if err != nil {
+				return fmt.Errorf("while creating %s params buffer: %w", k.label, err)
+			}
+			// No command using pb has been recorded yet, so this write
+			// needs no flush.
+			if err := acc.queue.WriteBuffer(pb, 0, u32Bytes(data)); err != nil {
+				pb.Release()
+				return fmt.Errorf("while writing %s params buffer: %w", k.label, err)
+			}
+			if dynamic {
+				e.params = pb
+			} else {
+				e.shared = &sharedParams{buf: pb, key: pkey, in: acc.params}
+				acc.params[pkey] = e.shared
+			}
 		}
-		// No command using pb has been recorded yet, so this write needs no
-		// flush.
-		if err := acc.queue.WriteBuffer(pb, 0, u32Bytes(data)); err != nil {
-			pb.Release()
-			return fmt.Errorf("while writing %s params buffer: %w", k.label, err)
+		pb := e.params
+		if e.shared != nil {
+			pb = e.shared.buf
+			// Counted now, so that release below lets go of it.
+			e.shared.refs++
 		}
 		bindings := make([]*wgpu.Buffer, 0, len(bufs)+1)
 		for _, b := range bufs {
@@ -829,10 +877,10 @@ func (acc *Accelerator) run(k *kernel, g grid, bufs []*buffer, params []uint32, 
 		}
 		bg, err := k.bindGroup(acc.device, append(bindings, pb)...)
 		if err != nil {
-			pb.Release()
+			e.release()
 			return err
 		}
-		e = &cacheEntry{bg: bg, params: pb}
+		e.bg = bg
 		acc.addCache(key, bufs, e)
 	} else if dynamic {
 		if err := acc.flush(); err != nil {

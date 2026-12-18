@@ -180,6 +180,16 @@ func (c *MappedCheckpoint) ReadAF32(name string) (*AF32, error) {
 	return f.ReadAF32(name)
 }
 
+// ReadBytes is SafeTensorsFile.ReadBytes for the file with the tensor: it
+// reads the tensor's raw bytes, in whatever dtype, into dst.
+func (c *MappedCheckpoint) ReadBytes(name string, dst []byte) error {
+	f, err := c.fileOf(name)
+	if err != nil {
+		return err
+	}
+	return f.ReadBytes(name, dst)
+}
+
 // Close unmaps the files.
 func (c *MappedCheckpoint) Close() error {
 	var errs []error

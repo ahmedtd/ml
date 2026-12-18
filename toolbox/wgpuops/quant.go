@@ -85,6 +85,32 @@ fn loadW(j: u32) -> f32 {
 }
 `
 
+// f8WGSL converts F8E4M3 values to f32, as loadF8E4M3WGSL does: shifted
+// into place, a value's exponent and mantissa are a half's whose exponent
+// bias is 8 more, so it's that half times 2^8, exactly (subnormals too).
+const f8WGSL = `
+fn f8(b: u32) -> f32 {
+    let em = b & 0x7fu;
+    let h = ((b & 0x80u) << 8u) | select(em << 7u, 0x7e00u, em == 0x7fu);
+    return unpack2x16float(h).x * 256.0;
+}
+
+// f8x4 converts the 4 F8E4M3 values in a word, the first in x.
+fn f8x4(u: u32) -> vec4<f32> {
+    return vec4<f32>(f8(u & 0xffu), f8((u >> 8u) & 0xffu), f8((u >> 16u) & 0xffu), f8(u >> 24u));
+}
+`
+
+// loadF8B128WGSL reads element j of an F8B128 tensor: blocks of 128
+// values, a scale (f32, so word-aligned, as the 132-byte blocks are) and
+// 128 F8E4M3s.  See array.DecodeF8B128.
+const loadF8B128WGSL = quantWGSL + f8WGSL + `
+fn loadW(j: u32) -> f32 {
+    let b = (j >> 7u) * 132u;
+    return bitcast<f32>(w[b >> 2u]) * f8(wByte(b + 4u + (j & 127u)));
+}
+`
+
 // gemvQuantRowsPerWorkgroup is the number of output features of each
 // workgroup of gemvQuantWGSL: 8 groups of 32 threads, each computing 4.
 // (gemvQuant32WGSL's is gemvQuant32RowsPerWorkgroup.)
@@ -217,13 +243,24 @@ fn decode8(j0: u32, g: u32) -> Group {
     return Group(ibytes(wWord(k)), ibytes(wWord(k + 4u)), wHalf(b), 0.0);
 }
 `,
+	// A group is a sixteenth of a block.  Its 8 values are word-aligned,
+	// since a row is a whole number of blocks.
+	tensor.F8B128: f8WGSL + `
+fn decode8(j0: u32, g: u32) -> Group {
+    let j = j0 + 8u * g;
+    let b = (j >> 7u) * 132u;
+    let k = (b + 4u + (j & 127u)) >> 2u;
+    return Group(f8x4(w[k]), f8x4(w[k + 1u]), bitcast<f32>(w[b >> 2u]), 0.0);
+}
+`,
 }
 
 // quantLoads are the load*WGSL functions, by format.
 var quantLoads = map[tensor.DType]string{
-	tensor.Q8_0: loadQ8_0WGSL,
-	tensor.Q4_K: loadQ4_KWGSL,
-	tensor.Q6_K: loadQ6_KWGSL,
+	tensor.Q8_0:   loadQ8_0WGSL,
+	tensor.Q4_K:   loadQ4_KWGSL,
+	tensor.Q6_K:   loadQ6_KWGSL,
+	tensor.F8B128: loadF8B128WGSL,
 }
 
 // quantKernels are a kernel's variants for each block-quantized format.
@@ -271,6 +308,31 @@ func (acc *Accelerator) dequantized(w tensor.Tensor) (_ *buffer, ok bool, _ erro
 		return nil, false, err
 	}
 	return dst, true, acc.run(k, elementwiseGrid(words), []*buffer{src, dst}, []uint32{uint32(words), uint32(n)}, false)
+}
+
+// toF32WGSL copies w to y, as float32: for a block-quantized w, it decodes
+// it.
+var toF32WGSL = elementwiseWGSL(
+	[]string{"read> w: array<f32>", "read_write> y: array<f32>"}, "",
+	"        y[i] = w[i];")
+
+// dequantizedF32 is dequantized, decoding w to float32 instead: for F8B128,
+// whose values times their float32 scales BF16 would round (by up to 2^-9),
+// though the products are what the checkpoint's FP8 weights stand for.
+func (acc *Accelerator) dequantizedF32(w tensor.Tensor) (_ *buffer, ok bool, _ error) {
+	n := tensor.Size(w.Shape())
+	if acc.checkBindingSize("dequantized w", n) != nil {
+		return nil, false, nil
+	}
+	src, k, err := acc.weightBuffer("w", w, weightKernels{quant: acc.toF32Q})
+	if err != nil {
+		return nil, false, err
+	}
+	dst, err := acc.grow(&acc.dequant32, "dequantized w", n)
+	if err != nil {
+		return nil, false, err
+	}
+	return dst, true, acc.run(k, elementwiseGrid(n), []*buffer{src, dst}, []uint32{uint32(n)}, false)
 }
 
 // newGemvQuantKernels compiles gemvQuantWGSL for each block-quantized format.
@@ -355,6 +417,8 @@ func (acc *Accelerator) downloadQuant(dst *array.AF32, s *buffer, dtype tensor.D
 		array.DecodeQ4_K(dst.V, b)
 	case tensor.Q6_K:
 		array.DecodeQ6_K(dst.V, b)
+	case tensor.F8B128:
+		array.DecodeF8B128(dst.V, b)
 	}
 	return nil
 }

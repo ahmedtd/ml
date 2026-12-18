@@ -45,7 +45,7 @@ func ChatFormat(tok *bpe.QwenTokenizer) llm.Format {
 		Tools: &llm.ToolFormat{
 			Start: token("<tool_call>"),
 			End:   token("</tool_call>"),
-			Parse: ParseToolCall,
+			Parse: func(text string, _ []llm.ToolSpec) (llm.ToolCall, error) { return ParseToolCall(text) },
 		},
 	}
 }

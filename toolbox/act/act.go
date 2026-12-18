@@ -42,6 +42,14 @@ const (
 	//	SiTUValue(x) = 25 tanh(x/25)
 	SiTUGate
 	SiTUValue
+
+	// SignedSqrt is a square root that keeps the sign, with its argument's
+	// magnitude floored at 1e-6, as Qwen4's PLE gate has it:
+	//
+	//	sign(x) sqrt(max(|x|, 1e-6))
+	//
+	// It's 0 at 0.
+	SignedSqrt
 )
 
 // geluC is sqrt(2/π).
@@ -65,6 +73,8 @@ func (a Activation) String() string {
 		return "SiTUGate"
 	case SiTUValue:
 		return "SiTUValue"
+	case SignedSqrt:
+		return "SignedSqrt"
 	}
 	return fmt.Sprintf("Activation(%d)", int(a))
 }
@@ -72,7 +82,7 @@ func (a Activation) String() string {
 // Check returns an error if a is not one of the defined activations.
 func (a Activation) Check() error {
 	switch a {
-	case GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue:
+	case GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue, SignedSqrt:
 		return nil
 	}
 	return fmt.Errorf("invalid activation %v", a)
@@ -101,6 +111,11 @@ func (a Activation) F(x float64) float64 {
 		return 4 * math.Tanh(x/4) * sigmoid(x)
 	case SiTUValue:
 		return 25 * math.Tanh(x/25)
+	case SignedSqrt:
+		if x == 0 {
+			return 0
+		}
+		return math.Copysign(math.Sqrt(max(math.Abs(x), 1e-6)), x)
 	}
 	panic(fmt.Sprintf("invalid activation %v", a))
 }
@@ -132,6 +147,11 @@ func (a Activation) DF(x float64) float64 {
 	case SiTUValue:
 		t := math.Tanh(x / 25)
 		return 1 - t*t
+	case SignedSqrt:
+		if math.Abs(x) <= 1e-6 {
+			return 0
+		}
+		return 0.5 / math.Sqrt(math.Abs(x))
 	}
 	panic(fmt.Sprintf("invalid activation %v", a))
 }

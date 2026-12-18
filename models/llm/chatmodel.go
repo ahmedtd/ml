@@ -77,9 +77,10 @@ type Format struct {
 type ToolFormat struct {
 	// Start and End are the tokens around each tool call.
 	Start, End int
-	// Parse reads a tool call from the text between Start and End. Its ID
-	// is left for ChatModel to choose.
-	Parse func(text string) (ToolCall, error)
+	// Parse reads a tool call from the text between Start and End, given
+	// the tools of the request, whose Parameters may say how to read its
+	// arguments. Its ID is left for ChatModel to choose.
+	Parse func(text string, tools []ToolSpec) (ToolCall, error)
 }
 
 // ChatModel is a Chatter that runs a Model.
@@ -210,7 +211,7 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 
 	start = time.Now()
 	sampler := req.Sampler
-	p := replyParser{format: &c.format}
+	p := replyParser{format: &c.format, tools: req.Tools}
 	p.startIn(prompt)
 	send := func(d Delta) error {
 		if d == (Delta{}) || updates == nil {
@@ -348,6 +349,7 @@ func (c *ChatModel) isStop(id int) bool {
 // its tool calls.
 type replyParser struct {
 	format            *Format
+	tools             []ToolSpec // the request's
 	thinking, content section
 	inThought         bool
 
@@ -368,7 +370,7 @@ func (p *replyParser) add(id int) Delta {
 			return Delta{}
 		case id == t.End && p.inCall:
 			p.inCall = false
-			tc, err := t.Parse(string(p.call))
+			tc, err := t.Parse(string(p.call), p.tools)
 			if err != nil {
 				return p.unparsed(true)
 			}

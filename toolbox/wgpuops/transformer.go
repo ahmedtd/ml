@@ -125,6 +125,9 @@ fn actF(kind: u32, x: f32) -> f32 {
         case 8u: { // SiTUValue
             return 25.0 * stableTanh(x / 25.0);
         }
+        case 9u: { // SignedSqrt
+            return sign(x) * sqrt(max(abs(x), 1e-6));
+        }
         default: { // Tanh
             return stableTanh(x);
         }
@@ -160,6 +163,9 @@ fn actDF(kind: u32, x: f32) -> f32 {
         case 8u: { // SiTUValue
             let t = stableTanh(x / 25.0);
             return 1.0 - t * t;
+        }
+        case 9u: { // SignedSqrt
+            return select(0.5 / sqrt(abs(x)), 0.0, abs(x) <= 1e-6);
         }
         default: { // Tanh
             let t = stableTanh(x);

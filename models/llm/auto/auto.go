@@ -15,6 +15,7 @@ import (
 	"github.com/ahmedtd/ml/models/llm"
 	"github.com/ahmedtd/ml/models/ollama"
 	"github.com/ahmedtd/ml/models/qwen3"
+	"github.com/ahmedtd/ml/models/qwen4"
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/gguf"
 )
@@ -66,7 +67,7 @@ func Arch(dir string) (string, error) {
 	return config.ModelType, nil
 }
 
-// Load loads a model onto acc, to chat with: Qwen3 or Gemma 4. name is its
+// Load loads a model onto acc, to chat with: Qwen3, Qwen4 or Gemma 4. name is its
 // directory, or its name in the Hugging Face cache (see hfhub.Resolve), which
 // may be written with an "hf:" prefix, or "ollama:" and its name in Ollama's
 // store (see LoadOllama).
@@ -113,6 +114,25 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 		}
 		m.noThinkSampler, m.close = qwen3.NoThinkSampler, q.Close
 
+	case "qwen4_moe":
+		cfg, err := qwen4.LoadConfig(dir)
+		if err != nil {
+			return nil, err
+		}
+		tok, err := qwen4.LoadTokenizer(dir)
+		if err != nil {
+			return nil, err
+		}
+		q, err := qwen4.Load(acc, dir, cfg, qwen4.Options{MaxContext: opts.MaxContext})
+		if err != nil {
+			return nil, err
+		}
+		if m.ChatModel, err = qwen4.NewChat(q, tok); err != nil {
+			q.Close()
+			return nil, err
+		}
+		m.noThinkSampler, m.close = qwen4.NoThinkSampler, q.Close
+
 	case "gemma4_unified":
 		tok, err := bpe.LoadGemmaTokenizer(filepath.Join(dir, "tokenizer.json"))
 		if err != nil {
@@ -129,7 +149,7 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 		m.close = g.Close
 
 	default:
-		return nil, fmt.Errorf("%s: model_type %q isn't supported; qwen3 and gemma4_unified are", dir, arch)
+		return nil, fmt.Errorf("%s: model_type %q isn't supported; qwen3, qwen4_moe and gemma4_unified are", dir, arch)
 	}
 	return m, nil
 }

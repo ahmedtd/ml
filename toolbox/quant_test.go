@@ -1,6 +1,7 @@
 package toolbox
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
@@ -12,7 +13,7 @@ import (
 
 // Conformance tests for block-quantized tensors, as Test16BitWeights.
 
-var quantTypes = []tensor.DType{tensor.Q8_0, tensor.Q4_K, tensor.Q6_K}
+var quantTypes = []tensor.DType{tensor.Q8_0, tensor.Q4_K, tensor.Q6_K, tensor.F8B128}
 
 // randQuant returns random blocks of dtype for a tensor of shape: random
 // bytes, but for the f16 scales, which are finite.
@@ -32,6 +33,17 @@ func randQuant(r *rand.Rand, dtype tensor.DType, shape ...int) []byte {
 		halves = []int{0, 2}
 	case tensor.Q6_K:
 		halves = []int{208}
+	case tensor.F8B128:
+		// A positive or negative scale from 2^-10 to 2^0 (f32), and any
+		// F8E4M3s but NaN.
+		for blk := 0; blk < n; blk += size {
+			binary.LittleEndian.PutUint32(b[blk:], math.Float32bits(float32(1-2*r.Intn(2))*float32(math.Ldexp(1+r.Float64(), -1-r.Intn(10)))))
+			for i := blk + 4; i < blk+size; i++ {
+				if b[i]&0x7f == 0x7f {
+					b[i] &^= 1
+				}
+			}
+		}
 	}
 	for blk := 0; blk < n; blk += size {
 		for _, h := range halves {
@@ -52,6 +64,8 @@ func decodeQuant(dtype tensor.DType, dst []float32, src []byte) {
 		array.DecodeQ4_K(dst, src)
 	case tensor.Q6_K:
 		array.DecodeQ6_K(dst, src)
+	case tensor.F8B128:
+		array.DecodeF8B128(dst, src)
 	}
 }
 
@@ -144,6 +158,11 @@ func TestQuantizedWeights(t *testing.T) {
 							// The GPU's matrix-vector kernel for quantized
 							// w adds in another order.
 							checkNear(t, name, down(t, acc, yq), down(t, acc, yf), 1e-5)
+						case accName == "wgpu" && n > 16 && dtype == tensor.F8B128:
+							// With more than a tile of rows, the GPU
+							// decodes w to float32 first, exactly, so
+							// only the order of the sums differs.
+							checkNear(t, name, down(t, acc, yq), down(t, acc, yf), 1e-6)
 						case accName == "wgpu" && n > 16:
 							// With more than a tile of rows, the GPU
 							// rounds w to bfloat16.

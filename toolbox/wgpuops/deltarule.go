@@ -14,8 +14,23 @@ const deltaRuleColumns = 64
 // and deltaRuleColumns of its value features (workgroup x), over all the
 // tokens in order. Each invocation keeps its column of the state S (Dk, Dv)
 // in private memory, so the columns need no synchronization; only the
-// token's key and query are shared.
-var deltaRuleWGSL = fmt.Sprintf(`
+// token's key and query are shared. With state, the columns start from the
+// states s (Hv, Dk, Dv), and are written back to them at the end; without,
+// they start at zero.
+func deltaRuleWGSL(state bool) string {
+	load, store, binding, params := "s[i] = 0.0;", "", "", 6
+	if state {
+		load = "s[i] = 0.0;\n        if (j < Dv) {\n            s[i] = states[(h * Dk + i) * Dv + j];\n        }"
+		store = `
+    if (j < Dv) {
+        for (var i = 0u; i < Dk; i = i + 1u) {
+            states[(h * Dk + i) * Dv + j] = s[i];
+        }
+    }`
+		binding = "@group(0) @binding(6) var<storage, read_write> states: array<f32>;"
+		params = 7
+	}
+	return fmt.Sprintf(`
 struct Params {
     T: u32,
     Hk: u32,
@@ -33,7 +48,8 @@ struct Params {
 @group(0) @binding(3) var<storage, read> g: array<f32>;
 @group(0) @binding(4) var<storage, read> beta: array<f32>;
 @group(0) @binding(5) var<storage, read_write> y: array<f32>;
-@group(0) @binding(6) var<uniform> params: Params;
+%[3]s
+@group(0) @binding(%[4]d) var<uniform> params: Params;
 
 const maxDk = %[1]du;
 
@@ -53,7 +69,7 @@ fn main(
     let Dv = params.Dv;
     var s: array<f32, maxDk>;
     for (var i = 0u; i < Dk; i = i + 1u) {
-        s[i] = 0.0;
+        %[5]s
     }
     for (var t = 0u; t < params.T; t = t + 1u) {
         workgroupBarrier();
@@ -78,21 +94,26 @@ fn main(
             }
             y[at] = out;
         }
-    }
+    }%[6]s
 }
-`, maxDeltaRuleDk, deltaRuleColumns)
+`, maxDeltaRuleDk, deltaRuleColumns, binding, params, load, store)
+}
 
 // maxDeltaRuleDk is the most key features GatedDeltaRule supports: the size
 // of each invocation's column of the state.
 const maxDeltaRuleDk = 128
 
 // GatedDeltaRule computes the gated delta rule.  See toolbox.Accelerator.
-func (acc *Accelerator) GatedDeltaRule(q, k, v, g, beta, y tensor.Tensor) error {
-	bufs, err := acc.buffers([]string{"q", "k", "v", "g", "beta", "y"}, q, k, v, g, beta, y)
+func (acc *Accelerator) GatedDeltaRule(q, k, v, g, beta, s, y tensor.Tensor) error {
+	names, ts, kern := []string{"q", "k", "v", "g", "beta", "y"}, []tensor.Tensor{q, k, v, g, beta, y}, acc.deltaRule
+	if s != nil {
+		names, ts, kern = append(names, "s"), append(ts, s), acc.deltaRuleState
+	}
+	bufs, err := acc.buffers(names, ts...)
 	if err != nil {
 		return err
 	}
-	T, Hk, Hv, Dk, Dv, err := tensor.DeltaRuleShapes(q, k, v, g, beta, y)
+	T, Hk, Hv, Dk, Dv, err := tensor.DeltaRuleShapes(q, k, v, g, beta, s, y)
 	if err != nil {
 		return err
 	}
@@ -103,5 +124,5 @@ func (acc *Accelerator) GatedDeltaRule(q, k, v, g, beta, y tensor.Tensor) error 
 		return nil
 	}
 	params := []uint32{uint32(T), uint32(Hk), uint32(Hv), uint32(Dk), uint32(Dv)}
-	return acc.run(acc.deltaRule, grid{uint32(ceilDiv(Dv, deltaRuleColumns)), uint32(Hv), 1}, bufs, params, false)
+	return acc.run(kern, grid{uint32(ceilDiv(Dv, deltaRuleColumns)), uint32(Hv), 1}, bufs, params, false)
 }

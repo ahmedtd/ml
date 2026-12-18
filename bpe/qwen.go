@@ -53,15 +53,23 @@ var qwenPretokenize = func() *regexp.Regexp {
 	return regexp.MustCompile(`^(?:(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^` + space + `\p{L}\p{N}]+[\r\n]*|[` + space + `]*[\r\n]+|([` + space + `]+))`)
 }()
 
+// qwen4Pretokenize is qwenPretokenize for Qwen4's pattern, qwen4SplitRegex,
+// which keeps combining marks (\p{M}) with the letters before them.
+var qwen4Pretokenize = func() *regexp.Regexp {
+	const space = `\t-\r\x{85}\p{Z}`
+	return regexp.MustCompile(`^(?:(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^` + space + `\p{L}\p{M}\p{N}]+[\r\n]*|[` + space + `]*[\r\n]+|([` + space + `]+))`)
+}()
+
 // QwenTokenizer is the byte-level BPE tokenizer of Qwen2.5 and Qwen3, or of
 // another Qwen with a different vocab (see LoadQwenTokenizer). It matches the
 // HF tokenizers implementation, which is what ComfyUI uses:
 //
 //  1. Split out the added tokens, such as <|im_start|>.
-//  2. Normalize the rest to NFC.
+//  2. Normalize the rest to NFC (but not for Qwen4).
 //  3. Split it into words, digits, punctuation and whitespace. A word or
 //     punctuation takes the space before it.
-//  4. Apply byte-level BPE to each piece.
+//  4. Apply byte-level BPE to each piece (Qwen4's taking a piece that's in
+//     the vocab as it is).
 //
 // It's safe for concurrent use.
 type QwenTokenizer struct {
@@ -72,6 +80,9 @@ type QwenTokenizer struct {
 	matched []string
 	// names are the added tokens, by id - len(vocab).
 	names []string
+	// nfc says whether text is normalized to NFC; pretokenize splits it.
+	nfc         bool
+	pretokenize *regexp.Regexp
 }
 
 var newQwenTokenizer = sync.OnceValues(func() (*QwenTokenizer, error) {
@@ -88,7 +99,7 @@ var newQwenTokenizer = sync.OnceValues(func() (*QwenTokenizer, error) {
 // newQwen returns the tokenizer of a vocab and the tokens added after it, in
 // order of their ids.
 func newQwen(b *byteLevel, added []string) *QwenTokenizer {
-	t := &QwenTokenizer{bpe: b, added: map[string]int{}, names: added, matched: slices.Clone(added)}
+	t := &QwenTokenizer{bpe: b, added: map[string]int{}, names: added, matched: slices.Clone(added), nfc: true, pretokenize: qwenPretokenize}
 	for i, tok := range added {
 		t.added[tok] = len(b.vocab) + i
 	}
@@ -97,15 +108,15 @@ func newQwen(b *byteLevel, added []string) *QwenTokenizer {
 }
 
 // LoadQwenTokenizer returns the tokenizer of a Qwen model's tokenizer.json,
-// such as Qwen3.5's. Its vocab and merges may differ from Qwen3's, but its
-// normalization and pre-tokenization must be the same.
+// such as Qwen3.5's. Its vocab and merges may differ from Qwen3's, and its
+// normalization and pre-tokenization may be Qwen4's.
 func LoadQwenTokenizer(path string) (*QwenTokenizer, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	var f struct {
-		Normalizer   struct{ Type string }
+		Normalizer   *struct{ Type string }
 		PreTokenizer struct {
 			Type          string
 			Pretokenizers []struct {
@@ -114,9 +125,11 @@ func LoadQwenTokenizer(path string) (*QwenTokenizer, error) {
 			}
 		} `json:"pre_tokenizer"`
 		Model struct {
-			Type   string
-			Vocab  json.RawMessage
-			Merges [][2]string
+			Type  string
+			Vocab json.RawMessage
+			// Merges are pairs, or strings "a b" in older files.
+			Merges       []json.RawMessage
+			IgnoreMerges bool `json:"ignore_merges"`
 		}
 		AddedTokens []struct {
 			ID      int
@@ -127,18 +140,28 @@ func LoadQwenTokenizer(path string) (*QwenTokenizer, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	pre := f.PreTokenizer.Pretokenizers
-	if f.Normalizer.Type != "NFC" || f.PreTokenizer.Type != "Sequence" || len(pre) != 2 ||
-		pre[0].Type != "Split" || pre[0].Pattern.Regex != qwenSplitRegex || pre[1].Type != "ByteLevel" || f.Model.Type != "BPE" {
+	if f.Normalizer != nil && f.Normalizer.Type != "NFC" || f.PreTokenizer.Type != "Sequence" || len(pre) != 2 ||
+		pre[0].Type != "Split" || pre[0].Pattern.Regex != qwenSplitRegex && pre[0].Pattern.Regex != qwen4SplitRegex ||
+		pre[1].Type != "ByteLevel" || f.Model.Type != "BPE" {
 		return nil, fmt.Errorf("%s: not a Qwen tokenizer: its normalization or pre-tokenization differ", path)
 	}
 	var merges strings.Builder
-	for _, m := range f.Model.Merges {
-		fmt.Fprintf(&merges, "%s %s\n", m[0], m[1])
+	for i, raw := range f.Model.Merges {
+		var pair [2]string
+		var s string
+		if err := json.Unmarshal(raw, &pair); err == nil {
+			fmt.Fprintf(&merges, "%s %s\n", pair[0], pair[1])
+		} else if err := json.Unmarshal(raw, &s); err == nil {
+			merges.WriteString(s + "\n")
+		} else {
+			return nil, fmt.Errorf("%s: merge %d is neither a pair nor a string", path, i)
+		}
 	}
 	b, err := newByteLevel(f.Model.Vocab, []byte(merges.String()), "")
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	b.ignoreMerges = f.Model.IgnoreMerges
 	var added []string
 	for i, a := range f.AddedTokens {
 		if a.ID != len(b.vocab)+i {
@@ -146,11 +169,20 @@ func LoadQwenTokenizer(path string) (*QwenTokenizer, error) {
 		}
 		added = append(added, a.Content)
 	}
-	return newQwen(b, added), nil
+	t := newQwen(b, added)
+	t.nfc = f.Normalizer != nil
+	if pre[0].Pattern.Regex == qwen4SplitRegex {
+		t.pretokenize = qwen4Pretokenize
+	}
+	return t, nil
 }
 
-// qwenSplitRegex is HF's Split pattern, which qwenPretokenize implements.
-const qwenSplitRegex = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+// qwenSplitRegex is HF's Split pattern, which qwenPretokenize implements,
+// and qwen4SplitRegex Qwen4's, which qwen4Pretokenize does.
+const (
+	qwenSplitRegex  = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+	qwen4SplitRegex = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+)
 
 // NewQwenTokenizer returns the Qwen tokenizer, built from the embedded vocab
 // and merges. The tokenizer is built once and shared.
@@ -168,8 +200,11 @@ func (t *QwenTokenizer) Encode(text string) []int {
 			ids = append(ids, t.added[chunk])
 			continue
 		}
-		for chunk = norm.NFC.String(chunk); chunk != ""; {
-			n := qwenSplit(chunk)
+		if t.nfc {
+			chunk = norm.NFC.String(chunk)
+		}
+		for chunk != "" {
+			n := qwenSplit(t.pretokenize, chunk)
 			ids = append(ids, t.bpe.encode(chunk[:n])...)
 			chunk = chunk[n:]
 		}
@@ -213,8 +248,8 @@ func QwenToken(name string) (int, bool) {
 
 // qwenSplit returns the length of the first piece of s, which must not be
 // empty.
-func qwenSplit(s string) int {
-	m := qwenPretokenize.FindStringSubmatchIndex(s)
+func qwenSplit(re *regexp.Regexp, s string) int {
+	m := re.FindStringSubmatchIndex(s)
 	if m == nil {
 		// Every character is a letter, a number, whitespace, or none of them.
 		panic(fmt.Sprintf("bpe: no Qwen piece at the start of %q", s))
