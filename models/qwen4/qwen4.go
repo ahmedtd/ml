@@ -23,6 +23,7 @@ package qwen4
 
 import (
 	"fmt"
+	"github.com/ahmedtd/ml/models/llm"
 	"math"
 	"slices"
 	"sort"
@@ -48,6 +49,10 @@ type Options struct {
 	// 0. The full attention layers' keys and values take 40 KiB a token
 	// for Qwen4-35B-A3B.
 	MaxContext int
+	// FP32 runs prompts in float32 even on an accelerator with fast bf16
+	// matrix hardware, where Append otherwise rounds their products'
+	// operands to bf16 (see llm.PromptBF16).
+	FP32 bool
 }
 
 // Model is Qwen4's text model on an accelerator. The weights other than the
@@ -950,6 +955,7 @@ func (m *Model) append(tokens []int, all bool) (*array.AF32, error) {
 	// Run the tokens the state doesn't have yet (after Truncate), and then
 	// the new ones.
 	m.tokens = append(m.tokens, tokens...)
+	defer llm.PromptBF16(m.acc, len(m.tokens)-m.pos, m.opts.FP32)()
 	var outs []*array.AF32
 	for m.pos < len(m.tokens) {
 		start := m.pos

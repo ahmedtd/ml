@@ -253,6 +253,23 @@ func Accelerators(t testing.TB) map[string]toolbox.Accelerator {
 	return accs
 }
 
+// BF16 returns an accelerator with fast bf16 matrix hardware, vkops's, on
+// which language models run prompts in bf16 unless asked not to (see
+// llm.PromptBF16), or skips the test if there's none.  It's closed when the
+// test ends.
+func BF16(t testing.TB) toolbox.Accelerator {
+	t.Helper()
+	acc, err := vkops.NewAccelerator(nil)
+	if err != nil {
+		t.Skipf("no Vulkan accelerator: %v", err)
+	}
+	t.Cleanup(acc.Close)
+	if !acc.DeviceInfo().CooperativeMatrix {
+		t.Skipf("%s has no bf16 cooperative matrices", acc.DeviceInfo().Name)
+	}
+	return acc
+}
+
 // Compare checks v's value against the golden tensor key: the largest
 // absolute error must be at most atol + rtol * (largest |golden value|).
 // Errors are measured against the largest value, rather than elementwise,

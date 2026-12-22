@@ -26,6 +26,11 @@
 // defaults of -temperature, -top-k and -top-p are the model's
 // recommendations.  -temperature 0 always picks the most likely token.
 //
+// -accelerator picks where it runs; by default, Vulkan if it works, then
+// WebGPU, then the CPU.  On Vulkan, with a GPU that has tensor cores, prompts
+// of 16 tokens or more multiply matrices in bf16, which is faster; -fp32
+// turns that off.  Generating the reply is float32 either way.
+//
 // As the models' chat templates do, the reasoning is dropped from the chat
 // once the reply is complete, so later turns see only the answers.
 package main
@@ -58,6 +63,7 @@ var (
 	maxContext  = flag.Int("context", 8192, "the most tokens in the chat")
 	stats       = flag.Bool("stats", true, "print the speed after each reply")
 	accelerator = accel.Flag(nil)
+	fp32        = flag.Bool("fp32", false, "run prompts in fp32 even if the GPU has fast bf16 hardware (slower)")
 	images      []llm.Image
 )
 
@@ -88,7 +94,7 @@ func run() error {
 	defer closeAcc()
 	log.Printf("running on %s", desc)
 	start := time.Now()
-	m, err := auto.Load(acc, *model, auto.Options{MaxContext: *maxContext})
+	m, err := auto.Load(acc, *model, auto.Options{MaxContext: *maxContext, FP32: *fp32})
 	if err != nil {
 		return fmt.Errorf("loading %s: %w", *model, err)
 	}

@@ -6,6 +6,7 @@ package qwen3
 
 import (
 	"fmt"
+	"github.com/ahmedtd/ml/models/llm"
 	"math"
 	"slices"
 	"sync"
@@ -37,6 +38,10 @@ type Config struct {
 	// keys and values take Layers*KVHeads*HeadDim*8 bytes each on the
 	// accelerator: 288 KiB for Qwen3-4B.
 	MaxContext int
+	// FP32 runs prompts in float32 even on an accelerator with fast bf16
+	// matrix hardware, where Append otherwise rounds their products'
+	// operands to bf16 (see llm.PromptBF16).
+	FP32 bool
 }
 
 func (c Config) maxContext() int {
@@ -545,6 +550,7 @@ func (e *Model) Append(tokens []int) ([]float32, error) {
 	if e.pos+len(tokens) > e.Config.maxContext() {
 		return nil, fmt.Errorf("qwen3: %d more tokens would exceed the context of %d (with %d already)", len(tokens), e.Config.maxContext(), e.pos)
 	}
+	defer llm.PromptBF16(e.acc, len(tokens), e.Config.FP32)()
 	for len(tokens) > appendChunk {
 		if _, err := e.append(tokens[:appendChunk]); err != nil {
 			return nil, err

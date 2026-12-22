@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
 )
 
@@ -75,7 +76,7 @@ func TestTinyMatchesHF(t *testing.T) {
 	want := rows(t, ref, "logits")
 	for name, acc := range golden.Accelerators(t) {
 		t.Run(name, func(t *testing.T) {
-			m, err := Load(acc, tiny, Options{})
+			m, err := Load(acc, tiny, Options{FP32: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -119,7 +120,7 @@ func TestCacheMatchesRecomputing(t *testing.T) {
 	pieces = append(pieces, [2]int{270, 599}, [2]int{599, 600})
 	for name, acc := range golden.Accelerators(t) {
 		t.Run(name, func(t *testing.T) {
-			opts := Options{MaxContext: 610}
+			opts := Options{MaxContext: 610, FP32: true}
 			m, err := Load(acc, tiny, opts)
 			if err != nil {
 				t.Fatal(err)
@@ -189,7 +190,7 @@ func TestCacheMatchesRecomputing(t *testing.T) {
 // TestReplays checks that the context is run again only after going back
 // further than the sliding caches hold.
 func TestReplays(t *testing.T) {
-	m, err := Load(golden.Accelerators(t)["simd"], tiny, Options{})
+	m, err := Load(golden.Accelerators(t)["simd"], tiny, Options{FP32: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +221,7 @@ func TestReplays(t *testing.T) {
 
 func TestAppendErrors(t *testing.T) {
 	acc := golden.Accelerators(t)["simd"]
-	m, err := Load(acc, tiny, Options{})
+	m, err := Load(acc, tiny, Options{FP32: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +251,7 @@ func TestLayersMatchHF(t *testing.T) {
 	if acc == nil {
 		t.Skip("no GPU")
 	}
-	m, err := Load(acc, dir, Options{Layers: 6})
+	m, err := Load(acc, dir, Options{Layers: 6, FP32: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,18 +276,28 @@ func TestLayersMatchHF(t *testing.T) {
 // token, so that one disagreement doesn't change what follows, until the
 // end of the turn.  bf16 is only roughly what this package computes in
 // fp32, so the logits agree to about 2%, and the chosen tokens where
-// HF's choice is clear.
+// HF's choice is clear.  It runs in fp32, and with the prompts in bf16 (see
+// llm.PromptBF16), as HF's are.
 func TestChatMatchesHF(t *testing.T) {
 	dir, err := DefaultDir()
 	if err != nil {
 		t.Skip(err)
 	}
+	t.Run("fp32", func(t *testing.T) {
+		acc := golden.Accelerators(t)["wgpu"]
+		if acc == nil {
+			t.Skip("no GPU")
+		}
+		testChatMatchesHF(t, acc, dir, Options{FP32: true})
+	})
+	t.Run("bf16", func(t *testing.T) {
+		testChatMatchesHF(t, golden.BF16(t), dir, Options{})
+	})
+}
+
+func testChatMatchesHF(t *testing.T, acc toolbox.Accelerator, dir string, opts Options) {
 	ref := golden.OpenGolden(t, "gemma4_chat.safetensors")
-	acc := golden.Accelerators(t)["wgpu"]
-	if acc == nil {
-		t.Skip("no GPU")
-	}
-	m, err := Load(acc, dir, Options{})
+	m, err := Load(acc, dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,6 +315,7 @@ func TestChatMatchesHF(t *testing.T) {
 		want := rows(t, ref, fmt.Sprintf("logits%d", i))
 		m.Truncate(0)
 		next := prompt
+		var worst float64
 		for j, w := range want {
 			got, err := m.Append(next)
 			if err != nil {
@@ -311,6 +323,8 @@ func TestChatMatchesHF(t *testing.T) {
 			}
 			name := fmt.Sprintf("chat %d, step %d", i, j)
 			golden.CompareRow(t, name, got, w, 0.03)
+			maxErr, maxAbs := w.Errors(got)
+			worst = max(worst, maxErr/maxAbs)
 			// The sample of each row has its largest values.
 			sorted := slices.Sorted(slices.Values(w.V))
 			if margin := sorted[len(sorted)-1] - sorted[len(sorted)-2]; margin > 1 && argmax(got) != gen[j] {
@@ -321,5 +335,6 @@ func TestChatMatchesHF(t *testing.T) {
 			}
 			next = gen[j : j+1]
 		}
+		t.Logf("chat %d: %d prompt tokens, worst relative error %.1e", i, len(prompt), worst)
 	}
 }

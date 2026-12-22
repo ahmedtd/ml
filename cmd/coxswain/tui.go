@@ -36,6 +36,7 @@ type TUICommand struct {
 	maxContext int
 	graphics   string
 	accel      *string
+	fp32       bool
 }
 
 var _ subcommands.Command = (*TUICommand)(nil)
@@ -59,6 +60,7 @@ func (c *TUICommand) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&c.maxTokens, "max-tokens", 0, "the most tokens in a reply; 0 is as many as fit in the context")
 	f.IntVar(&c.maxContext, "context", 8192, "the most tokens in the chat, with -backend local")
 	c.accel = accel.Flag(f)
+	f.BoolVar(&c.fp32, "fp32", false, "with -backend local, run prompts in fp32 even if the GPU has fast bf16 hardware (slower)")
 	f.StringVar(&c.graphics, "graphics", "auto", `how to show images: "kitty", with the Kitty graphics protocol's Unicode placeholders; "off", as their names; or "auto", the first if the terminal looks like it has them`)
 }
 
@@ -115,7 +117,7 @@ func (c *TUICommand) do(ctx context.Context) error {
 		}
 		defer closeAcc()
 		log.Printf("running on %s", desc)
-		m, err := auto.Load(acc, c.model, auto.Options{MaxContext: c.maxContext})
+		m, err := auto.Load(acc, c.model, auto.Options{MaxContext: c.maxContext, FP32: c.fp32})
 		if err != nil {
 			return fmt.Errorf("while loading %s: %w", c.model, err)
 		}

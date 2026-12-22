@@ -35,7 +35,7 @@ func TestTinyMatchesTransformers(t *testing.T) {
 	ids, _ := golden.Ints(t, ref, "input_ids")
 	for name, acc := range golden.Accelerators(t) {
 		t.Run(name, func(t *testing.T) {
-			m, err := Load(acc, tinyPath, cfg, Options{})
+			m, err := Load(acc, tinyPath, cfg, Options{FP32: true})
 			if err != nil {
 				t.Fatal(err)
 			}

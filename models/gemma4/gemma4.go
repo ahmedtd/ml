@@ -43,6 +43,10 @@ type Options struct {
 	// token for the 12B model.  The sliding layers keep Window+256
 	// positions: 840 MiB for the 12B model.
 	MaxContext int
+	// FP32 runs prompts (and images) in float32 even on an accelerator with
+	// fast bf16 matrix hardware, where Append otherwise rounds their
+	// products' operands to bf16 (see llm.PromptBF16).
+	FP32 bool
 }
 
 // layer is one layer's weights.  The linear weights are F8_E4M3, or a GGUF
@@ -815,6 +819,7 @@ func (m *Model) AppendImages(tokens []int, images []llm.PreparedImage) ([]float3
 	}
 	// rewind may have moved back to replay tokens of the context.
 	tokens = slices.Concat(m.tokens[m.pos:], tokens)
+	defer llm.PromptBF16(m.acc, len(tokens), m.opts.FP32)()
 	m.tokens = m.tokens[:m.pos]
 	if err := m.clearAfter(m.pos); err != nil {
 		return nil, err

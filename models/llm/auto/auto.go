@@ -24,6 +24,9 @@ import (
 type Options struct {
 	// MaxContext is the most tokens of a chat, 8192 if 0.
 	MaxContext int
+	// FP32 runs prompts in float32 even on an accelerator with fast bf16
+	// matrix hardware (see llm.PromptBF16).
+	FP32 bool
 }
 
 // Model is a chat model on an accelerator.
@@ -104,6 +107,7 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 		if err != nil {
 			return nil, err
 		}
+		cfg.FP32 = opts.FP32
 		q, err := qwen3.Load(acc, dir, cfg)
 		if err != nil {
 			return nil, err
@@ -123,7 +127,7 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 		if err != nil {
 			return nil, err
 		}
-		q, err := qwen4.Load(acc, dir, cfg, qwen4.Options{MaxContext: opts.MaxContext})
+		q, err := qwen4.Load(acc, dir, cfg, qwen4.Options{MaxContext: opts.MaxContext, FP32: opts.FP32})
 		if err != nil {
 			return nil, err
 		}
@@ -138,7 +142,7 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 		if err != nil {
 			return nil, err
 		}
-		g, err := gemma4.Load(acc, dir, gemma4.Options{MaxContext: opts.MaxContext})
+		g, err := gemma4.Load(acc, dir, gemma4.Options{MaxContext: opts.MaxContext, FP32: opts.FP32})
 		if err != nil {
 			return nil, err
 		}
@@ -213,7 +217,7 @@ func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, err
 		opts.MaxContext = 8192
 	}
 
-	g, err := gemma4.LoadGGUF(acc, om.Weights, gemma4.Options{MaxContext: opts.MaxContext, Projector: om.Projector})
+	g, err := gemma4.LoadGGUF(acc, om.Weights, gemma4.Options{MaxContext: opts.MaxContext, Projector: om.Projector, FP32: opts.FP32})
 	if err != nil {
 		return nil, err
 	}

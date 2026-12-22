@@ -122,7 +122,7 @@ func TestGGUFLayersNearHF(t *testing.T) {
 	if acc == nil {
 		t.Skip("no GPU")
 	}
-	m, err := LoadGGUF(acc, path, Options{Layers: 6})
+	m, err := LoadGGUF(acc, path, Options{Layers: 6, FP32: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -138,6 +138,9 @@ func (acc *Accelerator) SetBF16(on bool) bool {
 	return acc.coop.matmul != nil
 }
 
+// BF16 reports whether SetBF16 is on.
+func (acc *Accelerator) BF16() bool { return acc.bf16 }
+
 // useCoop reports whether a product with the given number of output rows
 // should use the cooperative matrix kernels.
 func (acc *Accelerator) useCoop(rows int) bool {

@@ -137,7 +137,7 @@ func visionModel(t *testing.T) *Model {
 	if acc == nil {
 		t.Skip("no GPU")
 	}
-	m, err := Load(acc, dir, Options{Layers: 6})
+	m, err := Load(acc, dir, Options{Layers: 6, FP32: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestGGUFVision(t *testing.T) {
 	if acc == nil {
 		t.Skip("no GPU")
 	}
-	m, err := LoadGGUF(acc, om.Weights, Options{Layers: 1, Projector: om.Projector})
+	m, err := LoadGGUF(acc, om.Weights, Options{Layers: 1, Projector: om.Projector, FP32: true})
 	if err != nil {
 		t.Fatal(err)
 	}

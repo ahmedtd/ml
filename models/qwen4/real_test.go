@@ -1,7 +1,10 @@
 package qwen4
 
 import (
+	"fmt"
+	"github.com/ahmedtd/ml/models/llm"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -67,7 +70,7 @@ func TestRealMatchesTransformers(t *testing.T) {
 	ref := golden.OpenGolden(t, "qwen4_real.safetensors")
 	ids, _ := golden.Ints(t, ref, "input_ids")
 	acc := newGPU(t)
-	m, err := Load(acc, dir, Qwen4_35B_A3B, Options{})
+	m, err := Load(acc, dir, Qwen4_35B_A3B, Options{FP32: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +100,49 @@ func TestRealMatchesTransformers(t *testing.T) {
 		golden.CompareRow(t, "one at a time", got, want[end-1], 1e-4)
 	}
 	t.Logf("experts: %d uploads, %d hits", m.experts.Uploads, m.experts.Hits)
+}
+
+// TestRealBF16 is TestRealMatchesTransformers with the prompt in bf16 (see
+// llm.PromptBF16), on vkops.  The rounding's error grows through the layers,
+// from 0.2% after the first to 14% of the largest value after the last, in
+// jumps where (presumably) a token's choice of experts changes; the logits
+// of some tokens are off by 30% of the largest.  So this checks only that
+// the most likely tokens agree where transformers' choice is clear, and that
+// the logits are roughly right.
+func TestRealBF16(t *testing.T) {
+	if testing.Short() {
+		t.Skip("loads a 35B model")
+	}
+	dir := realDir(t)
+	ref := golden.OpenGolden(t, "qwen4_real.safetensors")
+	ids, _ := golden.Ints(t, ref, "input_ids")
+	if len(ids) < llm.PromptBF16Tokens {
+		t.Fatalf("the prompt is %d tokens, too few to run in bf16", len(ids))
+	}
+	m, err := Load(golden.BF16(t), dir, Qwen4_35B_A3B, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	logits, err := m.append(ids, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := golden.Read(t, ref, "logits").Rows()
+	var worst float64
+	for i, w := range want {
+		got := logits.V[i*logits.Shape[1] : (i+1)*logits.Shape[1]]
+		maxErr, maxAbs := w.Errors(got)
+		worst = max(worst, maxErr/maxAbs)
+		golden.CompareRow(t, fmt.Sprintf("token %d", i), got, w, 0.5)
+		// The sample of each row has its largest values.
+		top := slices.Sorted(slices.Values(w.V))
+		wantTop := w.Flat(argmaxF32(w.V))
+		if margin := top[len(top)-1] - top[len(top)-2]; margin > float32(2*maxErr) && argmaxF32(got) != wantTop {
+			t.Errorf("token %d: most likely next token %d, transformers' %d by a margin of %.2f", i, argmaxF32(got), wantTop, margin)
+		}
+	}
+	t.Logf("%d tokens: worst relative error %.1e", len(ids), worst)
 }
 
 // BenchmarkRealDecode times Qwen4-35B-A3B-FP8 decoding one token at a time,

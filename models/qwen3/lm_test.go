@@ -12,6 +12,7 @@ import (
 
 	"github.com/ahmedtd/ml/bpe"
 	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
 )
 
@@ -21,6 +22,8 @@ import (
 var tinyLM = func() Config {
 	c := tiny
 	c.Head = true
+	// The tests compare with float32 references, or check exact agreement.
+	c.FP32 = true
 	return c
 }()
 
@@ -199,9 +202,26 @@ func TestAppendErrors(t *testing.T) {
 
 // TestChatMatchesHF checks Qwen3-4B against HF transformers (fp32 on the
 // CPU), on the GPU: the prompts' tokens, and the logits of each step of
-// greedy generation, given HF's tokens so far.
+// greedy generation, given HF's tokens so far.  It runs in fp32, and with the
+// prompts in bf16 (see llm.PromptBF16), which changes the logits by about
+// 0.4%.
 func TestChatMatchesHF(t *testing.T) {
 	path := qwen3_4BDir(t)
+	t.Run("fp32", func(t *testing.T) {
+		acc, ok := golden.Accelerators(t)["wgpu"]
+		if !ok {
+			t.Skip("no GPU")
+		}
+		cfg := Qwen3_4B
+		cfg.FP32 = true
+		testChatMatchesHF(t, acc, path, cfg, 1e-4)
+	})
+	t.Run("bf16", func(t *testing.T) {
+		testChatMatchesHF(t, golden.BF16(t), path, Qwen3_4B, 1e-2)
+	})
+}
+
+func testChatMatchesHF(t *testing.T, acc toolbox.Accelerator, path string, cfg Config, rtol float64) {
 	ref := golden.OpenGolden(t, "qwen3_chat.safetensors")
 	data, err := os.ReadFile(filepath.Join(golden.Dir(), "qwen3_chat.json"))
 	if err != nil {
@@ -211,15 +231,11 @@ func TestChatMatchesHF(t *testing.T) {
 	if err := json.Unmarshal(data, &texts); err != nil {
 		t.Fatal(err)
 	}
-	acc, ok := golden.Accelerators(t)["wgpu"]
-	if !ok {
-		t.Skip("no GPU")
-	}
 	tok, err := bpe.NewQwenTokenizer()
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := Load(acc, path, Qwen3_4B)
+	m, err := Load(acc, path, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +258,7 @@ func TestChatMatchesHF(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			golden.CompareRow(t, fmt.Sprintf("case %d step %d", i, j), logits, w, 1e-4)
+			golden.CompareRow(t, fmt.Sprintf("case %d step %d", i, j), logits, w, rtol)
 			maxErr, maxAbs := w.Errors(logits)
 			worst = max(worst, maxErr/maxAbs)
 			// Greedy choices agree unless HF's top two are within the
@@ -256,7 +272,7 @@ func TestChatMatchesHF(t *testing.T) {
 			}
 			next = gen[j : j+1]
 		}
-		t.Logf("case %d: %d steps, worst relative error %.1e; reply %q", i, len(want), worst, text.Reply)
+		t.Logf("case %d: %d prompt tokens, %d steps, worst relative error %.1e; reply %q", i, len(tokens), len(want), worst, text.Reply)
 	}
 }
 

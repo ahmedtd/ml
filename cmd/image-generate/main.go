@@ -114,7 +114,7 @@ var (
 	guidance = flag.Float64("guidance", 0, "Flux's distilled guidance, FluxGuidance (default: 3.5)")
 	seed     = flag.Uint64("seed", 0, "noise seed (0: random)")
 	out      = flag.String("o", "image.jpg", "output image: JPEG, or PNG if it ends in .png")
-	fp32     = flag.Bool("fp32", false, "sample in fp32 even if the GPU has fast bf16 hardware (much slower)")
+	fp32     = flag.Bool("fp32", false, "sample (and enhance the prompt) in fp32 even if the GPU has fast bf16 hardware (much slower)")
 	quality  = flag.Int("quality", 95, "JPEG quality, 1 to 100")
 	enhance  = flag.Bool("enhance", false, "rewrite the prompt with Z-Image's prompt enhancer first")
 	enhancer = flag.String("enhancer", "google/gemma-4-12B-it", "the chat model for -enhance, as cmd/chat's -model")
@@ -251,7 +251,7 @@ func run(ctx context.Context) error {
 // which it frees before returning.
 func enhancePrompt(ctx context.Context, acc toolbox.Accelerator, prompt string) (string, error) {
 	start := time.Now()
-	lm, err := llmauto.Load(acc, *enhancer, llmauto.Options{MaxContext: 4096})
+	lm, err := llmauto.Load(acc, *enhancer, llmauto.Options{MaxContext: 4096, FP32: *fp32})
 	if err != nil {
 		return "", err
 	}
