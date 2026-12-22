@@ -16,7 +16,6 @@ const (
 	tileSize     = wgpuops.TileSize
 	denseBigRows = wgpuops.DenseBigRows
 	denseBigCols = wgpuops.DenseBigCols
-	coopTileSize = wgpuops.CoopTileSize
 )
 
 // Zero sets every element of t to 0.

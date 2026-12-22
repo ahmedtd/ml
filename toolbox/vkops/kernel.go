@@ -45,7 +45,7 @@ func spirvOptions(dev *device) spirv.Options {
 
 // compileAll compiles the WGSL kernels among srcs to SPIR-V, in parallel,
 // returning the SPIR-V of each (or its own SPIR-V).
-func compileAll(dev *device, srcs []wgpuops.Kernel) ([][]uint32, error) {
+func compileAll(dev *device, srcs []source) ([][]uint32, error) {
 	out := make([][]uint32, len(srcs))
 	errs := make([]error, len(srcs))
 	opts := naga.CompileOptions{SPIRV: spirvOptions(dev)}
@@ -81,7 +81,7 @@ func compileAll(dev *device, srcs []wgpuops.Kernel) ([][]uint32, error) {
 }
 
 // newKernel creates the pipeline for src, whose SPIR-V is code.
-func newKernel(dev *device, src wgpuops.Kernel, code []uint32) (_ *kernel, retErr error) {
+func newKernel(dev *device, src source, code []uint32) (_ *kernel, retErr error) {
 	d := dev.d
 	k := &kernel{label: src.Label, bindings: src.Bindings}
 	defer func() {

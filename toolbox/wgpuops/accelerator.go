@@ -60,8 +60,7 @@ type Accelerator struct {
 	gemvF8        *kernel
 	// The variants for block-quantized w, by format.
 	denseQ, djdxQ, embeddingQ, gemvQ quantKernels
-	// toBF16Q convert block-quantized tensors to BF16, into dequant, or
-	// the cooperative matrix kernels' operands.
+	// toBF16Q convert block-quantized tensors to BF16, into dequant.
 	toBF16Q quantKernels
 	dequant *buffer
 	// toF32Q convert block-quantized tensors to float32, into dequant32:
@@ -107,10 +106,6 @@ type Accelerator struct {
 	// denseBig are the variants of denseBigWGSL, by format of w.  Dense
 	// decodes block-quantized w to BF16 first, or else uses denseQ.
 	denseBig weightKernels
-
-	// coop are the bfloat16 kernels, used if bf16 is set.  See SetBF16.
-	coop coopKernels
-	bf16 bool
 
 	// scores and probs are Attention's working memory.
 	scores, probs *buffer
@@ -237,10 +232,6 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		Label:          "wgpuops",
 		RequiredLimits: acc.adapter.Limits(),
 	}
-	coop := coopSupported(acc.adapter)
-	if coop {
-		desc.RequiredFeatures = coopFeatures
-	}
 	acc.device, err = acc.adapter.RequestDevice(desc)
 	if err != nil {
 		return nil, fmt.Errorf("while requesting wgpu device: %w", err)
@@ -254,15 +245,11 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	// its grid.  65535 is WebGPU's default, which every adapter supports.
 	acc.limits.MaxComputeWorkgroupsPerDimension = min(acc.limits.MaxComputeWorkgroupsPerDimension, 65535)
 
-	specs, err := kernelSpecs()
-	if err != nil {
-		return nil, err
-	}
-	for _, s := range specs {
-		if s.Coop && !coop {
+	for _, s := range kernelSpecs() {
+		if s.set == nil {
 			continue
 		}
-		desc := &wgpu.ShaderModuleDescriptor{Label: s.Label, WGSL: s.WGSL, SPIRV: s.SPIRV}
+		desc := &wgpu.ShaderModuleDescriptor{Label: s.Label, WGSL: s.WGSL}
 		bindings := make([]gputypes.BufferBindingType, len(s.Bindings))
 		for i, b := range s.Bindings {
 			bindings[i] = b.bindingType()
@@ -272,11 +259,6 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 			return nil, err
 		}
 		s.set(acc, k)
-	}
-	if coop {
-		// The block-quantized formats' are the accelerator's, which it has
-		// whether or not it has cooperative matrices.
-		acc.coop.toBF16.quant = acc.toBF16Q
 	}
 
 	return acc, nil
@@ -289,7 +271,7 @@ func (acc *Accelerator) kernels() []*kernel {
 			ks = append(ks, k)
 		}
 	}
-	return append(append(ks, acc.coop.all()...),
+	return append(ks,
 		acc.djdw, acc.djdx, acc.colSumAccumulate, acc.colSumPartial,
 		acc.conv2d, acc.conv2dDjdw, acc.conv2dDjdx, acc.add, acc.addInto,
 		acc.relu, acc.reluBackprop, acc.crossEntropyGrad, acc.adam,
@@ -308,8 +290,7 @@ func (acc *Accelerator) kernels() []*kernel {
 
 // grown returns the buffers that grow as needed.  See grow.
 func (acc *Accelerator) grown() []**buffer {
-	o := &acc.coop.operands
-	return []**buffer{&o[0], &o[1], &o[2], &acc.scores, &acc.probs, &acc.dequant, &acc.dequant32}
+	return []**buffer{&acc.scores, &acc.probs, &acc.dequant, &acc.dequant32}
 }
 
 // AdapterInfo describes the adapter the Accelerator is running on.

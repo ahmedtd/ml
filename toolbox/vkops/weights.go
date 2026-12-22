@@ -6,11 +6,9 @@ package vkops
 
 import (
 	"fmt"
-	"math"
 	"unsafe"
 
 	"github.com/ahmedtd/ml/toolbox/array"
-	"github.com/ahmedtd/ml/toolbox/matmul"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
@@ -267,26 +265,6 @@ func (acc *Accelerator) dequantizedF32(w tensor.Tensor) (_ *buffer, ok bool, _ e
 	return dst, true, acc.run(k, elementwiseGrid(n), []*buffer{src, dst}, []uint32{uint32(n)}, false)
 }
 
-// coopMinRows is the fewest rows of output for which the cooperative matrix
-// kernels are used.  See wgpuops.
-const coopMinRows = 16
-
-// coopKernels are the cooperative matrix kernels, and those that convert
-// their operands.  They're nil if the device doesn't support them.
-type coopKernels struct {
-	dense, matmul, matmulTransB *kernel
-
-	// softmax is the softmax of float32s, rounded to bfloat16.
-	softmax *kernel
-
-	// toBF16 convert from each format but BF16.
-	toBF16 weightKernels
-
-	// operands hold the converted operands of the last product, or of the
-	// last attention (q, k and v), and grow as needed.
-	operands [3]*buffer
-}
-
 // grow returns *b, after replacing it if it's smaller than the given number
 // of words.
 func (acc *Accelerator) grow(b **buffer, label string, words int) (*buffer, error) {
@@ -311,92 +289,4 @@ func (acc *Accelerator) freeGrown(b **buffer) {
 	acc.evict((*b).id)
 	acc.release(*b)
 	*b = nil
-}
-
-// SetBF16 sets whether Dense, MatMul and Attention may round their operands
-// to bfloat16, as PyTorch's autocast does, where the device has cooperative
-// matrices (see DeviceInfo).  The sums, and results, are still float32.  It's
-// off at first.  See wgpuops.Accelerator.SetBF16.
-//
-// It reports whether the setting has any effect: if the device doesn't have
-// the hardware, everything stays float32.
-func (acc *Accelerator) SetBF16(on bool) bool {
-	acc.bf16 = on && acc.coop.matmul != nil
-	if !acc.bf16 {
-		for _, b := range acc.grown() {
-			acc.freeGrown(b)
-		}
-	}
-	return acc.coop.matmul != nil
-}
-
-// useCoop reports whether a product with the given number of output rows
-// should use the cooperative matrix kernels.
-func (acc *Accelerator) useCoop(rows int) bool {
-	return acc.bf16 && rows >= coopMinRows
-}
-
-// bf16Operand returns a buffer with t's elements in bfloat16: t's own, or
-// operand buffer i, after recording the conversion into it.
-func (acc *Accelerator) bf16Operand(i int, name string, t tensor.Tensor) (*buffer, error) {
-	if t.DType() == tensor.BF16 {
-		return acc.anyBuffer(name, t)
-	}
-	src, k, err := acc.weightBuffer(name, t, acc.coop.toBF16)
-	if err != nil {
-		return nil, err
-	}
-	size := tensor.Size(t.Shape())
-	words := f16Words(size)
-	dst, err := acc.grow(&acc.coop.operands[i], "bf16 operand", words)
-	if err != nil {
-		return nil, err
-	}
-	return dst, acc.run(k, elementwiseGrid(words), []*buffer{src, dst}, []uint32{uint32(words), uint32(size)}, false)
-}
-
-// bf16Operands is bf16Operand for both operands.
-func (acc *Accelerator) bf16Operands(aName string, a tensor.Tensor, bName string, b tensor.Tensor) ([]*buffer, error) {
-	ab, err := acc.bf16Operand(0, aName, a)
-	if err != nil {
-		return nil, err
-	}
-	bb, err := acc.bf16Operand(1, bName, b)
-	if err != nil {
-		return nil, err
-	}
-	return []*buffer{ab, bb}, nil
-}
-
-// denseCoop is Dense on the cooperative matrix kernels.
-func (acc *Accelerator) denseCoop(w, x tensor.Tensor, b, y *buffer, batchSize, inputSize, outputSize int) error {
-	if batchSize*outputSize == 0 {
-		return nil
-	}
-	bufs, err := acc.bf16Operands("x", x, "w", w)
-	if err != nil {
-		return err
-	}
-	return acc.runTiled(acc.coop.dense, batchSize*outputSize,
-		ceilDiv(outputSize, coopTileSize), ceilDiv(batchSize, coopTileSize), append(bufs, b, y),
-		uint32(batchSize), uint32(inputSize), uint32(outputSize))
-}
-
-// matMulCoop is MatMul on the cooperative matrix kernels.
-func (acc *Accelerator) matMulCoop(a, b tensor.Tensor, y *buffer, g matmul.Geometry) error {
-	k := acc.coop.matmul
-	if g.TransB {
-		k = acc.coop.matmulTransB
-	}
-	wgX, wgY := ceilDiv(g.N, coopTileSize), ceilDiv(g.M, coopTileSize)
-	if err := acc.checkTiles(k.label, wgX, wgY, g.Batch); err != nil {
-		return err
-	}
-	bufs, err := acc.bf16Operands("a", a, "b", b)
-	if err != nil {
-		return err
-	}
-	return acc.run(k, grid{uint32(wgX), uint32(wgY), uint32(g.Batch)}, append(bufs, y),
-		[]uint32{uint32(g.M), uint32(g.K), uint32(g.N), math.Float32bits(g.EffectiveScale()),
-			uint32(g.M * g.K), 0, uint32(g.K), uint32(g.M * g.N), 0}, false)
 }

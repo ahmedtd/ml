@@ -615,9 +615,6 @@ func (acc *Accelerator) MatMul(a, b, y tensor.Tensor, p matmul.Params) error {
 	if g.Batch*g.M*g.N == 0 {
 		return nil
 	}
-	if acc.useCoop(g.M) && !p.TransA && !p.Accumulate {
-		return acc.matMulCoop(a, b, bufs[2], g)
-	}
 	k, tile := acc.matmulKernel(g.M, g.N, g.Batch)
 	wgX, wgY := ceilDiv(g.N, tile), ceilDiv(g.M, tile)
 	if err := acc.checkTiles("matmul", wgX, wgY, g.Batch); err != nil {

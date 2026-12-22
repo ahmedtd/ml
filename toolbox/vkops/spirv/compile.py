@@ -11,9 +11,12 @@ import pathlib
 DIR = pathlib.Path(__file__).parent
 SOURCE = DIR / "coopmat.comp"
 
-# Keep in sync with coopmat.go.
+# Keep in sync with coopmat.go (coopSources and denseSPIRV).
 VARIANTS = {
     "dense": ["TRANSB", "BIAS"],
+    "dense-f16": ["TRANSB", "BIAS", "B_F16"],
+    "dense-f8": ["TRANSB", "BIAS", "B_F8"],
+    "dense-f8b128": ["TRANSB", "BIAS", "B_F8B128"],
     "matmul": [],
     "matmul-transb": ["TRANSB"],
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ahmedtd/ml/models/diffusion"
 	"github.com/ahmedtd/ml/models/internal/golden"
 	"github.com/ahmedtd/ml/models/internal/stream"
 	"github.com/ahmedtd/ml/toolbox/array"
@@ -86,7 +87,7 @@ func testDiT(t *testing.T, checkpoint, goldenFile string, bf16 bool, loras ...*L
 		t.Skip(err)
 	}
 	acc := gpu(t)
-	if bf16 && !acc.SetBF16(true) {
+	if bf16 && !diffusion.EnableBF16(acc) {
 		t.Skip("no bfloat16 hardware")
 	}
 

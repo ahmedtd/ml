@@ -125,7 +125,7 @@ type Generator interface {
 }
 
 // EnableBF16 turns on bf16 matrix multiplication on acc, if acc can (see
-// wgpuops.Accelerator.SetBF16), and says whether it did. Turn it off again
+// vkops.Accelerator.SetBF16), and says whether it did. Turn it off again
 // with DisableBF16.
 func EnableBF16(acc toolbox.Accelerator) bool {
 	b, ok := acc.(interface{ SetBF16(bool) bool })

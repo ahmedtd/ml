@@ -68,7 +68,6 @@ func BenchmarkDensePrefill(b *testing.B) {
 	for _, dtype := range []tensor.DType{tensor.F32, tensor.BF16, tensor.F16, tensor.F8E4M3, tensor.Q8_0, tensor.Q6_K, tensor.Q4_K} {
 		b.Run(dtype.String(), func(b *testing.B) {
 			acc := newTestAccelerator(b)
-			acc.SetBF16(false)
 			x, bias, y := upload(b, acc, array.MakeAF32(T, I)), upload(b, acc, array.MakeAF32(O)), upload(b, acc, array.MakeAF32(T, O))
 			var w tensor.Tensor
 			var err error

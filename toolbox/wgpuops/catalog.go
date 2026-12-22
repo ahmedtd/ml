@@ -1,9 +1,6 @@
 package wgpuops
 
 import (
-	"encoding/binary"
-	"fmt"
-
 	"github.com/ahmedtd/ml/toolbox/tensor"
 	"github.com/gogpu/gputypes"
 )
@@ -32,18 +29,13 @@ type Kernel struct {
 	// Label names the kernel, uniquely.
 	Label string
 
-	// WGSL is its source, or "" if it's in SPIR-V.
+	// WGSL is its source.
 	WGSL string
 
-	// SPIRV is its SPIR-V, for the cooperative matrix kernels, which WGSL
-	// can't express.  They need Vulkan's VK_KHR_cooperative_matrix with
-	// 16x16x16 bfloat16 matrices, bfloat16 and 16-bit storage, the Vulkan
-	// memory model, and full subgroups of 32 (NVIDIA's); see Coop.
-	SPIRV []uint32
-
-	// Coop is whether it's one of the cooperative matrix kernels, or one
-	// of the WGSL kernels that only they use.  Their labels start with
-	// "coop-" or end with "-bf16" ("f32-to-bf16", "softmax-bf16", ...).
+	// Coop is whether it's only for backends with cooperative matrices
+	// that multiply bfloat16s (vkops): the conversions of their operands
+	// ("f32-to-bf16", "f16-to-bf16", "f8-to-bf16"), and a softmax that rounds
+	// to bfloat16 ("softmax-bf16").  wgpuops doesn't use them.
 	Coop bool
 
 	// Bindings are the kind of each buffer binding, in order.
@@ -63,7 +55,6 @@ const (
 	ColSumAccumulateWorkgroupSize = colSumAccumulateWorkgroupSize
 	ColSumAccumulateMaxWorkgroups = colSumAccumulateMaxWorkgroups
 	RowKernelMaxWorkgroups        = rowKernelMaxWorkgroups
-	CoopTileSize                  = coopTileSize
 	DeltaRuleColumns              = deltaRuleColumns
 	MaxDeltaRuleDk                = maxDeltaRuleDk
 )
@@ -88,21 +79,19 @@ func QuantDTypes() []tensor.DType {
 	return ds
 }
 
-// Kernels returns every kernel's source, including the cooperative matrix
-// kernels'.
-func Kernels() ([]Kernel, error) {
-	specs, err := kernelSpecs()
-	if err != nil {
-		return nil, err
-	}
+// Kernels returns every kernel's source, including those only other
+// backends use (see Kernel.Coop).
+func Kernels() []Kernel {
+	specs := kernelSpecs()
 	out := make([]Kernel, len(specs))
 	for i, s := range specs {
 		out[i] = s.Kernel
 	}
-	return out, nil
+	return out
 }
 
-// kernelSpec is a kernel and where NewAccelerator puts it.
+// kernelSpec is a kernel and where NewAccelerator puts it; set is nil for
+// the Coop kernels, which it doesn't compile.
 type kernelSpec struct {
 	Kernel
 	set func(acc *Accelerator, k *kernel)
@@ -114,7 +103,7 @@ func field(f func(acc *Accelerator) **kernel) func(*Accelerator, *kernel) {
 }
 
 // kernelSpecs lists every kernel.
-func kernelSpecs() ([]kernelSpec, error) {
+func kernelSpecs() []kernelSpec {
 	ro, rw, uni := ReadOnly, ReadWrite, Uniform
 	var specs []kernelSpec
 	add := func(label, wgsl string, f func(acc *Accelerator) **kernel, bindings ...Binding) {
@@ -202,42 +191,17 @@ func kernelSpecs() ([]kernelSpec, error) {
 		})
 	}
 
-	// The cooperative matrix kernels, and the conversions to their operands.
-	for _, k := range []struct {
-		file     string
-		f        func(a *Accelerator) **kernel
-		bindings []Binding
-	}{
-		{"dense", func(a *Accelerator) **kernel { return &a.coop.dense }, []Binding{ro, ro, ro, rw, uni}},
-		{"matmul", func(a *Accelerator) **kernel { return &a.coop.matmul }, []Binding{ro, ro, rw, uni}},
-		{"matmul-transb", func(a *Accelerator) **kernel { return &a.coop.matmulTransB }, []Binding{ro, ro, rw, uni}},
-	} {
-		b, err := spirvFS.ReadFile("spirv/" + k.file + ".spv")
-		if err != nil {
-			return nil, err
-		}
-		if len(b)%4 != 0 {
-			return nil, fmt.Errorf("spirv/%s.spv isn't a whole number of words", k.file)
-		}
-		words := make([]uint32, len(b)/4)
-		for i := range words {
-			words[i] = binary.LittleEndian.Uint32(b[4*i:])
-		}
-		specs = append(specs, kernelSpec{Kernel{Label: "coop-" + k.file, SPIRV: words, Coop: true, Bindings: k.bindings}, field(k.f)})
-	}
+	// The conversions to bfloat16 that only cooperative matrix kernels use.
 	reads := []string{"j", "j + 1u"}
-	for _, k := range []struct {
-		label, wgsl string
-		f           func(a *Accelerator) **kernel
-	}{
-		{"f32-to-bf16", toBF16WGSL, func(a *Accelerator) **kernel { return &a.coop.toBF16.f32 }},
-		{"f16-to-bf16", w16Variant(toBF16WGSL, loadF16WGSL, reads...), func(a *Accelerator) **kernel { return &a.coop.toBF16.f16 }},
-		{"f8-to-bf16", w16Variant(toBF16WGSL, loadF8E4M3WGSL, reads...), func(a *Accelerator) **kernel { return &a.coop.toBF16.f8 }},
-		{"softmax-bf16", softmaxBF16WGSL, func(a *Accelerator) **kernel { return &a.coop.softmax }},
+	for _, k := range []struct{ label, wgsl string }{
+		{"f32-to-bf16", toBF16WGSL},
+		{"f16-to-bf16", w16Variant(toBF16WGSL, loadF16WGSL, reads...)},
+		{"f8-to-bf16", w16Variant(toBF16WGSL, loadF8E4M3WGSL, reads...)},
+		{"softmax-bf16", softmaxBF16WGSL},
 	} {
-		specs = append(specs, kernelSpec{Kernel{Label: k.label, WGSL: k.wgsl, Coop: true, Bindings: []Binding{ro, rw, uni}}, field(k.f)})
+		specs = append(specs, kernelSpec{Kernel{Label: k.label, WGSL: k.wgsl, Coop: true, Bindings: []Binding{ro, rw, uni}}, nil})
 	}
-	return specs, nil
+	return specs
 }
 
 // quantSetter returns a kernelSpec's set for the dtype variant in a field of

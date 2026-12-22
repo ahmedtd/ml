@@ -9,11 +9,17 @@
 //	y[i, j] = scale * sum_k a[i, k] * b[k, j] + bias[j]
 //
 // with a (M, K), y (M, N), and b stored as (N, K) if TRANSB and (K, N) if
-// not. a and b are bfloat16; bias, y and the sum are f32. Macros:
+// not. The products are of bfloat16s; bias, y and the sum are f32. Macros:
 //
 //	TRANSB  b is stored as (N, K)
 //	BIAS    there's a bias (and no scale or batches); otherwise there's a
 //	        scale, and the matrices are stacked in batches
+//	B_F16, B_F8, B_F8B128
+//	        b is float16, F8E4M3 or F8B128 (see tensor.F8B128), not bfloat16
+//
+// A b that isn't bfloat16 is converted as it's copied to shared memory:
+// rounded to nearest even, or exactly, for F8E4M3. That saves converting it
+// first, but each tile of y's rows converts it again; see coopmat.go.
 //
 // Each workgroup computes a 128x128 tile of y. It's 2x2 subgroups of 32
 // invocations, which each compute a 64x64 quarter, as 4x4 blocks of 16x16.
@@ -39,12 +45,18 @@ const uint TILE = S * BLOCKS * SUBS;
 
 layout(local_size_x = 128) in;
 
-// a and b are bfloat16, but are only copied here, as 16-byte vectors if
-// possible.
+// a and b are only copied here, a vector of VEC elements at a time if
+// possible: loadA and loadB read one element, as bfloat16 bits, and loadA8
+// and loadB8 VEC elements, packed into a uvec4 as the shared slabs hold them.
 layout(binding = 0) readonly buffer ABuf { uint16_t a[]; };
 layout(binding = 0) readonly buffer AVecBuf { uvec4 aVec[]; };
+#if defined(B_F8) || defined(B_F8B128)
+layout(binding = 1) readonly buffer BBuf { uint b[]; };
+layout(binding = 1) readonly buffer BVecBuf { uvec2 bVec[]; };
+#else
 layout(binding = 1) readonly buffer BBuf { uint16_t b[]; };
 layout(binding = 1) readonly buffer BVecBuf { uvec4 bVec[]; };
+#endif
 #ifdef BIAS
 layout(binding = 2) readonly buffer BiasBuf { float bias[]; };
 layout(binding = 3) writeonly buffer YBuf { float y[]; };
@@ -74,6 +86,77 @@ const int COLS = gl_CooperativeMatrixLayoutColumnMajor;
 // VEC is how many elements a vector holds.
 const uint VEC = 8;
 
+// bf16 rounds v to bfloat16, to nearest even, as wgpuops's WGSL bf16 does.
+uint bf16(float v) {
+    const uint u = floatBitsToUint(v);
+    // Rounding could carry a NaN's bits out of its exponent.
+    return (u & 0x7fffffffu) > 0x7f800000u ? 0x7fc0u : (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+}
+
+// pack2 packs two bfloat16s into a word, the first in the low half.
+uint pack2(float x, float y) { return bf16(x) | (bf16(y) << 16); }
+
+#if defined(B_F8) || defined(B_F8B128)
+// f8 converts an F8E4M3 to f32, as wgpuops's WGSL f8 does: shifted into
+// place, its exponent and mantissa are a half's whose exponent bias is 8
+// more, so it's that half times 2^8, exactly (subnormals too).
+float f8(uint x) {
+    const uint em = x & 0x7fu;
+    const uint h = ((x & 0x80u) << 8) | (em == 0x7fu ? 0x7e00u : em << 7);
+    return unpackHalf2x16(h).x * 256.0;
+}
+
+// f8Byte is byte i of b.
+uint f8Byte(uint i) { return (b[i >> 2] >> (8u * (i & 3u))) & 0xffu; }
+
+// f8x4 converts the 4 F8E4M3s in a word, scaled, into two words of bfloat16s.
+uvec2 f8x4(uint w, float scale) {
+    return uvec2(pack2(scale * f8(w & 0xffu), scale * f8((w >> 8) & 0xffu)),
+                 pack2(scale * f8((w >> 16) & 0xffu), scale * f8(w >> 24)));
+}
+
+// f8x4Exact is f8x4 without a scale, so without rounding.
+uvec2 f8x4Exact(uint w) {
+    const uint b0 = floatBitsToUint(f8(w & 0xffu)) >> 16, b1 = floatBitsToUint(f8((w >> 8) & 0xffu)) >> 16;
+    const uint b2 = floatBitsToUint(f8((w >> 16) & 0xffu)) >> 16, b3 = floatBitsToUint(f8(w >> 24)) >> 16;
+    return uvec2(b0 | (b1 << 16), b2 | (b3 << 16));
+}
+#endif
+
+uint loadA(uint at) { return uint(a[at]); }
+uvec4 loadA8(uint at) { return aVec[at / VEC]; }
+
+#if defined(B_F16)
+uint loadB(uint at) { return bf16(unpackHalf2x16(uint(b[at])).x); }
+uvec4 loadB8(uint at) {
+    const uvec4 v = bVec[at / VEC];
+    vec2 h0 = unpackHalf2x16(v.x), h1 = unpackHalf2x16(v.y), h2 = unpackHalf2x16(v.z), h3 = unpackHalf2x16(v.w);
+    return uvec4(pack2(h0.x, h0.y), pack2(h1.x, h1.y), pack2(h2.x, h2.y), pack2(h3.x, h3.y));
+}
+#elif defined(B_F8)
+// An F8E4M3 is exactly a bfloat16, so these don't round.
+uint loadB(uint at) { return floatBitsToUint(f8(f8Byte(at))) >> 16; }
+uvec4 loadB8(uint at) {
+    const uvec2 v = bVec[at / VEC];
+    return uvec4(f8x4Exact(v.x), f8x4Exact(v.y));
+}
+#elif defined(B_F8B128)
+// A block is 33 words: the scale, then 128 F8E4M3s. VEC divides 128, so an
+// aligned vector is in one block.
+uint loadB(uint at) {
+    const uint blk = at >> 7;
+    return bf16(uintBitsToFloat(b[33 * blk]) * f8(f8Byte(132 * blk + 4 + (at & 127u))));
+}
+uvec4 loadB8(uint at) {
+    const uint blk = at >> 7, w = 33 * blk + 1 + (at & 127u) / 4;
+    const float scale = uintBitsToFloat(b[33 * blk]);
+    return uvec4(f8x4(b[w], scale), f8x4(b[w + 1], scale));
+}
+#else
+uint loadB(uint at) { return uint(b[at]); }
+uvec4 loadB8(uint at) { return bVec[at / VEC]; }
+#endif
+
 // aSlab holds a[i0.., k..], (TILE, S), and bSlab b[k.., j0..], which is
 // (TILE, S) if TRANSB and (S, TILE) if not. They're 0 outside the matrices.
 shared uvec4 aSlab[TILE * S / VEC];
@@ -89,23 +172,24 @@ shared float stage[SUBS * SUBS * S * S];
 
 // COPY_SLAB copies a slab of (rows, cols) elements, in vectors, spread over
 // the workgroup. The slab starts at (row0, col0) of a matrix (mRows, mCols),
-// which is stored in buf from base, with the given stride.
+// which load and load8 (loadA or loadB, and loadA8 or loadB8) read from
+// base, with the given stride.
 //
 // The check for a slab that's inside the matrix, and aligned, is outside the
 // loop: checking each vector takes a fifth of the whole kernel's time.
-#define COPY_SLAB(slab, buf, bufVec, base, stride, row0, col0, rows, cols, mRows, mCols) { \
+#define COPY_SLAB(slab, load, load8, base, stride, row0, col0, rows, cols, mRows, mCols) { \
         const uint at0 = (base) + (row0) * (stride) + (col0); \
         const uint perRow = (cols) / VEC; \
         if ((row0) + (rows) <= (mRows) && (col0) + (cols) <= (mCols) && at0 % VEC == 0 && (stride) % VEC == 0) { \
             for (uint n = gl_LocalInvocationID.x; n < (rows) * perRow; n += gl_WorkGroupSize.x) { \
-                slab[n] = bufVec[at0 / VEC + n / perRow * ((stride) / VEC) + n % perRow]; \
+                slab[n] = load8(at0 + n / perRow * (stride) + n % perRow * VEC); \
             } \
         } else { \
             for (uint n = gl_LocalInvocationID.x; n < (rows) * perRow; n += gl_WorkGroupSize.x) { \
                 const uint row = n / perRow, col = n % perRow * VEC; \
                 uvec4 v = uvec4(0); \
                 for (uint x = 0; x < VEC && (row0) + row < (mRows) && (col0) + col + x < (mCols); x++) { \
-                    v[x / 2] |= uint(buf[at0 + row * (stride) + col + x]) << (16 * (x % 2)); \
+                    v[x / 2] |= load(at0 + row * (stride) + col + x) << (16 * (x % 2)); \
                 } \
                 slab[n] = v; \
             } \
@@ -150,11 +234,11 @@ void main() {
 
     for (uint k = 0; k < K; k += S) {
         barrier();
-        COPY_SLAB(aSlab, a, aVec, aBase, aStride, i0, k, TILE, S, M, K)
+        COPY_SLAB(aSlab, loadA, loadA8, aBase, aStride, i0, k, TILE, S, M, K)
 #ifdef TRANSB
-        COPY_SLAB(bSlab, b, bVec, bBase, K, j0, k, TILE, S, N, K)
+        COPY_SLAB(bSlab, loadB, loadB8, bBase, K, j0, k, TILE, S, N, K)
 #else
-        COPY_SLAB(bSlab, b, bVec, bBase, N, k, j0, S, TILE, K, N)
+        COPY_SLAB(bSlab, loadB, loadB8, bBase, N, k, j0, S, TILE, K, N)
 #endif
         barrier();
 

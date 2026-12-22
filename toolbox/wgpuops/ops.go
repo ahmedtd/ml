@@ -148,9 +148,6 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	if batchSize <= gemvMaxRows {
 		return acc.gemv(w, bufs[0], bufs[1], bufs[2], batchSize, inputSize, outputSize)
 	}
-	if acc.useCoop(batchSize) {
-		return acc.denseCoop(w, x, bufs[1], bufs[2], batchSize, inputSize, outputSize)
-	}
 	ks := acc.denseBig
 	ks.quant = acc.denseQ
 	wb, k, err := acc.weightBuffer("w", w, ks)

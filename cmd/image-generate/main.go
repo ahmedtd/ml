@@ -58,8 +58,9 @@
 // default. It runs on the GPU, and is freed before the image's models load.
 // The rewrite is seeded by -seed, and logged.
 //
-// On GPUs with tensor cores, sampling multiplies matrices in bf16, which is
-// many times faster; -fp32 turns that off. See wgpuops.Accelerator.SetBF16.
+// On an accelerator with fast bf16 hardware, sampling multiplies matrices in
+// bf16, which is many times faster; -fp32 turns that off. Only vkops has
+// that (see vkops.Accelerator.SetBF16), not wgpuops, which this runs on.
 //
 // The image is written as a JPEG, or as a PNG if -o ends in .png.
 //

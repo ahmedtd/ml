@@ -1,11 +1,10 @@
 // Package vkops implements tensor operations on the GPU with Vulkan
 // directly, without WebGPU.
 //
-// It runs the same kernels as wgpuops (see wgpuops.Kernels): WGSL compiled
-// to SPIR-V by gogpu/naga, and wgpuops's cooperative matrix kernels, SPIR-V
-// compiled from GLSL.  Talking to Vulkan itself lets it use what WebGPU
-// can't express, such as cooperative matrices of 8-bit floats
-// (VK_EXT_shader_float8), and avoids wgpu's bookkeeping: kernels' bindings
+// It runs the same WGSL kernels as wgpuops (see wgpuops.Kernels), compiled
+// to SPIR-V by gogpu/naga, and cooperative matrix kernels of its own, SPIR-V
+// compiled from GLSL (see coopmat.go), which WebGPU can't express.  Talking
+// to Vulkan itself also avoids wgpu's bookkeeping: kernels' bindings
 // are pushed (VK_KHR_push_descriptor) rather than kept in bind groups, and
 // params and uploads are written to host memory, rather than queued.  See
 // package vk for how it calls Vulkan, without cgo.
@@ -202,11 +201,19 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	acc.maxWorkgroups = int(min(limits.MaxComputeWorkGroupCount[0], limits.MaxComputeWorkGroupCount[1], limits.MaxComputeWorkGroupCount[2]))
 	acc.maxBinding = min(uint64(limits.MaxStorageBufferRange), dev.maxBufferSize)
 
-	srcs, err := wgpuops.Kernels()
-	if err != nil {
-		return nil, err
+	var srcs []source
+	for _, k := range wgpuops.Kernels() {
+		if !k.Coop || dev.coop {
+			srcs = append(srcs, source{Kernel: k})
+		}
 	}
-	srcs = slices.DeleteFunc(srcs, func(k wgpuops.Kernel) bool { return k.Coop && !dev.coop })
+	if dev.coop {
+		coop, err := coopSources()
+		if err != nil {
+			return nil, err
+		}
+		srcs = append(srcs, coop...)
+	}
 	code, err := compileAll(dev, srcs)
 	if err != nil {
 		return nil, err
@@ -306,7 +313,9 @@ func (acc *Accelerator) assignKernels() error {
 		}
 	}
 	if acc.dev.coop {
-		acc.coop.dense = get("coop-dense")
+		for f, name := range denseSPIRV {
+			acc.coop.dense[f] = get("coop-" + name)
+		}
 		acc.coop.matmul = get("coop-matmul")
 		acc.coop.matmulTransB = get("coop-matmul-transb")
 		acc.coop.softmax = get("softmax-bf16")
@@ -318,7 +327,7 @@ func (acc *Accelerator) assignKernels() error {
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("wgpuops.Kernels lacks %s", strings.Join(missing, ", "))
+		return fmt.Errorf("the kernels lack %s", strings.Join(missing, ", "))
 	}
 	return nil
 }

@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/vkops"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
@@ -151,7 +153,7 @@ func TestDiTMatchesComfyUI(t *testing.T) {
 	}
 	ref := golden.OpenGolden(t, "zimage_dit.safetensors")
 	x, txt := read(t, ref, "x"), read(t, ref, "txt")
-	acc, ok := golden.Accelerators(t)["wgpu"].(*wgpuops.Accelerator)
+	wgpu, ok := golden.Accelerators(t)["wgpu"].(*wgpuops.Accelerator)
 	if !ok {
 		t.Skip("no GPU")
 	}
@@ -161,10 +163,19 @@ func TestDiTMatchesComfyUI(t *testing.T) {
 		rtol float64
 	}{{"fp32", false, 1e-3}, {"bf16", true, 0.1}} {
 		t.Run(c.name, func(t *testing.T) {
-			if c.bf16 && !acc.SetBF16(true) {
-				t.Skip("no bf16 matrix hardware")
+			// Only vkops has bf16 matrix hardware.
+			var acc toolbox.Accelerator = wgpu
+			if c.bf16 {
+				v, err := vkops.NewAccelerator(nil)
+				if err != nil {
+					t.Skip(err)
+				}
+				defer v.Close()
+				if !v.SetBF16(true) {
+					t.Skip("no bf16 matrix hardware")
+				}
+				acc = v
 			}
-			defer acc.SetBF16(false)
 			d, err := LoadDiT(acc, path, Turbo)
 			if err != nil {
 				t.Fatal(err)

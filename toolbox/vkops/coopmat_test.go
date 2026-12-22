@@ -1,4 +1,4 @@
-package wgpuops
+package vkops
 
 import (
 	"crypto/sha256"
@@ -53,18 +53,6 @@ func randomArray(r *rand.Rand, shape ...int) *array.AF32 {
 	return a
 }
 
-func upload(t testing.TB, acc *Accelerator, a *array.AF32) tensor.Tensor {
-	t.Helper()
-	x, err := acc.Alloc(a.Shape...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := acc.Upload(x, a); err != nil {
-		t.Fatal(err)
-	}
-	return x
-}
-
 // checkClose compares got with want, whose elements are sums with absolute
 // values summing to mag: rounding both factors of each term to bfloat16
 // changes it by at most 2^-7 or so.
@@ -86,12 +74,26 @@ func checkClose(t *testing.T, got []float32, want, mag []float64) {
 // TestDenseBF16 checks the cooperative matrix dense kernels on sizes that
 // are and aren't multiples of their blocks and tiles.  The output tensor is
 // followed by nothing, so it also runs out-of-bounds tiles.
+//
+// It runs with the kernels converting w themselves, and with it converted
+// first.
 func TestDenseBF16(t *testing.T) {
+	t.Run("fused", testDenseBF16)
+	saved := denseFusedMaxRows
+	defer func() { denseFusedMaxRows = saved }()
+	denseFusedMaxRows = [len(denseFormats)]int{math.MaxInt}
+	t.Run("converted first", testDenseBF16)
+}
+
+func testDenseBF16(t *testing.T) {
 	acc := newBF16Accelerator(t)
 	r := rand.New(rand.NewPCG(1, 2))
-	for _, c := range [][3]int{{64, 16, 64}, {128, 48, 192}, {16, 1, 1}, {17, 15, 33}, {65, 17, 63}, {100, 100, 100}, {80, 64, 16}, {130, 31, 129}} {
+	for _, c := range [][3]int{{64, 16, 64}, {128, 48, 192}, {16, 1, 1}, {17, 15, 33}, {65, 17, 63}, {100, 100, 100}, {80, 64, 16}, {130, 31, 129}, {33, 128, 70}, {130, 256, 129}} {
 		B, I, O := c[0], c[1], c[2]
-		for _, dtype := range []tensor.DType{tensor.F32, tensor.F16, tensor.BF16, tensor.F8E4M3} {
+		for _, dtype := range []tensor.DType{tensor.F32, tensor.F16, tensor.BF16, tensor.F8E4M3, tensor.F8B128} {
+			if dtype == tensor.F8B128 && I%128 != 0 {
+				continue
+			}
 			t.Run(fmt.Sprintf("%dx%dx%d %v", B, I, O, dtype), func(t *testing.T) {
 				xa, ba, wa := randomArray(r, B, I), randomArray(r, O), randomArray(r, O, I)
 				var w tensor.Tensor
@@ -99,14 +101,29 @@ func TestDenseBF16(t *testing.T) {
 				switch dtype {
 				case tensor.F32:
 					w = upload(t, acc, wa)
-				case tensor.F8E4M3:
+				case tensor.F8E4M3, tensor.F8B128:
 					bits := make([]uint8, O*I)
 					for i := range bits {
 						bits[i] = uint8(r.UintN(2)<<7 | r.UintN(0x48)) // up to 4
 					}
-					array.F8E4M3ToF32(wa.V, bits)
-					if w, err = acc.Alloc8(O, I); err == nil {
-						err = acc.Upload8(w, bits)
+					if dtype == tensor.F8E4M3 {
+						array.F8E4M3ToF32(wa.V, bits)
+						if w, err = acc.Alloc8(O, I); err == nil {
+							err = acc.Upload8(w, bits)
+						}
+						break
+					}
+					// Scales for blocks of 2 rows, not powers of 2, so that
+					// the products round.
+					scales := make([]float32, (O+1)/2*I/128)
+					for i := range scales {
+						scales[i] = 0.3 + r.Float32()
+					}
+					packed := make([]byte, O*I/128*132)
+					array.PackF8B128(packed, bits, scales, O, I, 2)
+					array.DecodeF8B128(wa.V, packed)
+					if w, err = acc.AllocQuant(dtype, O, I); err == nil {
+						err = acc.UploadQuant(w, packed)
 					}
 				default:
 					bits := make([]uint16, O*I)
@@ -306,4 +323,42 @@ func benchmarkProduct(b *testing.B, acc *Accelerator, flop float64, f func() err
 		}
 	}
 	b.ReportMetric(flop*float64(b.N)/b.Elapsed().Seconds()/1e12, "TFLOPS")
+}
+
+// BenchmarkDenseFused times the cooperative matrix Dense, a Gemma 4 12B MLP's
+// shape, with w converted to bfloat16 by the kernel ("fused") and first,
+// for each of denseFormats but BF16.  It's where denseFusedMaxRows is from.
+func BenchmarkDenseFused(b *testing.B) {
+	const I, O = 3840, 15360
+	acc := newBF16Accelerator(b)
+	acc.SetBF16(true)
+	saved := denseFusedMaxRows
+	defer func() { denseFusedMaxRows = saved }()
+	for _, dtype := range denseFormats[1:] {
+		var w tensor.Tensor
+		var err error
+		switch dtype {
+		case tensor.F16:
+			w, err = acc.Alloc16(dtype, O, I)
+		case tensor.F8E4M3:
+			w, err = acc.Alloc8(O, I)
+		default:
+			w, err = acc.AllocQuant(dtype, O, I)
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, T := range []int{16, 256, 512, 1024, 2048, 4096} {
+			for _, fused := range []bool{true, false} {
+				b.Run(fmt.Sprintf("%v/T=%d/fused=%v", dtype, T, fused), func(b *testing.B) {
+					denseFusedMaxRows = [len(denseFormats)]int{math.MaxInt}
+					if fused {
+						denseFusedMaxRows = [len(denseFormats)]int{math.MaxInt, math.MaxInt, math.MaxInt, math.MaxInt}
+					}
+					x, bias, y := upload(b, acc, array.MakeAF32(T, I)), upload(b, acc, array.MakeAF32(O)), upload(b, acc, array.MakeAF32(T, O))
+					benchmarkProduct(b, acc, float64(2*T*I*O), func() error { return acc.Dense(w, x, bias, y) })
+				})
+			}
+		}
+	}
 }

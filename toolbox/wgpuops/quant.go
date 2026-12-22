@@ -269,8 +269,7 @@ type quantKernels map[tensor.DType]*kernel
 // BF16 tensor, after recording its decoding.  The tiled kernels that read w
 // would otherwise decode each element of w once per tile of x's rows, which
 // costs more than the products.  Rounding to bfloat16 loses far less than
-// the quantization did, and the cooperative matrix kernels round w so
-// anyway.  ok is false if the device can't hold w in BF16 in one buffer.
+// the quantization did.  ok is false if the device can't hold w in BF16 in one buffer.
 func (acc *Accelerator) dequantized(w tensor.Tensor) (_ *buffer, ok bool, _ error) {
 	n := tensor.Size(w.Shape())
 	words := f16Words(n)

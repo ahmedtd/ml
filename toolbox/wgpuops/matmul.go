@@ -197,3 +197,11 @@ func (acc *Accelerator) matmulKernel(M, N, batch int) (*kernel, int) {
 	}
 	return acc.matmul, denseBigRows
 }
+
+// checkTiles verifies that a grid fits the device's limits.
+func (acc *Accelerator) checkTiles(label string, x, y, z int) error {
+	if maxWG := int(acc.limits.MaxComputeWorkgroupsPerDimension); max(x, y, z) > maxWG {
+		return fmt.Errorf("%s dispatch of %dx%dx%d workgroups exceeds device limit of %d per dimension", label, x, y, z, maxWG)
+	}
+	return nil
+}
