@@ -5,7 +5,6 @@ import (
 
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/tensor"
-	"github.com/gogpu/gputypes"
 	"github.com/gogpu/wgpu"
 )
 
@@ -266,27 +265,6 @@ var quantLoads = map[tensor.DType]string{
 // quantKernels are a kernel's variants for each block-quantized format.
 type quantKernels map[tensor.DType]*kernel
 
-// newQuantKernels compiles a kernel's variants for each block-quantized
-// format, as w16Variant makes them from its source, which reads w at the
-// given index expressions.
-func (acc *Accelerator) newQuantKernels(label, src string, reads []string, bindings ...gputypes.BufferBindingType) (quantKernels, error) {
-	ks := quantKernels{}
-	for dtype, load := range quantLoads {
-		k, err := newKernel(acc.device, &wgpu.ShaderModuleDescriptor{
-			Label: label + "-" + dtype.String(),
-			WGSL:  w16Variant(src, load, reads...),
-		}, bindings...)
-		if err != nil {
-			for _, k := range ks {
-				k.release()
-			}
-			return nil, err
-		}
-		ks[dtype] = k
-	}
-	return ks, nil
-}
-
 // dequantized returns a buffer holding w, a block-quantized tensor, as a
 // BF16 tensor, after recording its decoding.  The tiled kernels that read w
 // would otherwise decode each element of w once per tile of x's rows, which
@@ -333,29 +311,6 @@ func (acc *Accelerator) dequantizedF32(w tensor.Tensor) (_ *buffer, ok bool, _ e
 		return nil, false, err
 	}
 	return dst, true, acc.run(k, elementwiseGrid(n), []*buffer{src, dst}, []uint32{uint32(n)}, false)
-}
-
-// newGemvQuantKernels compiles gemvQuantWGSL for each block-quantized format.
-func (acc *Accelerator) newGemvQuantKernels(bindings ...gputypes.BufferBindingType) (quantKernels, error) {
-	ks := quantKernels{}
-	for dtype := range quantLoads {
-		src := gemvQuantWGSL + gemvDecoders[dtype]
-		if _, ok := gemvDecoders32[dtype]; ok {
-			src = gemvQuant32WGSL(dtype, gemvQuant32Lanes, gemvQuant32Rows)
-		}
-		k, err := newKernel(acc.device, &wgpu.ShaderModuleDescriptor{
-			Label: "gemv-" + dtype.String(),
-			WGSL:  src,
-		}, bindings...)
-		if err != nil {
-			for _, k := range ks {
-				k.release()
-			}
-			return nil, err
-		}
-		ks[dtype] = k
-	}
-	return ks, nil
 }
 
 // AllocQuant allocates a zero-filled block-quantized tensor.

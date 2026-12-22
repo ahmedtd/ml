@@ -7,9 +7,31 @@ import (
 
 	"github.com/ahmedtd/ml/models/hfhub"
 	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/vkops"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
+
+// newGPU returns the GPU accelerator to run the real model on: wgpuops's, or
+// with $ML_GPU set to "vulkan", vkops's.  It skips the test if there's none.
+func newGPU(tb testing.TB) toolbox.Accelerator {
+	tb.Helper()
+	if os.Getenv("ML_GPU") == "vulkan" {
+		acc, err := vkops.NewAccelerator(nil)
+		if err != nil {
+			tb.Skip(err)
+		}
+		tb.Cleanup(acc.Close)
+		return acc
+	}
+	acc, err := wgpuops.NewAccelerator(nil)
+	if err != nil {
+		tb.Skip(err)
+	}
+	tb.Cleanup(acc.Close)
+	return acc
+}
 
 // realDir returns Qwen4-35B-A3B-FP8's directory, or skips the test.
 func realDir(t *testing.T) string {
@@ -44,11 +66,7 @@ func TestRealMatchesTransformers(t *testing.T) {
 	dir := realDir(t)
 	ref := golden.OpenGolden(t, "qwen4_real.safetensors")
 	ids, _ := golden.Ints(t, ref, "input_ids")
-	acc, err := wgpuops.NewAccelerator(nil)
-	if err != nil {
-		t.Skip(err)
-	}
-	defer acc.Close()
+	acc := newGPU(t)
 	m, err := Load(acc, dir, Qwen4_35B_A3B, Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -91,11 +109,7 @@ func BenchmarkRealDecode(b *testing.B) {
 			b.Skip(err)
 		}
 	}
-	acc, err := wgpuops.NewAccelerator(nil)
-	if err != nil {
-		b.Skip(err)
-	}
-	defer acc.Close()
+	acc := newGPU(b)
 	m, err := Load(acc, dir, Qwen4_35B_A3B, Options{})
 	if err != nil {
 		b.Fatal(err)

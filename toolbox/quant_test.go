@@ -154,16 +154,16 @@ func TestQuantizedWeights(t *testing.T) {
 						}
 						name := fmt.Sprintf("Dense(quantized w), batch %v", batch)
 						switch n := tensor.Size(batch); {
-						case accName == "wgpu" && n <= 4:
+						case accName != "simd" && n <= 4:
 							// The GPU's matrix-vector kernel for quantized
 							// w adds in another order.
 							checkNear(t, name, down(t, acc, yq), down(t, acc, yf), 1e-5)
-						case accName == "wgpu" && n > 16 && dtype == tensor.F8B128:
+						case accName != "simd" && n > 16 && dtype == tensor.F8B128:
 							// With more than a tile of rows, the GPU
 							// decodes w to float32 first, exactly, so
 							// only the order of the sums differs.
 							checkNear(t, name, down(t, acc, yq), down(t, acc, yf), 1e-6)
-						case accName == "wgpu" && n > 16:
+						case accName != "simd" && n > 16:
 							// With more than a tile of rows, the GPU
 							// rounds w to bfloat16.
 							checkNear(t, name, down(t, acc, yq), down(t, acc, yf), 1e-2)

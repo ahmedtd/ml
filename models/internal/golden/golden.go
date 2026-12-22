@@ -27,6 +27,7 @@ import (
 	"github.com/ahmedtd/ml/toolbox/autograd"
 	"github.com/ahmedtd/ml/toolbox/simdops"
 	"github.com/ahmedtd/ml/toolbox/tensor"
+	"github.com/ahmedtd/ml/toolbox/vkops"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
@@ -223,7 +224,9 @@ func Prompts(t testing.TB, f *array.SafeTensorsFile) []string {
 }
 
 // Accelerators returns the accelerators to test on: simdops, and wgpuops if
-// a GPU is available.
+// a GPU is available.  With $GOLDEN_VULKAN set, it adds vkops, as "vulkan",
+// if a Vulkan device is available.  (Not by default: each GPU accelerator
+// holds its own copy of a model's weights.)
 func Accelerators(t testing.TB) map[string]toolbox.Accelerator {
 	t.Helper()
 	accs := map[string]toolbox.Accelerator{"simd": simdops.Accelerator{}}
@@ -235,6 +238,17 @@ func Accelerators(t testing.TB) map[string]toolbox.Accelerator {
 	} else {
 		t.Cleanup(wacc.Close)
 		accs["wgpu"] = wacc
+	}
+	if os.Getenv("GOLDEN_VULKAN") != "" {
+		vacc, err := vkops.NewAccelerator(nil)
+		if errors.Is(err, vkops.ErrNoDevice) {
+			t.Logf("Skipping Vulkan accelerator: %v", err)
+		} else if err != nil {
+			t.Fatalf("vkops.NewAccelerator: %v", err)
+		} else {
+			t.Cleanup(vacc.Close)
+			accs["vulkan"] = vacc
+		}
 	}
 	return accs
 }

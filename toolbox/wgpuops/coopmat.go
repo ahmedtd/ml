@@ -2,7 +2,6 @@ package wgpuops
 
 import (
 	"embed"
-	"encoding/binary"
 	"fmt"
 	"math"
 
@@ -111,56 +110,6 @@ func coopSupported(adapter *wgpu.Adapter) bool {
 		}
 	}
 	return false
-}
-
-// newCoopKernels compiles the cooperative matrix kernels.
-func (acc *Accelerator) newCoopKernels() error {
-	ro := gputypes.BufferBindingTypeReadOnlyStorage
-	rw := gputypes.BufferBindingTypeStorage
-	uni := gputypes.BufferBindingTypeUniform
-	for _, k := range []struct {
-		dst      **kernel
-		file     string
-		bindings []gputypes.BufferBindingType
-	}{
-		{&acc.coop.dense, "dense", []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.coop.matmul, "matmul", []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.coop.matmulTransB, "matmul-transb", []gputypes.BufferBindingType{ro, ro, rw, uni}},
-	} {
-		b, err := spirvFS.ReadFile("spirv/" + k.file + ".spv")
-		if err != nil {
-			return err
-		}
-		words := make([]uint32, len(b)/4)
-		for i := range words {
-			words[i] = binary.LittleEndian.Uint32(b[4*i:])
-		}
-		label := "coop-" + k.file
-		*k.dst, err = newKernel(acc.device, &wgpu.ShaderModuleDescriptor{Label: label, SPIRV: words}, k.bindings...)
-		if err != nil {
-			return err
-		}
-	}
-	reads := []string{"j", "j + 1u"}
-	for _, k := range []struct {
-		dst         **kernel
-		label, wgsl string
-	}{
-		{&acc.coop.toBF16.f32, "f32-to-bf16", toBF16WGSL},
-		{&acc.coop.toBF16.f16, "f16-to-bf16", w16Variant(toBF16WGSL, loadF16WGSL, reads...)},
-		{&acc.coop.toBF16.f8, "f8-to-bf16", w16Variant(toBF16WGSL, loadF8E4M3WGSL, reads...)},
-		{&acc.coop.softmax, "softmax-bf16", softmaxBF16WGSL},
-	} {
-		var err error
-		*k.dst, err = newKernel(acc.device, &wgpu.ShaderModuleDescriptor{Label: k.label, WGSL: k.wgsl}, ro, rw, uni)
-		if err != nil {
-			return err
-		}
-	}
-	// The block-quantized formats' are the accelerator's, which it has
-	// whether or not it has cooperative matrices.
-	acc.coop.toBF16.quant = acc.toBF16Q
-	return nil
 }
 
 // bf16Operand returns a buffer with t's elements in bfloat16: t's own, or

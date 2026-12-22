@@ -254,94 +254,29 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	// its grid.  65535 is WebGPU's default, which every adapter supports.
 	acc.limits.MaxComputeWorkgroupsPerDimension = min(acc.limits.MaxComputeWorkgroupsPerDimension, 65535)
 
-	ro := gputypes.BufferBindingTypeReadOnlyStorage
-	rw := gputypes.BufferBindingTypeStorage
-	uni := gputypes.BufferBindingTypeUniform
-
-	for _, k := range []struct {
-		dst      **kernel
-		label    string
-		wgsl     string
-		bindings []gputypes.BufferBindingType
-	}{
-		{&acc.denseBig.f32, "dense-big", denseBigWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.denseBig.f16, "dense-big-f16", denseBigF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.denseBig.bf16, "dense-big-bf16", denseBigBF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.denseBig.f8, "dense-big-f8", denseBigF8WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.gemvF32, "gemv", gemvWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.gemvF16, "gemv-f16", gemvF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.gemvBF16, "gemv-bf16", gemvBF16WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.gemvF8, "gemv-f8", gemvF8WGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.djdxF16, "djdx-f16", djdxF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.embeddingF16, "embedding-f16", embeddingF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.djdxBF16, "djdx-bf16", djdxBF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.embeddingBF16, "embedding-bf16", embeddingBF16WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.djdxF8, "djdx-f8", djdxF8WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.embeddingF8, "embedding-f8", embeddingF8WGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.djdw, "djdw", djdwWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.djdx, "djdx", djdxWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.colSumAccumulate, "col-sum-accumulate", colSumAccumulateWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
-		{&acc.colSumPartial, "col-sum-partial", colSumPartialWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
-		{&acc.conv2d, "conv2d", conv2dWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.conv2dDjdw, "conv2d-djdw", conv2dDjdwWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.conv2dDjdx, "conv2d-djdx", conv2dDjdxWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.add, "add", addWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.addInto, "add-into", addIntoWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
-		{&acc.copy, "copy", copyWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
-		{&acc.relu, "relu", reluWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
-		{&acc.reluBackprop, "relu-backprop", reluBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.crossEntropyGrad, "cross-entropy-grad", crossEntropyGradWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.adam, "adam", adamWGSL, []gputypes.BufferBindingType{ro, rw, rw, rw, uni}},
-		{&acc.embedding, "embedding", embeddingWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.embeddingDjdw, "embedding-djdw", embeddingDjdwWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.addBroadcast, "add-broadcast", addBroadcastWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.mul, "mul", mulWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.mulAddInto, "mul-add-into", mulAddIntoWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.colSumProductPartial, "col-sum-product-partial", colSumProductPartialWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.activation, "activation", activationWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
-		{&acc.activationBackprop, "activation-backprop", activationBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.matmul, "matmul", matmulWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.matmulSmall, "matmul-small", matmulSmallWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.permute, "permute", permuteWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
-		{&acc.softmax, "softmax", softmaxWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
-		{&acc.softmaxBackprop, "softmax-backprop", softmaxBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.normalize, "normalize", normalizeWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
-		{&acc.normalizeMul, "normalize-mul", normalizeMulWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.normalizeBackprop, "normalize-backprop", normalizeBackpropWGSL, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.slice, "slice", sliceWGSL, []gputypes.BufferBindingType{ro, rw, uni}},
-		{&acc.rope, "rope", ropeWGSL, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.deltaRule, "delta-rule", deltaRuleWGSL(false), []gputypes.BufferBindingType{ro, ro, ro, ro, ro, rw, uni}},
-		{&acc.deltaRuleState, "delta-rule-state", deltaRuleWGSL(true), []gputypes.BufferBindingType{ro, ro, ro, ro, ro, rw, rw, uni}},
-	} {
-		*k.dst, err = newKernel(acc.device, &wgpu.ShaderModuleDescriptor{Label: k.label, WGSL: k.wgsl}, k.bindings...)
+	specs, err := kernelSpecs()
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range specs {
+		if s.Coop && !coop {
+			continue
+		}
+		desc := &wgpu.ShaderModuleDescriptor{Label: s.Label, WGSL: s.WGSL, SPIRV: s.SPIRV}
+		bindings := make([]gputypes.BufferBindingType, len(s.Bindings))
+		for i, b := range s.Bindings {
+			bindings[i] = b.bindingType()
+		}
+		k, err := newKernel(acc.device, desc, bindings...)
 		if err != nil {
 			return nil, err
 		}
-	}
-	for _, k := range []struct {
-		dst      *quantKernels
-		label    string
-		wgsl     string
-		reads    []string
-		bindings []gputypes.BufferBindingType
-	}{
-		{&acc.denseQ, "dense", denseWGSL, []string{denseWRead}, []gputypes.BufferBindingType{ro, ro, ro, rw, uni}},
-		{&acc.djdxQ, "djdx", djdxWGSL, []string{djdxWRead}, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.embeddingQ, "embedding", embeddingWGSL, []string{embeddingWRead}, []gputypes.BufferBindingType{ro, ro, rw, uni}},
-		{&acc.toBF16Q, "to-bf16", toBF16WGSL, []string{"j", "j + 1u"}, []gputypes.BufferBindingType{ro, rw, uni}},
-		{&acc.toF32Q, "to-f32", toF32WGSL, []string{"i"}, []gputypes.BufferBindingType{ro, rw, uni}},
-	} {
-		if *k.dst, err = acc.newQuantKernels(k.label, k.wgsl, k.reads, k.bindings...); err != nil {
-			return nil, err
-		}
-	}
-	if acc.gemvQ, err = acc.newGemvQuantKernels(ro, ro, ro, rw, uni); err != nil {
-		return nil, err
+		s.set(acc, k)
 	}
 	if coop {
-		if err := acc.newCoopKernels(); err != nil {
-			return nil, err
-		}
+		// The block-quantized formats' are the accelerator's, which it has
+		// whether or not it has cooperative matrices.
+		acc.coop.toBF16.quant = acc.toBF16Q
 	}
 
 	return acc, nil

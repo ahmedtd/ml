@@ -11,12 +11,14 @@ import (
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/simdops"
 	"github.com/ahmedtd/ml/toolbox/tensor"
+	"github.com/ahmedtd/ml/toolbox/vkops"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
 var (
 	_ Accelerator = simdops.Accelerator{}
 	_ Accelerator = (*wgpuops.Accelerator)(nil)
+	_ Accelerator = (*vkops.Accelerator)(nil)
 )
 
 // testAccelerators returns every Accelerator implementation that can run in
@@ -34,6 +36,15 @@ func testAccelerators(t *testing.T) map[string]Accelerator {
 	} else {
 		t.Cleanup(wacc.Close)
 		accs["wgpu"] = wacc
+	}
+	vacc, err := vkops.NewAccelerator(nil)
+	if errors.Is(err, vkops.ErrNoDevice) {
+		t.Logf("Skipping Vulkan accelerator: %v", err)
+	} else if err != nil {
+		t.Fatalf("vkops.NewAccelerator: %v", err)
+	} else {
+		t.Cleanup(vacc.Close)
+		accs["vulkan"] = vacc
 	}
 	return accs
 }

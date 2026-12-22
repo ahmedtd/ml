@@ -10,6 +10,7 @@ import (
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/simdops"
 	"github.com/ahmedtd/ml/toolbox/tensor"
+	"github.com/ahmedtd/ml/toolbox/vkops"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
@@ -28,6 +29,15 @@ func testAccelerators(t testing.TB) map[string]toolbox.Accelerator {
 	} else {
 		t.Cleanup(wacc.Close)
 		accs["wgpu"] = wacc
+	}
+	vacc, err := vkops.NewAccelerator(nil)
+	if errors.Is(err, vkops.ErrNoDevice) {
+		t.Logf("Skipping Vulkan accelerator: %v", err)
+	} else if err != nil {
+		t.Fatalf("vkops.NewAccelerator: %v", err)
+	} else {
+		t.Cleanup(vacc.Close)
+		accs["vulkan"] = vacc
 	}
 	return accs
 }
