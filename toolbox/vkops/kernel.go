@@ -1,9 +1,12 @@
 package vkops
 
 import (
+	"cmp"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"unsafe"
 
@@ -80,7 +83,43 @@ func compileAll(dev *device, srcs []source) ([][]uint32, error) {
 	return out, nil
 }
 
-// newKernel creates the pipeline for src, whose SPIR-V is code.
+// newKernels creates the pipelines for srcs, whose SPIR-V is code, in
+// parallel: creating a pipeline compiles its SPIR-V for the GPU, which can
+// take most of a second (the cooperative matrix kernels).  It returns the
+// kernels it created, by index in srcs, with nil for those it didn't, even
+// if there's an error.
+func newKernels(dev *device, srcs []source, code [][]uint32) ([]*kernel, error) {
+	// The SPIR-V kernels are the slowest to compile, so they start first,
+	// rather than finishing last.
+	order := make([]int, len(srcs))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return cmp.Compare(len(srcs[b].SPIRV), len(srcs[a].SPIRV))
+	})
+	ks := make([]*kernel, len(srcs))
+	errs := make([]error, len(srcs))
+	next := make(chan int, len(order))
+	for _, i := range order {
+		next <- i
+	}
+	close(next)
+	var wg sync.WaitGroup
+	for range min(runtime.GOMAXPROCS(0), len(srcs)) {
+		wg.Go(func() {
+			for i := range next {
+				ks[i], errs[i] = newKernel(dev, srcs[i], code[i])
+			}
+		})
+	}
+	wg.Wait()
+	return ks, errors.Join(errs...)
+}
+
+// newKernel creates the pipeline for src, whose SPIR-V is code.  Vulkan
+// lets it run on several goroutines at once: none of the objects it passes
+// to Vulkan are shared.
 func newKernel(dev *device, src source, code []uint32) (_ *kernel, retErr error) {
 	d := dev.d
 	k := &kernel{label: src.Label, bindings: src.Bindings}

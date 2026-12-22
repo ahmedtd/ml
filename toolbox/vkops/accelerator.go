@@ -218,12 +218,15 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 	if err != nil {
 		return nil, err
 	}
-	for i, src := range srcs {
-		k, err := newKernel(dev, src, code[i])
-		if err != nil {
-			return nil, err
+	ks, err := newKernels(dev, srcs, code)
+	for _, k := range ks {
+		if k != nil {
+			// Close releases them, if there was an error.
+			acc.kernels[k.label] = k
 		}
-		acc.kernels[src.Label] = k
+	}
+	if err != nil {
+		return nil, err
 	}
 	if err := acc.assignKernels(); err != nil {
 		return nil, err
