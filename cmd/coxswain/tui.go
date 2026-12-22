@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/ahmedtd/ml/cmd/internal/accel"
 	"image"
 	"log"
 	"math/rand/v2"
@@ -21,7 +22,6 @@ import (
 	"github.com/ahmedtd/ml/models/llm"
 	"github.com/ahmedtd/ml/models/llm/auto"
 	"github.com/ahmedtd/ml/models/llm/ollamachat"
-	"github.com/ahmedtd/ml/toolbox/wgpuops"
 	"github.com/google/subcommands"
 	"github.com/muesli/reflow/wordwrap"
 	"github.com/muesli/reflow/wrap"
@@ -35,6 +35,7 @@ type TUICommand struct {
 	maxTokens  int
 	maxContext int
 	graphics   string
+	accel      *string
 }
 
 var _ subcommands.Command = (*TUICommand)(nil)
@@ -57,6 +58,7 @@ func (c *TUICommand) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&c.think, "think", true, "let the model reason before it answers, if it can")
 	f.IntVar(&c.maxTokens, "max-tokens", 0, "the most tokens in a reply; 0 is as many as fit in the context")
 	f.IntVar(&c.maxContext, "context", 8192, "the most tokens in the chat, with -backend local")
+	c.accel = accel.Flag(f)
 	f.StringVar(&c.graphics, "graphics", "auto", `how to show images: "kitty", with the Kitty graphics protocol's Unicode placeholders; "off", as their names; or "auto", the first if the terminal looks like it has them`)
 }
 
@@ -107,11 +109,12 @@ func (c *TUICommand) do(ctx context.Context) error {
 		if c.model == "" {
 			c.model = "Qwen/Qwen3-4B"
 		}
-		acc, err := wgpuops.NewAccelerator(nil)
+		acc, closeAcc, desc, err := accel.Open(*c.accel, log.Printf)
 		if err != nil {
-			return fmt.Errorf("while creating accelerator: %w", err)
+			return err
 		}
-		defer acc.Close()
+		defer closeAcc()
+		log.Printf("running on %s", desc)
 		m, err := auto.Load(acc, c.model, auto.Options{MaxContext: c.maxContext})
 		if err != nil {
 			return fmt.Errorf("while loading %s: %w", c.model, err)

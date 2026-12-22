@@ -34,6 +34,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"github.com/ahmedtd/ml/cmd/internal/accel"
 	"log"
 	"math/rand/v2"
 	"os"
@@ -42,7 +43,6 @@ import (
 	"github.com/ahmedtd/ml/cmd/internal/chatcli"
 	"github.com/ahmedtd/ml/models/llm"
 	"github.com/ahmedtd/ml/models/llm/auto"
-	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
 var (
@@ -57,6 +57,7 @@ var (
 	maxTokens   = flag.Int("max-tokens", 4096, "the most tokens in a reply")
 	maxContext  = flag.Int("context", 8192, "the most tokens in the chat")
 	stats       = flag.Bool("stats", true, "print the speed after each reply")
+	accelerator = accel.Flag(nil)
 	images      []llm.Image
 )
 
@@ -80,11 +81,12 @@ func run() error {
 		return fmt.Errorf("-max-tokens and -context must be at least 1")
 	}
 
-	acc, err := wgpuops.NewAccelerator(nil)
+	acc, closeAcc, desc, err := accel.Open(*accelerator, log.Printf)
 	if err != nil {
 		return err
 	}
-	defer acc.Close()
+	defer closeAcc()
+	log.Printf("running on %s", desc)
 	start := time.Now()
 	m, err := auto.Load(acc, *model, auto.Options{MaxContext: *maxContext})
 	if err != nil {

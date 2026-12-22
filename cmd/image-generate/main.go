@@ -58,9 +58,10 @@
 // default. It runs on the GPU, and is freed before the image's models load.
 // The rewrite is seeded by -seed, and logged.
 //
-// On an accelerator with fast bf16 hardware, sampling multiplies matrices in
-// bf16, which is many times faster; -fp32 turns that off. Only vkops has
-// that (see vkops.Accelerator.SetBF16), not wgpuops, which this runs on.
+// -accelerator picks where it runs; by default, Vulkan if it works, then
+// WebGPU, then the CPU. On Vulkan, with a GPU that has tensor cores,
+// sampling multiplies matrices in bf16, which is many times faster; -fp32
+// turns that off. See vkops.Accelerator.SetBF16.
 //
 // The image is written as a JPEG, or as a PNG if -o ends in .png.
 //
@@ -73,6 +74,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/ahmedtd/ml/cmd/internal/accel"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -90,8 +92,8 @@ import (
 	"github.com/ahmedtd/ml/models/diffusion/auto"
 	llmauto "github.com/ahmedtd/ml/models/llm/auto"
 	"github.com/ahmedtd/ml/models/zimage"
+	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
-	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
 var (
@@ -117,6 +119,8 @@ var (
 	enhance  = flag.Bool("enhance", false, "rewrite the prompt with Z-Image's prompt enhancer first")
 	enhancer = flag.String("enhancer", "google/gemma-4-12B-it", "the chat model for -enhance, as cmd/chat's -model")
 	loras    []auto.LoRA
+
+	accelerator = accel.Flag(nil)
 )
 
 func main() {
@@ -161,11 +165,12 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	acc, err := wgpuops.NewAccelerator(nil)
+	acc, closeAcc, desc, err := accel.Open(*accelerator, log.Printf)
 	if err != nil {
 		return err
 	}
-	defer acc.Close()
+	defer closeAcc()
+	log.Printf("running on %s", desc)
 	m, err := auto.Load(acc, *model, auto.Options{
 		UncondSkip:  uncondSkip,
 		Arch:        *arch,
@@ -244,7 +249,7 @@ func run(ctx context.Context) error {
 
 // enhancePrompt rewrites prompt with Z-Image's prompt enhancer, on -enhancer,
 // which it frees before returning.
-func enhancePrompt(ctx context.Context, acc *wgpuops.Accelerator, prompt string) (string, error) {
+func enhancePrompt(ctx context.Context, acc toolbox.Accelerator, prompt string) (string, error) {
 	start := time.Now()
 	lm, err := llmauto.Load(acc, *enhancer, llmauto.Options{MaxContext: 4096})
 	if err != nil {

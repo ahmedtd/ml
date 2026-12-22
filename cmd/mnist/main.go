@@ -12,6 +12,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"github.com/ahmedtd/ml/cmd/internal/accel"
 	"log"
 	"math/rand"
 	"os"
@@ -21,8 +22,6 @@ import (
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
 	"github.com/ahmedtd/ml/toolbox/conv"
-	"github.com/ahmedtd/ml/toolbox/simdops"
-	"github.com/ahmedtd/ml/toolbox/wgpuops"
 	"github.com/chewxy/math32"
 	"github.com/google/subcommands"
 	"github.com/sbinet/npyio/npz"
@@ -46,7 +45,7 @@ type TrainCommand struct {
 	fromCheckpointFile string
 	outputWeightFile   string
 
-	accelerator string
+	accelerator *string
 	model       string
 
 	cpuProfileFile string
@@ -71,7 +70,7 @@ func (c *TrainCommand) SetFlags(f *flag.FlagSet) {
 	//f.StringVar(&c.fromCheckpointFile, "from-checkpoint", "", "Path to initial weights to load for training")
 	f.StringVar(&c.outputWeightFile, "output-weight-file", "mnist-out.safetensors", "Path to save trained weights (safetensors format)")
 
-	f.StringVar(&c.accelerator, "accelerator", "simd", "Where to run the heavy math: \"simd\" (CPU) or \"wgpu\" (GPU)")
+	c.accelerator = accel.Flag(f)
 
 	f.StringVar(&c.model, "model", "dense", "Network architecture: \"dense\" (fully-connected) or \"conv\" (convolutional)")
 
@@ -87,21 +86,12 @@ func (c *TrainCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...interf
 }
 
 func (c *TrainCommand) executeErr(ctx context.Context) error {
-	var acc toolbox.Accelerator
-	switch c.accelerator {
-	case "simd":
-		acc = simdops.Accelerator{}
-	case "wgpu":
-		wacc, err := wgpuops.NewAccelerator(nil)
-		if err != nil {
-			return fmt.Errorf("while initializing wgpu accelerator: %w", err)
-		}
-		defer wacc.Close()
-		log.Printf("Using GPU adapter %q", wacc.AdapterInfo().Name)
-		acc = wacc
-	default:
-		return fmt.Errorf("unknown accelerator %q; want \"simd\" or \"wgpu\"", c.accelerator)
+	acc, closeAcc, desc, err := accel.Open(*c.accelerator, log.Printf)
+	if err != nil {
+		return err
 	}
+	defer closeAcc()
+	log.Printf("Running on %s", desc)
 
 	xTrain, yTrain, xTest, yTest, err := loadMNIST(c.dataFile)
 	if err != nil {
