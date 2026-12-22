@@ -370,6 +370,14 @@ func (s *stream) defer_(release func()) {
 	if s.cur != nil {
 		value = s.cur.value
 	}
+	if s.cur == nil && value > s.completed {
+		// The submitted work may be done already: a model closed after its
+		// last results were read shouldn't hold its memory until there's
+		// more work.  (With a batch being recorded, the release waits for
+		// that batch anyway.  An error here is the device's, which the next
+		// command reports.)
+		_ = s.poll()
+	}
 	if value <= s.completed {
 		release()
 		return

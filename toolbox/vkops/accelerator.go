@@ -16,6 +16,7 @@
 package vkops
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -350,6 +351,11 @@ func (acc *Accelerator) DeviceInfo() DeviceInfo {
 // allocated, allowing for other programs' use.  ok is false if that's unknown
 // (the device lacks VK_EXT_memory_budget).
 func (acc *Accelerator) AvailableMemory() (bytes uint64, ok bool) {
+	// Memory that's freed once the GPU is done with it counts: wait for
+	// that.  (An error is the device's, which the next command reports.)
+	if len(acc.stream.garbage) > 0 {
+		_ = acc.stream.sync()
+	}
 	return acc.dev.availableMemory()
 }
 
@@ -406,7 +412,17 @@ func (acc *Accelerator) newBuffer(label string, n int) (*buffer, error) {
 	if err := acc.checkBindingSize(label, n); err != nil {
 		return nil, err
 	}
-	vb, err := acc.alloc.newVkBuffer(uint64(max(n, 4))*4, tensorUsage, memDevice)
+	size := uint64(max(n, 4)) * 4
+	vb, err := acc.alloc.newVkBuffer(size, tensorUsage, memDevice)
+	if errors.Is(err, errOutOfMemory) && (len(acc.stream.garbage) > 0 || acc.stream.cur != nil) {
+		// Buffers freed while the GPU may still use them are released once
+		// it's done with them, which may be about to happen: wait for it,
+		// and try again.
+		if err := acc.stream.sync(); err != nil {
+			return nil, err
+		}
+		vb, err = acc.alloc.newVkBuffer(size, tensorUsage, memDevice)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("while creating %s buffer: %w", label, err)
 	}

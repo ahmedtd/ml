@@ -15,12 +15,15 @@ import (
 // share a block get an allocation of their own.
 
 const (
-	// memBlockSize is the size of each block, in bytes.
-	memBlockSize = 256 << 20
-
-	// dedicatedMin is the size of the smallest buffer that gets its own
-	// allocation.
-	dedicatedMin = 32 << 20
+	// memBlockSize is the size of each block, in bytes, and dedicatedMin
+	// the size of the smallest buffer that gets an allocation of its own.
+	// Each allocation seems to cost the driver more than its size (about
+	// 1 MiB more, on NVIDIA's), so the fewer the better; but up to two
+	// blocks of a pool can be unused (see free).  On an RTX 5080, these hold Gemma 4 12B in 450 MiB
+	// less than 64 MiB blocks with dedicated allocations from 8 MiB do, and
+	// 180 MiB less than wgpu.
+	memBlockSize = 128 << 20
+	dedicatedMin = 64 << 20
 )
 
 // memKind is what a buffer's memory is for, which decides its memory type.
