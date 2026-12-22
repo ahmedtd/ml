@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// t5_tokens.json is written by python/gen_text_encoder_golden.py from the HF
+// t5_tokens.json is from the HF
 // T5TokenizerFast that ComfyUI uses. Its ids end with the end token.
 func TestT5TokenizerMatchesHF(t *testing.T) {
 	data, err := os.ReadFile("testdata/t5_tokens.json")

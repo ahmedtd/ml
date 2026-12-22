@@ -19,7 +19,7 @@ const (
 
 // HF's buckets for every key - query offset in a 256-token sequence.
 func TestRelativePositionBucketsMatchHF(t *testing.T) {
-	ref := golden.OpenGolden(t, goldenFile, "t5")
+	ref := golden.OpenGolden(t, goldenFile)
 	want, _ := golden.Ints(t, ref, "relative_buckets")
 	maxRel := (len(want) - 1) / 2
 	for i, w := range want {
@@ -32,7 +32,7 @@ func TestRelativePositionBucketsMatchHF(t *testing.T) {
 
 // The golden inputs are what our tokenizer produces for the golden prompts.
 func TestGoldenTokens(t *testing.T) {
-	ref := golden.OpenGolden(t, goldenFile, "t5")
+	ref := golden.OpenGolden(t, goldenFile)
 	tok, err := sentencepiece.NewT5Tokenizer()
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +50,7 @@ func TestGoldenTokens(t *testing.T) {
 // simdops is single-threaded and takes over a minute per block for the
 // golden batch, so the CPU runs only the first block, and not with -short.
 func TestMatchesReference(t *testing.T) {
-	weights, ref := golden.OpenInputs(t, checkpoint, goldenFile, "t5")
+	weights, ref := golden.OpenInputs(t, checkpoint, goldenFile)
 	tokens := golden.Tokens(t, ref)
 
 	for name, acc := range golden.Accelerators(t) {

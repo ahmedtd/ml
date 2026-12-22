@@ -12,8 +12,7 @@ import (
 	"github.com/ahmedtd/ml/toolbox/array"
 )
 
-// The references here are written by python/gen_gemma4_golden.py vision,
-// from testdata/shapes.png.
+// The references here are HF's, for testdata/shapes.png.
 
 const visionQuestion = "What shapes are in this picture, and what colors are they?"
 
@@ -54,11 +53,8 @@ func TestImageSize(t *testing.T) {
 // HF's image processor.  They can't match exactly: its resizing rounds
 // differently.
 func TestPrepareImageMatchesHF(t *testing.T) {
-	ref := golden.OpenGolden(t, "gemma4_vision.safetensors", "vision")
-	want, err := ref.ReadAF32("pixels")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ref := golden.OpenGolden(t, "gemma4_vision.safetensors")
+	want := pixels(t, ref)
 	positions, _ := golden.Ints(t, ref, "positions")
 	m := &Model{vision: &vision{cfg: testVision}}
 	p, err := m.PrepareImage(shapesImage(t))
@@ -91,7 +87,7 @@ func TestPrepareImageMatchesHF(t *testing.T) {
 }
 
 func TestRenderChatImages(t *testing.T) {
-	ref := golden.OpenGolden(t, "gemma4_vision.safetensors", "vision")
+	ref := golden.OpenGolden(t, "gemma4_vision.safetensors")
 	text, _ := golden.Ints(t, ref, "text")
 	want := make([]byte, len(text))
 	for i, b := range text {
@@ -109,22 +105,23 @@ func TestRenderChatImages(t *testing.T) {
 	}
 }
 
-// compareRows checks embeddings against a reference, to within rtol of its
-// largest magnitude.
-func compareRows(t *testing.T, name string, got, want *array.AF32, rtol float64) {
+// pixels reads HF's patches of the image, which are stored as bytes, 255
+// times their values.
+func pixels(t *testing.T, ref *array.SafeTensorsFile) *array.AF32 {
 	t.Helper()
-	if !slices.Equal(got.Shape, want.Shape) {
-		t.Fatalf("%s: shape %v, want %v", name, got.Shape, want.Shape)
+	info, ok := ref.Tensors["pixels"]
+	if !ok || info.DType != "U8" {
+		t.Fatal("golden tensor pixels is missing or not U8")
 	}
-	var maxErr, maxAbs float64
-	for i := range want.V {
-		maxErr = max(maxErr, math.Abs(float64(got.V[i]-want.V[i])))
-		maxAbs = max(maxAbs, math.Abs(float64(want.V[i])))
+	raw := make([]byte, info.NumElements())
+	if err := ref.ReadBytes("pixels", raw); err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("%s: max |err| %.3g, max |value| %.3g", name, maxErr, maxAbs)
-	if maxErr > rtol*maxAbs || math.IsNaN(maxErr) {
-		t.Errorf("%s: max |err| %.3g, max |value| %.3g", name, maxErr, maxAbs)
+	a := array.MakeAF32(info.Shape...)
+	for i, b := range raw {
+		a.V[i] = float32(b) / 255
 	}
+	return a
 }
 
 // visionModel loads the first 6 layers of google/gemma-4-12B-it.
@@ -155,22 +152,14 @@ func visionModel(t *testing.T) *Model {
 // image, given HF's patches, and checks the image's embeddings and the
 // logits against HF's.
 func TestVisionMatchesHF(t *testing.T) {
-	ref := golden.OpenGolden(t, "gemma4_vision.safetensors", "vision")
+	ref := golden.OpenGolden(t, "gemma4_vision.safetensors")
 	m := visionModel(t)
-	pixels, err := ref.ReadAF32("pixels")
-	if err != nil {
-		t.Fatal(err)
-	}
-	img := &Image{Rows: 14, Cols: 20, Patches: pixels}
+	img := &Image{Rows: 14, Cols: 20, Patches: pixels(t, ref)}
 	emb, err := m.embedImage(img)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantEmb, err := ref.ReadAF32("embeddings")
-	if err != nil {
-		t.Fatal(err)
-	}
-	compareRows(t, "embeddings", emb, wantEmb, 1e-4)
+	golden.CompareArray(t, ref, "embeddings", emb, 0, 1e-4)
 
 	tokens, _ := golden.Ints(t, ref, "tokens")
 	want := rows(t, ref, "logits")
@@ -180,7 +169,7 @@ func TestVisionMatchesHF(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, w := range want {
-		compareLogits(t, "logits", logits, w, 1e-4)
+		golden.CompareRow(t, "logits", logits, w, 1e-4)
 		if i+1 < len(want) {
 			if logits, err = m.Append(tokens[prompt+i : prompt+i+1]); err != nil {
 				t.Fatal(err)
@@ -199,7 +188,7 @@ func TestVisionMatchesHF(t *testing.T) {
 	if logits, err = m.Append(tokens[prompt-1 : prompt]); err != nil {
 		t.Fatal(err)
 	}
-	compareLogits(t, "logits in chunks", logits, want[0], 1e-4)
+	golden.CompareRow(t, "logits in chunks", logits, want[0], 1e-4)
 
 	if _, err := m.AppendImages(tokens[:3], []llm.PreparedImage{img}); err == nil {
 		t.Errorf("appended an image without its tokens")
@@ -210,7 +199,7 @@ func TestVisionMatchesHF(t *testing.T) {
 // HF's embeddings of the image: they're the same weights, differently
 // stored.
 func TestGGUFVision(t *testing.T) {
-	ref := golden.OpenGolden(t, "gemma4_vision.safetensors", "vision")
+	ref := golden.OpenGolden(t, "gemma4_vision.safetensors")
 	om, err := ollama.Find("gemma4:12b")
 	if err != nil || om.Projector == "" {
 		t.Skip("no gemma4:12b in Ollama's store")
@@ -227,17 +216,9 @@ func TestGGUFVision(t *testing.T) {
 	if cfg := m.Vision(); cfg == nil || *cfg != *testVision {
 		t.Fatalf("vision config %+v, want %+v", cfg, testVision)
 	}
-	pixels, err := ref.ReadAF32("pixels")
+	emb, err := m.embedImage(&Image{Rows: 14, Cols: 20, Patches: pixels(t, ref)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	emb, err := m.embedImage(&Image{Rows: 14, Cols: 20, Patches: pixels})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := ref.ReadAF32("embeddings")
-	if err != nil {
-		t.Fatal(err)
-	}
-	compareRows(t, "embeddings", emb, want, 1e-4)
+	golden.CompareArray(t, ref, "embeddings", emb, 0, 1e-4)
 }

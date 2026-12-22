@@ -10,7 +10,7 @@ import (
 	"github.com/ahmedtd/ml/bpe"
 )
 
-// prompt_tokens.json is written by python/gen_mossimage_golden.py tokens.
+// prompt_tokens.json is from the release's tokenizer, run by transformers.
 func TestTokensMatchTransformers(t *testing.T) {
 	tok, err := bpe.LoadQwenTokenizer(TokenizerPath(releaseDir(t)))
 	if err != nil {

@@ -14,11 +14,10 @@ import (
 )
 
 // TestEncodeMatchesComfyUI checks Encode against ComfyUI's own
-// CLIPTextEncodeFlux, run in fp32 on the CPU by
-// python/gen_text_encoder_golden.py flux. The cases cover prompt weights,
+// CLIPTextEncodeFlux, run in fp32 on the CPU. The cases cover prompt weights,
 // CLIP chunking, a T5 prompt longer than 256 tokens, and separate prompts.
 func TestEncodeMatchesComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_conditioning.safetensors", "flux")
+	ref := golden.OpenGolden(t, "flux_conditioning.safetensors")
 	dir := os.Getenv("ML_TEXT_ENCODERS_DIR")
 	if dir == "" {
 		t.Skip("ML_TEXT_ENCODERS_DIR not set")

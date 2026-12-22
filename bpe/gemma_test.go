@@ -37,7 +37,7 @@ func loadGemma(t testing.TB) *GemmaTokenizer {
 	return tok
 }
 
-// gemma_tokens.json is written by python/gen_gemma4_golden.py tokens.
+// gemma_tokens.json is from the HF tokenizer and chat template.
 func TestGemmaTokenizerMatchesHF(t *testing.T) {
 	tok := loadGemma(t)
 	data, err := os.ReadFile("testdata/gemma_tokens.json")

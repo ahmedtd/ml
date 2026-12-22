@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// clip_tokens.json is written by python/gen_text_encoder_golden.py from the HF
+// clip_tokens.json is from the HF
 // CLIPTokenizer that ComfyUI uses. Its ids include the start and end tokens.
 func TestCLIPTokenizerMatchesHF(t *testing.T) {
 	data, err := os.ReadFile("testdata/clip_tokens.json")

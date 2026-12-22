@@ -17,7 +17,7 @@ import (
 
 // tinyLM is the configuration of testdata/tiny_lm.safetensors, which has a
 // model with random weights, and greedy generation from it by HF
-// transformers. It's written by python/gen_qwen3_golden.py tiny.
+// transformers.
 var tinyLM = func() Config {
 	c := tiny
 	c.Head = true
@@ -42,17 +42,9 @@ func compareLogits(t *testing.T, name string, got, want []float32, rtol float64)
 }
 
 // rows splits a (steps, vocab) reference into steps.
-func rows(t *testing.T, f *array.SafeTensorsFile, name string) [][]float32 {
+func rows(t *testing.T, f *array.SafeTensorsFile, name string) []*golden.Tensor {
 	t.Helper()
-	a, err := f.ReadAF32(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out [][]float32
-	for i := range a.Shape[0] {
-		out = append(out, a.V[i*a.Shape[1]:(i+1)*a.Shape[1]])
-	}
-	return out
+	return golden.Read(t, f, name).Rows()
 }
 
 // TestTinyLMMatchesHF checks greedy generation, a token at a time after the
@@ -76,7 +68,7 @@ func TestTinyLMMatchesHF(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				compareLogits(t, fmt.Sprintf("step %d", i), logits, w, 1e-5)
+				golden.CompareRow(t, fmt.Sprintf("step %d", i), logits, w, 1e-5)
 				if got := argmax(logits); got != gen[i] {
 					t.Errorf("step %d: greedy token %d, HF %d", i, got, gen[i])
 				}
@@ -210,11 +202,7 @@ func TestAppendErrors(t *testing.T) {
 // greedy generation, given HF's tokens so far.
 func TestChatMatchesHF(t *testing.T) {
 	path := qwen3_4BDir(t)
-	refPath := filepath.Join(golden.Dir(), "qwen3_chat.safetensors")
-	if _, err := os.Stat(refPath); err != nil {
-		t.Skipf("%v; run python/gen_qwen3_golden.py chat", err)
-	}
-	ref := golden.Open(t, refPath)
+	ref := golden.OpenGolden(t, "qwen3_chat.safetensors")
 	data, err := os.ReadFile(filepath.Join(golden.Dir(), "qwen3_chat.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -254,16 +242,16 @@ func TestChatMatchesHF(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			compareLogits(t, fmt.Sprintf("case %d step %d", i, j), logits, w, 1e-4)
-			var maxErr, maxAbs float64
-			for k := range w {
-				maxErr = max(maxErr, math.Abs(float64(logits[k]-w[k])))
-				maxAbs = max(maxAbs, math.Abs(float64(w[k])))
-			}
+			golden.CompareRow(t, fmt.Sprintf("case %d step %d", i, j), logits, w, 1e-4)
+			maxErr, maxAbs := w.Errors(logits)
 			worst = max(worst, maxErr/maxAbs)
 			// Greedy choices agree unless HF's top two are within the
-			// error.
-			if got := argmax(logits); got != gen[j] && w[gen[j]]-w[got] > float32(2*maxErr) {
+			// error. The sample of each row has HF's top logits, so a
+			// choice outside it is wrong.
+			got := argmax(logits)
+			wantGot, ok := w.At(got)
+			wantGen, _ := w.At(gen[j])
+			if got != gen[j] && (!ok || wantGen-wantGot > float32(2*maxErr)) {
 				t.Errorf("case %d step %d: greedy token %d, HF %d", i, j, got, gen[j])
 			}
 			next = gen[j : j+1]

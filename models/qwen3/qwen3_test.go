@@ -10,8 +10,7 @@ import (
 )
 
 // tiny is the configuration of testdata/tiny.safetensors, which has a model
-// with random weights, and ComfyUI's outputs for it. It's written by
-// python/gen_zimage_golden.py tiny.
+// with random weights, and ComfyUI's outputs for it.
 var tiny = Config{VocabSize: 50, Width: 24, FF: 40, Heads: 6, KVHeads: 2, HeadDim: 8, Layers: 3, Theta: 1e6, Eps: 1e-6}
 
 func TestTinyMatchesComfyUI(t *testing.T) {
@@ -84,11 +83,7 @@ func qwen3_4BDir(t testing.TB) string {
 // use.
 func TestMatchesComfyUI(t *testing.T) {
 	path := qwen3_4BDir(t)
-	refPath := filepath.Join(golden.Dir(), "zimage_text.safetensors")
-	if _, err := os.Stat(refPath); err != nil {
-		t.Skipf("%v; run python/gen_zimage_golden.py text", err)
-	}
-	ref := golden.Open(t, refPath)
+	ref := golden.OpenGolden(t, "zimage_text.safetensors")
 	acc, ok := golden.Accelerators(t)["wgpu"]
 	if !ok {
 		t.Skip("no GPU")
@@ -99,7 +94,7 @@ func TestMatchesComfyUI(t *testing.T) {
 	}
 	defer e.Close()
 	for i := 0; ; i++ {
-		if _, ok := ref.Tensors[fmt.Sprintf("tokens.%d", i)]; !ok {
+		if !golden.Has(ref, fmt.Sprintf("tokens.%d", i)) {
 			if i == 0 {
 				t.Fatal("no cases")
 			}

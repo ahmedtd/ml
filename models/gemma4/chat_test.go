@@ -12,7 +12,7 @@ import (
 )
 
 // TestRenderChat checks RenderChat against HF's rendering of Gemma's chat
-// template, from python/gen_gemma4_golden.py tokens.
+// template.
 func TestRenderChat(t *testing.T) {
 	data, err := os.ReadFile("../../bpe/testdata/gemma_tokens.json")
 	if err != nil {

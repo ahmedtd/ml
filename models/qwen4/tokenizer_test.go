@@ -9,7 +9,7 @@ import (
 )
 
 // TestTokenizer checks Qwen4's tokenizer against HF tokenizers' encoding of
-// tokenizer-compat/tokenizer.json, from python/gen_qwen4_golden.py tokens.
+// tokenizer-compat/tokenizer.json.
 func TestTokenizer(t *testing.T) {
 	dir := realDir(t)
 	if _, err := os.Stat(filepath.Join(dir, "tokenizer-compat")); err != nil {

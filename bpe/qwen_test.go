@@ -9,7 +9,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// qwen_tokens.json is written by python/gen_zimage_golden.py from the HF
+// qwen_tokens.json is from the HF
 // tokenizer that ComfyUI uses.
 func TestQwenTokenizerMatchesHF(t *testing.T) {
 	data, err := os.ReadFile("testdata/qwen_tokens.json")

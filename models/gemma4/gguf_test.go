@@ -115,7 +115,7 @@ func TestGGUFTokenizer(t *testing.T) {
 // or misread tensor would make them far apart.
 func TestGGUFLayersNearHF(t *testing.T) {
 	path := ggufPath(t)
-	ref := golden.OpenGolden(t, "gemma4_layers.safetensors", "layers")
+	ref := golden.OpenGolden(t, "gemma4_layers.safetensors")
 	tokens, _ := golden.Ints(t, ref, "tokens")
 	want := rows(t, ref, "logits")
 	acc := golden.Accelerators(t)["wgpu"]
@@ -134,11 +134,14 @@ func TestGGUFLayersNearHF(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Over the reference's sample of the logits: its largest, and
+		// random others.
 		var dot, gg, ww float64
-		for j := range w {
-			dot += float64(got[j]) * float64(w[j])
-			gg += float64(got[j]) * float64(got[j])
-			ww += float64(w[j]) * float64(w[j])
+		for k, wk := range w.V {
+			g := got[w.Flat(k)]
+			dot += float64(g) * float64(wk)
+			gg += float64(g) * float64(g)
+			ww += float64(wk) * float64(wk)
 		}
 		cos := dot / math.Sqrt(gg*ww)
 		t.Logf("after %d tokens: cosine similarity %.5f", prompt+i, cos)

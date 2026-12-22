@@ -12,8 +12,7 @@ import (
 	"github.com/ahmedtd/ml/sentencepiece"
 )
 
-// comfy_prompts.json is written by python/gen_text_encoder_golden.py tokens,
-// by calling ComfyUI's own functions.
+// comfy_prompts.json is from ComfyUI's own functions.
 type goldenFile struct {
 	Weights []struct {
 		Text     string

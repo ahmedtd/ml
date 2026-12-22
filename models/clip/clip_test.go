@@ -13,15 +13,14 @@ import (
 	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
-// openInputs opens the checkpoint and the golden file written by
-// python/gen_text_encoder_golden.py clip, or skips the test.
+// openInputs opens the checkpoint and its golden file, or skips the test.
 func openInputs(t *testing.T) (weights, ref *array.SafeTensorsFile) {
-	return golden.OpenInputs(t, "clip_l.safetensors", "clip_l.safetensors", "clip")
+	return golden.OpenInputs(t, "clip_l.safetensors", "clip_l.safetensors")
 }
 
 // The golden inputs are what our tokenizer produces for the golden prompts.
 func TestGoldenTokens(t *testing.T) {
-	ref := golden.OpenGolden(t, "clip_l.safetensors", "clip")
+	ref := golden.OpenGolden(t, "clip_l.safetensors")
 	tok, err := bpe.NewCLIPTokenizer()
 	if err != nil {
 		t.Fatal(err)

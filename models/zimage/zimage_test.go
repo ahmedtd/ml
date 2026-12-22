@@ -15,8 +15,8 @@ import (
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
-// tinyPath has a model with random weights, and ComfyUI's outputs for it. It's
-// written by python/gen_zimage_golden.py tiny. tiny is its configuration.
+// tinyPath has a model with random weights, and ComfyUI's outputs for it.
+// tiny is its configuration.
 const tinyPath = "testdata/tiny.safetensors"
 
 var tiny = DiTConfig{
@@ -25,7 +25,7 @@ var tiny = DiTConfig{
 	AxesDim: [3]int{4, 4, 4}, Theta: 256, PadTokens: 8,
 }
 
-// prompt_tokens.json is written by python/gen_zimage_golden.py tokens.
+// prompt_tokens.json is from ComfyUI's tokenization for Z-Image.
 func TestPromptTokensMatchComfyUI(t *testing.T) {
 	data, err := os.ReadFile("testdata/prompt_tokens.json")
 	if err != nil {
@@ -65,7 +65,7 @@ func read(t *testing.T, f *array.SafeTensorsFile, name string) *array.AF32 {
 func compareTraces(t *testing.T, d *DiT, ref *array.SafeTensorsFile, rtol float64) map[string]bool {
 	seen := map[string]bool{}
 	d.Trace = func(name string, v *autograd.Value) error {
-		if _, ok := ref.Tensors["trace."+name]; !ok {
+		if !golden.Has(ref, "trace."+name) {
 			return nil
 		}
 		seen[name] = true
@@ -146,13 +146,10 @@ func TestDiTMatchesComfyUI(t *testing.T) {
 		t.Skip("ML_FLUX_DIR not set")
 	}
 	path := filepath.Join(dir, "diffusion_models/z_image_turbo_bf16.safetensors")
-	refPath := filepath.Join(golden.Dir(), "zimage_dit.safetensors")
-	for _, p := range []string{path, refPath} {
-		if _, err := os.Stat(p); err != nil {
-			t.Skipf("%v (the reference is from python/gen_zimage_golden.py dit)", err)
-		}
+	if _, err := os.Stat(path); err != nil {
+		t.Skip(err)
 	}
-	ref := golden.Open(t, refPath)
+	ref := golden.OpenGolden(t, "zimage_dit.safetensors")
 	x, txt := read(t, ref, "x"), read(t, ref, "txt")
 	acc, ok := golden.Accelerators(t)["wgpu"].(*wgpuops.Accelerator)
 	if !ok {

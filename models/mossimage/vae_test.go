@@ -14,7 +14,7 @@ import (
 )
 
 // tinyVAEPath has a FLUX.2 VAE with random weights, and the pipeline's
-// decoding of a latent. It's written by python/gen_mossimage_golden.py tiny.
+// decoding of a latent.
 const tinyVAEPath = "testdata/tiny_vae.safetensors"
 
 var tinyVAE = flux.VAEConfig{LatentChannels: 4, Channels: 8, ChannelMult: []int{1, 2}, ResBlocks: 1, Groups: 4, Scale: 1}
@@ -32,13 +32,13 @@ func checkDecode(t *testing.T, acc toolbox.Accelerator, path string, cfg flux.VA
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := read(t, ref, "decoded")
+	want := golden.Read(t, ref, "decoded")
 	if !slices.Equal(img.Shape, want.Shape) {
 		t.Fatalf("image is %v, want %v", img.Shape, want.Shape)
 	}
 	var maxErr float64
-	for i, x := range want.V {
-		maxErr = max(maxErr, math.Abs(float64(img.V[i]-min(max((x+1)/2, 0), 1))))
+	for k, x := range want.V {
+		maxErr = max(maxErr, math.Abs(float64(img.V[want.Flat(k)]-min(max((x+1)/2, 0), 1))))
 	}
 	t.Logf("max |err| %.2e", maxErr)
 	if maxErr > atol {
@@ -54,10 +54,10 @@ func TestTinyVAEMatchesPipeline(t *testing.T) {
 }
 
 // TestVAEMatchesPipeline checks the release's VAE against the pipeline's
-// decoding in fp32, from python/gen_mossimage_golden.py vae.
+// decoding in fp32.
 func TestVAEMatchesPipeline(t *testing.T) {
 	dir := filepath.Join(releaseDir(t), "vae")
-	ref := golden.OpenGolden(t, "mossimage_vae.safetensors", "vae (python/gen_mossimage_golden.py)")
+	ref := golden.OpenGolden(t, "mossimage_vae.safetensors")
 	acc, err := wgpuops.NewAccelerator(nil)
 	if err != nil {
 		t.Skip(err)

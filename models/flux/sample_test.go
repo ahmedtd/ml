@@ -11,7 +11,7 @@ import (
 	"github.com/ahmedtd/ml/toolbox/array"
 )
 
-// The cases of python/gen_flux_golden.py sampling.
+// The cases of flux_sampling.safetensors, from ComfyUI's sigmas.
 var sigmaCases = []struct {
 	width, height, steps int
 	node                 bool // whether ComfyUI's ModelSamplingFlux node is used
@@ -25,7 +25,7 @@ var sigmaCases = []struct {
 }
 
 func TestSigmasMatchComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_sampling.safetensors", "sampling (python/gen_flux_golden.py)")
+	ref := golden.OpenGolden(t, "flux_sampling.safetensors")
 	for i, c := range sigmaCases {
 		t.Run(fmt.Sprintf("%dx%d_%d_node%v", c.width, c.height, c.steps, c.node), func(t *testing.T) {
 			shift := DefaultMaxShift
@@ -50,10 +50,10 @@ func TestSigmasMatchComfyUI(t *testing.T) {
 	}
 }
 
-// TestSampleEulerMatchesComfyUI runs the Euler sampler with the stand-in
-// model of python/gen_flux_golden.py sampling, v = sin(x)*sigma + 0.1x.
+// TestSampleEulerMatchesComfyUI runs the Euler sampler with a stand-in
+// model, v = sin(x)*sigma + 0.1x, against ComfyUI's with the same.
 func TestSampleEulerMatchesComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_sampling.safetensors", "sampling (python/gen_flux_golden.py)")
+	ref := golden.OpenGolden(t, "flux_sampling.safetensors")
 	read := func(name string) *array.AF32 {
 		a, err := ref.ReadAF32(name)
 		if err != nil {
@@ -90,10 +90,11 @@ func TestSampleEulerMatchesComfyUI(t *testing.T) {
 }
 
 // TestSampleMatchesComfyUI runs 2 Euler steps of Flux-dev at 256x256 on the
-// GPU, and compares with ComfyUI's sampler and DiT in fp32 (python/
-// gen_flux_golden.py sample).
+// GPU, and compares with ComfyUI's sampler and DiT in fp32. The conditioning
+// is TestDiTMatchesComfyUI's.
 func TestSampleMatchesComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_sample.safetensors", "sample (python/gen_flux_golden.py)")
+	ref := golden.OpenGolden(t, "flux_sample.safetensors")
+	inputs := golden.OpenGolden(t, "flux_dit.safetensors")
 	dir := fluxDir(t)
 	acc := gpu(t)
 	d, err := LoadDiT(acc, filepath.Join(dir, "diffusion_models", "flux1-dev.safetensors"), Dev)
@@ -101,8 +102,8 @@ func TestSampleMatchesComfyUI(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	read := func(name string) *array.AF32 {
-		a, err := ref.ReadAF32(name)
+	read := func(f *array.SafeTensorsFile, name string) *array.AF32 {
+		a, err := f.ReadAF32(name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -113,7 +114,7 @@ func TestSampleMatchesComfyUI(t *testing.T) {
 	if want, _ := ref.ReadAF32("sigmas"); !slices.Equal(sigmas, want.V) {
 		t.Fatalf("sigmas %v, want %v", sigmas, want.V)
 	}
-	velocity := d.Velocity(read("context"), read("y"), 3.5)
+	velocity := d.Velocity(read(inputs, "context"), read(inputs, "y"), 3.5)
 	step := 0
 	model := func(x *array.AF32, sigma float32) (*array.AF32, error) {
 		v, err := velocity(x, sigma)
@@ -123,7 +124,7 @@ func TestSampleMatchesComfyUI(t *testing.T) {
 		step++
 		return v, err
 	}
-	out, err := SampleEuler(model, read("noise"), sigmas, FluxVAE, nil)
+	out, err := SampleEuler(model, read(ref, "noise"), sigmas, FluxVAE, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

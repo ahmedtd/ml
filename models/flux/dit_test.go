@@ -46,7 +46,7 @@ func batched(a *array.AF32) *array.AF32 {
 }
 
 func TestPackMatchesComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_dit.safetensors", "dit (python/gen_flux_golden.py)")
+	ref := golden.OpenGolden(t, "flux_dit.safetensors")
 	x, err := ref.ReadAF32("x")
 	if err != nil {
 		t.Fatal(err)
@@ -67,21 +67,20 @@ func TestPackMatchesComfyUI(t *testing.T) {
 }
 
 func TestRopeTablesMatchComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_dit.safetensors", "dit (python/gen_flux_golden.py)")
+	ref := golden.OpenGolden(t, "flux_dit.safetensors")
 	cos, sin := ropeTables(Dev, 256, 16, 16)
 	golden.CompareArray(t, ref, "pe_cos", cos, 1e-6, 0)
 	golden.CompareArray(t, ref, "pe_sin", sin, 1e-6, 0)
 }
 
 // TestDiTMatchesComfyUI runs Flux-dev on the GPU on a 256x256 image's
-// latent, and compares the activations with ComfyUI's, run in fp32 by
-// python/gen_flux_golden.py dit.
+// latent, and compares the activations with ComfyUI's, run in fp32.
 func TestDiTMatchesComfyUI(t *testing.T) {
 	testDiT(t, "flux1-dev.safetensors", "flux_dit.safetensors", false)
 }
 
 func testDiT(t *testing.T, checkpoint, goldenFile string, bf16 bool, loras ...*LoRA) {
-	ref := golden.OpenGolden(t, goldenFile, "dit (python/gen_flux_golden.py, with --checkpoint "+checkpoint+" --out "+goldenFile+")")
+	ref := golden.OpenGolden(t, goldenFile)
 	path := filepath.Join(fluxDir(t), "diffusion_models", checkpoint)
 	if _, err := os.Stat(path); err != nil {
 		t.Skip(err)

@@ -14,8 +14,7 @@ import (
 )
 
 // tinyPath has a model with random weights, and what transformers computes
-// with it. It's written by python/gen_mossimage_golden.py tiny. tiny is its
-// configuration.
+// with it. tiny is its configuration.
 const tinyPath = "testdata/tiny.safetensors"
 
 var tiny = Config{
@@ -107,10 +106,10 @@ func TestLoadConfig(t *testing.T) {
 }
 
 // TestMOSSImageEncoderMatchesTransformers checks MOSS-Image's text encoder
-// against transformers in fp32, from python/gen_mossimage_golden.py text.
+// against transformers in fp32.
 func TestMOSSImageEncoderMatchesTransformers(t *testing.T) {
 	dir := filepath.Join(releaseDir(t), "text_encoder")
-	ref := golden.OpenGolden(t, "mossimage_text.safetensors", "text (python/gen_mossimage_golden.py)")
+	ref := golden.OpenGolden(t, "mossimage_text.safetensors")
 	acc, err := wgpuops.NewAccelerator(nil)
 	if err != nil {
 		t.Skip(err)
@@ -123,7 +122,7 @@ func TestMOSSImageEncoderMatchesTransformers(t *testing.T) {
 	defer m.Close()
 	var seqs [][]int
 	for i := 0; ; i++ {
-		if _, ok := ref.Tensors[fmt.Sprintf("input_ids.%d", i)]; !ok {
+		if !golden.Has(ref, fmt.Sprintf("input_ids.%d", i)) {
 			break
 		}
 		ids, _ := golden.Ints(t, ref, fmt.Sprintf("input_ids.%d", i))

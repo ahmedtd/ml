@@ -12,7 +12,7 @@ import (
 )
 
 // TestRenderChat checks RenderChat against HF's rendering of Qwen3's chat
-// template, from python/gen_qwen3_golden.py template.
+// template.
 func TestRenderChat(t *testing.T) {
 	data, err := os.ReadFile("testdata/chat_template.json")
 	if err != nil {

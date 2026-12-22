@@ -12,7 +12,7 @@ import (
 )
 
 // testdata/tiny is a model with random weights, and greedy generation from
-// it by HF transformers.  It's written by python/gen_gemma4_golden.py tiny.
+// it by HF transformers.
 const tiny = "testdata/tiny"
 
 // compareLogits checks one step's logits against the reference, relative to
@@ -33,17 +33,9 @@ func compareLogits(t *testing.T, name string, got, want []float32, rtol float64)
 }
 
 // rows splits a (steps, vocab) reference into steps.
-func rows(t *testing.T, f *array.SafeTensorsFile, name string) [][]float32 {
+func rows(t *testing.T, f *array.SafeTensorsFile, name string) []*golden.Tensor {
 	t.Helper()
-	a, err := f.ReadAF32(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out [][]float32
-	for i := range a.Shape[0] {
-		out = append(out, a.V[i*a.Shape[1]:(i+1)*a.Shape[1]])
-	}
-	return out
+	return golden.Read(t, f, name).Rows()
 }
 
 func argmax(xs []float32) int {
@@ -94,7 +86,7 @@ func TestTinyMatchesHF(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				compareLogits(t, fmt.Sprintf("step %d", i), logits, w, 1e-5)
+				golden.CompareRow(t, fmt.Sprintf("step %d", i), logits, w, 1e-5)
 				if got := argmax(logits); got != gen[i] {
 					t.Errorf("step %d: greedy token %d, HF %d", i, got, gen[i])
 				}
@@ -245,14 +237,13 @@ func TestAppendErrors(t *testing.T) {
 
 // TestLayersMatchHF checks the first 6 layers of the real model (5 sliding,
 // 1 global), with the output layer, against HF's, after a prompt longer than
-// the window and the sliding caches, and then a token at a time.  The
-// reference is written by python/gen_gemma4_golden.py layers.
+// the window and the sliding caches, and then a token at a time.
 func TestLayersMatchHF(t *testing.T) {
 	dir, err := DefaultDir()
 	if err != nil {
 		t.Skip(err)
 	}
-	ref := golden.OpenGolden(t, "gemma4_layers.safetensors", "layers")
+	ref := golden.OpenGolden(t, "gemma4_layers.safetensors")
 	tokens, _ := golden.Ints(t, ref, "tokens")
 	want := rows(t, ref, "logits")
 	acc := golden.Accelerators(t)["wgpu"]
@@ -271,7 +262,7 @@ func TestLayersMatchHF(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		compareLogits(t, fmt.Sprintf("after %d tokens", prompt+i), got, w, 1e-4)
+		golden.CompareRow(t, fmt.Sprintf("after %d tokens", prompt+i), got, w, 1e-4)
 		if i+1 < len(want) {
 			next = tokens[prompt+i : prompt+i+1]
 		}
@@ -279,8 +270,8 @@ func TestLayersMatchHF(t *testing.T) {
 }
 
 // TestChatMatchesHF runs the whole model on chat prompts, and checks its
-// predictions against HF's, which runs in bf16 with the same rounded weights:
-// written by python/gen_gemma4_golden.py chat.  Each step is given HF's
+// predictions against HF's, which runs in bf16 with the same rounded weights.
+// Each step is given HF's
 // token, so that one disagreement doesn't change what follows, until the
 // end of the turn.  bf16 is only roughly what this package computes in
 // fp32, so the logits agree to about 2%, and the chosen tokens where
@@ -290,7 +281,7 @@ func TestChatMatchesHF(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	ref := golden.OpenGolden(t, "gemma4_chat.safetensors", "chat")
+	ref := golden.OpenGolden(t, "gemma4_chat.safetensors")
 	acc := golden.Accelerators(t)["wgpu"]
 	if acc == nil {
 		t.Skip("no GPU")
@@ -302,7 +293,7 @@ func TestChatMatchesHF(t *testing.T) {
 	defer m.Close()
 	const endOfTurn = 106
 	for i := 0; ; i++ {
-		if _, ok := ref.Tensors[fmt.Sprintf("prompt%d", i)]; !ok {
+		if !golden.Has(ref, fmt.Sprintf("prompt%d", i)) {
 			if i == 0 {
 				t.Fatal("no prompts")
 			}
@@ -319,8 +310,9 @@ func TestChatMatchesHF(t *testing.T) {
 				t.Fatal(err)
 			}
 			name := fmt.Sprintf("chat %d, step %d", i, j)
-			compareLogits(t, name, got, w, 0.03)
-			sorted := slices.Sorted(slices.Values(w))
+			golden.CompareRow(t, name, got, w, 0.03)
+			// The sample of each row has its largest values.
+			sorted := slices.Sorted(slices.Values(w.V))
 			if margin := sorted[len(sorted)-1] - sorted[len(sorted)-2]; margin > 1 && argmax(got) != gen[j] {
 				t.Errorf("%s: token %d, HF %d by a margin of %.2f", name, argmax(got), gen[j], margin)
 			}

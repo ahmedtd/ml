@@ -11,7 +11,7 @@ import (
 )
 
 // TestRenderChat checks RenderChat against Qwen4's encoder,
-// encoding_qwen4.py, from python/gen_qwen4_golden.py chat.
+// encoding_qwen4.py.
 func TestRenderChat(t *testing.T) {
 	data, err := os.ReadFile("testdata/chat.json")
 	if err != nil {

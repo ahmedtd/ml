@@ -11,8 +11,8 @@ import (
 )
 
 // tinyPath has a model with random weights, in the checkpoint's formats, and
-// what transformers computes with it. It's written by
-// python/gen_qwen4_golden.py tiny, with the configuration in its metadata.
+// what transformers computes with it, with the configuration in its
+// metadata.
 // QSA's choice matters for its last tokens, and its tokens include EOS,
 // which resets PLE's n-grams.
 const tinyPath = "testdata/tiny.safetensors"

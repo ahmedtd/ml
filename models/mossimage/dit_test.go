@@ -15,8 +15,7 @@ import (
 )
 
 // tinyPath has a transformer with random weights, and what the release's
-// pipeline computes with it. It's written by python/gen_mossimage_golden.py
-// tiny. tiny is its configuration.
+// pipeline computes with it. tiny is its configuration.
 const tinyPath = "testdata/tiny.safetensors"
 
 var tiny = DiTConfig{
@@ -38,7 +37,7 @@ func read(t *testing.T, f *array.SafeTensorsFile, name string) *array.AF32 {
 func compareTraces(t *testing.T, d *DiT, ref *array.SafeTensorsFile, rtol float64) map[string]bool {
 	seen := map[string]bool{}
 	d.Trace = func(name string, v *autograd.Value) error {
-		if _, ok := ref.Tensors["trace."+name]; !ok {
+		if !golden.Has(ref, "trace."+name) {
 			return nil
 		}
 		seen[name] = true
@@ -122,10 +121,10 @@ func releaseDir(t *testing.T) string {
 }
 
 // TestDiTMatchesPipeline checks the release's transformer against the
-// pipeline's in fp32, from python/gen_mossimage_golden.py dit.
+// pipeline's in fp32.
 func TestDiTMatchesPipeline(t *testing.T) {
 	dir := filepath.Join(releaseDir(t), "transformer")
-	ref := golden.OpenGolden(t, "mossimage_dit.safetensors", "dit (python/gen_mossimage_golden.py)")
+	ref := golden.OpenGolden(t, "mossimage_dit.safetensors")
 	acc, err := wgpuops.NewAccelerator(nil)
 	if err != nil {
 		t.Skip(err)

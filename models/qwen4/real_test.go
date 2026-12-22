@@ -34,17 +34,15 @@ func TestLoadConfig(t *testing.T) {
 }
 
 // TestRealMatchesTransformers checks Qwen4-35B-A3B-FP8 against transformers
-// in fp32, from python/gen_qwen4_golden.py real: each layer's output, the
-// final mixer's, and the logits of every token of the prompt; and then the
-// logits of its last tokens run one at a time. (Both track transformers in
-// float64 to about 1e-5; python/gen_qwen4_golden.py real --float64 writes
-// that.)
+// in fp32: each layer's output, the final mixer's, and the logits of every
+// token of the prompt; and then the logits of its last tokens run one at a
+// time. (Both track transformers in float64 to about 1e-5.)
 func TestRealMatchesTransformers(t *testing.T) {
 	if testing.Short() {
 		t.Skip("loads a 35B model")
 	}
 	dir := realDir(t)
-	ref := golden.OpenGolden(t, "qwen4_real.safetensors", "real (python/gen_qwen4_golden.py)")
+	ref := golden.OpenGolden(t, "qwen4_real.safetensors")
 	ids, _ := golden.Ints(t, ref, "input_ids")
 	acc, err := wgpuops.NewAccelerator(nil)
 	if err != nil {
@@ -71,18 +69,14 @@ func TestRealMatchesTransformers(t *testing.T) {
 	m.Trace = nil
 	golden.CompareArray(t, ref, "logits", logits, 0, 1e-4)
 
-	want, err := ref.ReadAF32("logits")
-	if err != nil {
-		t.Fatal(err)
-	}
-	V := Qwen4_35B_A3B.VocabSize
+	want := golden.Read(t, ref, "logits").Rows()
 	m.Truncate(len(ids) - 4)
 	for end := len(ids) - 3; end <= len(ids); end++ {
 		got, err := m.Append(ids[end-1 : end])
 		if err != nil {
 			t.Fatal(err)
 		}
-		compare(t, "one at a time", got, want.V[(end-1)*V:end*V], 1e-4)
+		golden.CompareRow(t, "one at a time", got, want[end-1], 1e-4)
 	}
 	t.Logf("experts: %d uploads, %d hits", m.experts.Uploads, m.experts.Hits)
 }

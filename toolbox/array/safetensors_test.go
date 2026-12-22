@@ -60,8 +60,9 @@ func TestBF16ToF32(t *testing.T) {
 }
 
 // TestReadReferenceFixture reads a file written by the Python safetensors
-// library (see python/gen_safetensors_testdata.py) and compares each 16-bit
-// tensor against torch's own conversion to float32.
+// library, with F16, BF16 and F32 tensors of special and random values, and
+// compares each 16-bit tensor against torch's own conversion to float32
+// (the expected_* tensors).
 // TestF32ToBF16 checks that every bfloat16 value converts back to itself, and
 // the rounding of values between them.
 func TestF32ToBF16(t *testing.T) {
