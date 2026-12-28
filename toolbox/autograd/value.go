@@ -37,6 +37,8 @@ const (
 	OpRope
 	OpAttention
 	OpGatedDeltaRule
+	OpConvTranspose2D
+	OpLSTM
 )
 
 // Value is a node in a computation graph.
@@ -74,7 +76,8 @@ type Value struct {
 	InitQ     []byte
 	InitQType tensor.DType
 
-	// Conv holds the stride and padding of an OpConv2D node.
+	// Conv holds the stride and padding of an OpConv2D or OpConvTranspose2D
+	// node.
 	Conv conv.Params
 
 	// Act is the function of an OpActivation node.
@@ -98,6 +101,9 @@ type Value struct {
 	// Axis is the axis of an OpSlice or OpConcat node, and Start is where an
 	// OpSlice node's block starts along it.
 	Axis, Start int
+
+	// Reverse makes an OpLSTM node run from the last step to the first.
+	Reverse bool
 
 	// Trainable marks a parameter: a concrete value that an optimizer should
 	// update using DJDY.  See Parameter.
@@ -330,6 +336,58 @@ func Conv2D(x, w, b *Value, p conv.Params) *Value {
 		Conv:  p,
 		Shape: g.OutputShape(),
 	}
+}
+
+// ConvTranspose2D is a transposed convolution plus bias, as in
+// torch.nn.ConvTranspose2d, usually to upsample by its stride: each input
+// pixel adds a copy of the kernel, times its value, into the output.  It's
+// the gradient of Conv2D with respect to its input, with the same w and p.
+//   - x (N, H, W, Cin)
+//   - w (Cin, kh, kw, Cout): PyTorch's (in, out, kh, kw) weights must be
+//     permuted to (in, kh, kw, out) first
+//   - b (Cout), or nil for no bias
+//
+// p's padding is removed from each side of the output.  outPadH and outPadW,
+// PyTorch's output_padding, are extra rows and columns at the output's end,
+// fewer than the stride.
+//
+// Result has shape (N, OH, OW, Cout), where OH = (H-1)*StrideH - 2*PadH + kh +
+// outPadH, and OW likewise.  It panics if the shapes and params are
+// inconsistent.
+func ConvTranspose2D(x, w, b *Value, p conv.Params, outPadH, outPadW int) *Value {
+	if len(x.Shape) != 4 || len(w.Shape) != 4 || x.Shape[3] != w.Shape[0] {
+		panic(fmt.Sprintf("ConvTranspose2D: x has shape %v and w %v, want (N, H, W, Cin) and (Cin, kh, kw, Cout)", x.Shape, w.Shape))
+	}
+	if outPadH < 0 || outPadW < 0 || outPadH >= p.StrideH || outPadW >= p.StrideW {
+		panic(fmt.Sprintf("ConvTranspose2D: output padding (%d, %d) must be at least 0 and less than the stride (%d, %d)", outPadH, outPadW, p.StrideH, p.StrideW))
+	}
+	shape := []int{
+		x.Shape[0],
+		(x.Shape[1]-1)*p.StrideH - 2*p.PadH + w.Shape[1] + outPadH,
+		(x.Shape[2]-1)*p.StrideW - 2*p.PadW + w.Shape[2] + outPadW,
+		w.Shape[3],
+	}
+	// The convolution that this is the gradient of takes shape to x.Shape.
+	g, err := conv.NewGeometry("the output", shape, "w", w.Shape, p)
+	if err != nil {
+		panic(fmt.Sprintf("ConvTranspose2D: %v", err))
+	}
+	if !slices.Equal(g.OutputShape(), x.Shape) {
+		panic(fmt.Sprintf("ConvTranspose2D: x has shape %v, but the output %v convolves to %v", x.Shape, shape, g.OutputShape()))
+	}
+	y := &Value{
+		Op:    OpConvTranspose2D,
+		X:     []*Value{w, x},
+		Conv:  p,
+		Shape: shape,
+	}
+	if b == nil {
+		return y
+	}
+	if !slices.Equal(b.Shape, []int{w.Shape[3]}) {
+		panic(fmt.Sprintf("ConvTranspose2D: bias has shape %v, want (%d)", b.Shape, w.Shape[3]))
+	}
+	return Add(y, b)
 }
 
 // Embedding constructs an OpEmbedding node that looks up a vector for each
@@ -1104,6 +1162,13 @@ func evaluate(acc toolbox.Accelerator, cur *Value) error {
 		w, x, b := cur.X[0], cur.X[1], cur.X[2]
 		err = acc.Conv2D(w.Y, x.Y, b.Y, cur.Y, cur.Conv)
 
+	case OpConvTranspose2D:
+		// The operation adds into its output.
+		w, x := cur.X[0], cur.X[1]
+		if err = acc.Zero(cur.Y); err == nil {
+			err = acc.Conv2DBackpropDjdx(x.Y, w.Y, cur.Y, cur.Conv)
+		}
+
 	case OpReshape:
 		err = acc.Copy(cur.Y, cur.X[0].Y)
 
@@ -1144,6 +1209,9 @@ func evaluate(acc toolbox.Accelerator, cur *Value) error {
 			s = cur.X[5].Y
 		}
 		err = acc.GatedDeltaRule(cur.X[0].Y, cur.X[1].Y, cur.X[2].Y, cur.X[3].Y, cur.X[4].Y, s, cur.Y)
+
+	case OpLSTM:
+		err = acc.LSTM(cur.X[0].Y, cur.X[1].Y, cur.Y, cur.Reverse)
 
 	case OpConcat:
 		start := 0
@@ -1250,6 +1318,18 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 				err = acc.Conv2DBackpropDjdx(cur.DJDY, w.Y, x.DJDY, cur.Conv)
 			}
 
+		case OpConvTranspose2D:
+			// y is linear in w and in x: it's the x gradient of a
+			// convolution from y's shape to x's, so the roles of the
+			// convolution's input and output gradient swap.
+			w, x := cur.X[0], cur.X[1]
+			if needsGrad[w] {
+				err = acc.Conv2DBackpropDjdw(cur.DJDY, x.Y, w.DJDY, cur.Conv)
+			}
+			if err == nil && needsGrad[x] {
+				err = convTransposeBackpropX(acc, cur)
+			}
+
 		case OpReshape:
 			if x := cur.X[0]; needsGrad[x] {
 				err = acc.AddInto(x.DJDY, cur.DJDY)
@@ -1311,6 +1391,9 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 
 		case OpGatedDeltaRule:
 			err = fmt.Errorf("GatedDeltaRule (value %d) has no gradient", cur.ID)
+
+		case OpLSTM:
+			err = fmt.Errorf("LSTM (value %d) has no gradient", cur.ID)
 
 		case OpConcat:
 			start := 0
@@ -1380,6 +1463,27 @@ func matMulBackprop(acc toolbox.Accelerator, cur *Value, needsGrad map[*Value]bo
 		return acc.MatMul(cur.DJDY, a.Y, b.DJDY, matmul.Params{TransA: true, TransB: p.TransA, Scale: s, Accumulate: true})
 	}
 	return nil
+}
+
+// convTransposeBackpropX adds the gradient of an OpConvTranspose2D node into
+// its input's DJDY: the convolution of its own gradient with w.  Conv2D
+// overwrites its output, so that goes through a temporary tensor.
+func convTransposeBackpropX(acc toolbox.Accelerator, cur *Value) error {
+	w, x := cur.X[0], cur.X[1]
+	zero, err := acc.Alloc(w.Shape[0])
+	if err != nil {
+		return err
+	}
+	defer acc.Free(zero)
+	g, err := acc.Alloc(x.Shape...)
+	if err != nil {
+		return err
+	}
+	defer acc.Free(g)
+	if err := acc.Conv2D(w.Y, cur.DJDY, zero, g, cur.Conv); err != nil {
+		return err
+	}
+	return acc.AddInto(x.DJDY, g)
 }
 
 // firstInput returns v's first input, or nil if it has none.

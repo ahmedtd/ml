@@ -9,7 +9,7 @@ import (
 // difference of F.
 func TestDFMatchesFiniteDifference(t *testing.T) {
 	const h = 1e-5
-	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue, SignedSqrt} {
+	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue, SignedSqrt, Sin} {
 		for x := -8.0; x <= 8.0; x += 0.125 {
 			if a == SignedSqrt && x == 0 {
 				continue // it jumps from -1e-3 to 1e-3 there
@@ -55,6 +55,8 @@ func TestKnownValues(t *testing.T) {
 		{SignedSqrt, -0.25, -0.5},
 		{SignedSqrt, 1e-9, 1e-3},
 		{SignedSqrt, 0, 0},
+		{Sin, 1, 0.8414709848078965},
+		{Sin, -2, -0.9092974268256817},
 	} {
 		if got := c.a.F(c.x); math.Abs(got-c.want) > 1e-9 {
 			t.Errorf("%v.F(%v) = %.15g, want %.15g", c.a, c.x, got, c.want)
@@ -63,12 +65,12 @@ func TestKnownValues(t *testing.T) {
 }
 
 func TestCheck(t *testing.T) {
-	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue, SignedSqrt} {
+	for _, a := range []Activation{GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue, SignedSqrt, Sin} {
 		if err := a.Check(); err != nil {
 			t.Errorf("%v.Check() = %v", a, err)
 		}
 	}
-	for _, a := range []Activation{0, SignedSqrt + 1, -1} {
+	for _, a := range []Activation{0, Sin + 1, -1} {
 		if err := a.Check(); err == nil {
 			t.Errorf("%v.Check() succeeded", a)
 		}

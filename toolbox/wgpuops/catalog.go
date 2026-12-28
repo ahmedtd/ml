@@ -157,6 +157,7 @@ func kernelSpecs() []kernelSpec {
 	add("rope", ropeWGSL, func(a *Accelerator) **kernel { return &a.rope }, ro, ro, ro, rw, uni)
 	add("delta-rule", deltaRuleWGSL(false), func(a *Accelerator) **kernel { return &a.deltaRule }, ro, ro, ro, ro, ro, rw, uni)
 	add("delta-rule-state", deltaRuleWGSL(true), func(a *Accelerator) **kernel { return &a.deltaRuleState }, ro, ro, ro, ro, ro, rw, rw, uni)
+	add("lstm", lstmWGSL, func(a *Accelerator) **kernel { return &a.lstm }, ro, ro, rw, uni)
 
 	// The block-quantized variants, of the kernels that read w at the given
 	// index expressions.

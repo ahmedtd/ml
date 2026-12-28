@@ -318,6 +318,30 @@ func CheckDeltaRule(q, k, v, g, beta, s, y []int) (t, hk, hv, dk, dv int, err er
 	return t, hk, hv, dk, dv, nil
 }
 
+// MaxLSTMHidden is the largest hidden size that Accelerator.LSTM supports.
+const MaxLSTMHidden = 1024
+
+// CheckLSTM validates the shapes of an LSTM's recurrence (see
+// toolbox.Accelerator.LSTM): z (Batch..., T, 4H), w (4H, H) and y (Batch...,
+// T, H).  It returns the number of sequences, T and H.
+func CheckLSTM(z, w, y []int) (n, t, h int, err error) {
+	if len(w) != 2 || w[0] != 4*w[1] {
+		return 0, 0, 0, fmt.Errorf("w has shape %v, want (4H, H)", w)
+	}
+	h = w[1]
+	if h > MaxLSTMHidden {
+		return 0, 0, 0, fmt.Errorf("the hidden size is %d, more than %d", h, MaxLSTMHidden)
+	}
+	r := len(z)
+	if r < 2 || z[r-1] != 4*h {
+		return 0, 0, 0, fmt.Errorf("z has shape %v, want (batch..., T, %d)", z, 4*h)
+	}
+	if want := append(slices.Clone(z[:r-1]), h); !slices.Equal(y, want) {
+		return 0, 0, 0, fmt.Errorf("y has shape %v, want %v", y, want)
+	}
+	return Size(z[:r-2]), z[r-2], h, nil
+}
+
 // RopeShapes validates the shapes of a rotary embedding: x (Batch..., T, H,
 // D) with D even, an output y of the same shape, and cos and sin tables
 // (T, D/2).  It returns T, H, and D/2.

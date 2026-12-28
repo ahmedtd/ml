@@ -116,6 +116,7 @@ type Accelerator struct {
 	rope                 *kernel
 	deltaRule            *kernel
 	deltaRuleState       *kernel
+	lstm                 *kernel
 
 	// denseBig are the variants of wgpuops's dense-big kernel, by format
 	// of w.  Dense decodes block-quantized w to BF16 first, or else uses
@@ -297,6 +298,7 @@ func (acc *Accelerator) assignKernels() error {
 		{&acc.rope, "rope"},
 		{&acc.deltaRule, "delta-rule"},
 		{&acc.deltaRuleState, "delta-rule-state"},
+		{&acc.lstm, "lstm"},
 	} {
 		*f.dst = get(f.label)
 	}

@@ -512,3 +512,24 @@ func (acc *Accelerator) GatedDeltaRule(q, k, v, g, beta, s, y tensor.Tensor) err
 	params := []uint32{uint32(T), uint32(Hk), uint32(Hv), uint32(Dk), uint32(Dv)}
 	return acc.run(kern, grid{uint32(ceilDiv(Dv, wgpuops.DeltaRuleColumns)), uint32(Hv), 1}, bufs, params, false)
 }
+
+// LSTM computes an LSTM layer's recurrence.  See toolbox.Accelerator.
+func (acc *Accelerator) LSTM(z, w, y tensor.Tensor, reverse bool) error {
+	bufs, err := acc.buffers([]string{"z", "w", "y"}, z, w, y)
+	if err != nil {
+		return err
+	}
+	n, T, H, err := tensor.CheckLSTM(z.Shape(), w.Shape(), y.Shape())
+	if err != nil {
+		return err
+	}
+	if n == 0 || T == 0 || H == 0 {
+		return nil
+	}
+	params := []uint32{uint32(n), uint32(T), uint32(H), 0}
+	if reverse {
+		params[3] = 1
+	}
+	// One workgroup per sequence, up to a limit: each takes every nth.
+	return acc.run(acc.lstm, grid{uint32(min(n, wgpuops.RowKernelMaxWorkgroups)), 1, 1}, bufs, params, false)
+}

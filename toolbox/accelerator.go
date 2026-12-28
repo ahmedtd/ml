@@ -216,6 +216,27 @@ type Accelerator interface {
 	//   - s: (Hv, Dk, Dv), or nil
 	GatedDeltaRule(q, k, v, g, beta, s, y Tensor) error
 
+	// LSTM computes the recurrence of a one-directional LSTM layer over each
+	// of a batch of sequences of T steps, given z, its inputs' part of the
+	// gates, which is a Dense of the inputs (see autograd.LSTM).  With h and
+	// c starting at zero, and the four H-wide parts of a gate vector being
+	// i, f, g and o, as in PyTorch, for each step t in order:
+	//
+	//	(i, f, g, o) = z[t] + h * transpose(w)
+	//	c = σ(f) c + σ(i) tanh(g)
+	//	h = σ(o) tanh(c)
+	//	y[t] = h
+	//
+	// With reverse, the steps go from T-1 down to 0 instead, as in the
+	// second direction of a bidirectional LSTM; y[t] is still step t's
+	// output.  H must be at most 1024.  It has no gradient operation.
+	//
+	// Shapes:
+	//   - z: (Batch..., T, 4H)
+	//   - w: (4H, H)
+	//   - y: (Batch..., T, H), output; it must not be z or w
+	LSTM(z, w, y Tensor, reverse bool) error
+
 	// Softmax computes y = softmax(x) over the last axis:
 	//
 	//	y[k..., i] = exp(x[k..., i]) / sum_j exp(x[k..., j])

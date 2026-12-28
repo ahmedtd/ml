@@ -9,6 +9,7 @@ import (
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/act"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/conv"
 	"github.com/ahmedtd/ml/toolbox/matmul"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 )
@@ -156,6 +157,11 @@ func TestTransformerOpGradients(t *testing.T) {
 			x, w := randParam(r, 2, 3, 4), randParam(r, 5, 4)
 			return graph{Linear(x, w, nil), map[string]*Value{"x": x, "w": w}}
 		},
+		"ConvTranspose2D": func(r *rand.Rand) graph {
+			x, w, b := randParam(r, 2, 3, 2, 3), randParam(r, 3, 4, 3, 2), randParam(r, 2)
+			p := conv.Params{StrideH: 3, StrideW: 2, PadH: 1, PadW: 1}
+			return graph{ConvTranspose2D(x, w, b, p, 2, 1), map[string]*Value{"x": x, "w": w, "b": b}}
+		},
 		"Attention causal": func(r *rand.Rand) graph {
 			q, k, v := randParam(r, 2, 4, 6), randParam(r, 2, 4, 6), randParam(r, 2, 4, 6)
 			return graph{Attention(q, k, v, 2, 0.5, CausalMask(4)), map[string]*Value{"q": q, "k": k, "v": v}}
@@ -166,7 +172,7 @@ func TestTransformerOpGradients(t *testing.T) {
 			return graph{Attention(q, k, v, 2, 1, bias), map[string]*Value{"q": q, "k": k, "v": v, "bias": bias}}
 		},
 	}
-	for _, f := range []act.Activation{act.GELUTanh, act.QuickGELU, act.SiLU, act.Tanh, act.Sigmoid, act.Softplus, act.SiTUGate, act.SiTUValue, act.SignedSqrt} {
+	for _, f := range []act.Activation{act.GELUTanh, act.QuickGELU, act.SiLU, act.Tanh, act.Sigmoid, act.Softplus, act.SiTUGate, act.SiTUValue, act.SignedSqrt, act.Sin} {
 		cases["Activate "+f.String()] = func(r *rand.Rand) graph {
 			x := randParam(r, 3, 4)
 			for i := range x.Init.V {

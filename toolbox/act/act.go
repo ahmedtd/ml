@@ -50,6 +50,11 @@ const (
 	//
 	// It's 0 at 0.
 	SignedSqrt
+
+	// Sin is the sine, of an angle in radians.  On a GPU, it's only as
+	// accurate as the driver's, which for arguments well outside [-π, π]
+	// can be poor: reduce large phases first.
+	Sin
 )
 
 // geluC is sqrt(2/π).
@@ -75,6 +80,8 @@ func (a Activation) String() string {
 		return "SiTUValue"
 	case SignedSqrt:
 		return "SignedSqrt"
+	case Sin:
+		return "Sin"
 	}
 	return fmt.Sprintf("Activation(%d)", int(a))
 }
@@ -82,7 +89,7 @@ func (a Activation) String() string {
 // Check returns an error if a is not one of the defined activations.
 func (a Activation) Check() error {
 	switch a {
-	case GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue, SignedSqrt:
+	case GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue, SignedSqrt, Sin:
 		return nil
 	}
 	return fmt.Errorf("invalid activation %v", a)
@@ -116,6 +123,8 @@ func (a Activation) F(x float64) float64 {
 			return 0
 		}
 		return math.Copysign(math.Sqrt(max(math.Abs(x), 1e-6)), x)
+	case Sin:
+		return math.Sin(x)
 	}
 	panic(fmt.Sprintf("invalid activation %v", a))
 }
@@ -152,6 +161,8 @@ func (a Activation) DF(x float64) float64 {
 			return 0
 		}
 		return 0.5 / math.Sqrt(math.Abs(x))
+	case Sin:
+		return math.Cos(x)
 	}
 	panic(fmt.Sprintf("invalid activation %v", a))
 }

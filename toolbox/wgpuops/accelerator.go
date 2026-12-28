@@ -102,6 +102,7 @@ type Accelerator struct {
 	rope                 *kernel
 	deltaRule            *kernel
 	deltaRuleState       *kernel
+	lstm                 *kernel
 
 	// denseBig are the variants of denseBigWGSL, by format of w.  Dense
 	// decodes block-quantized w to BF16 first, or else uses denseQ.
@@ -284,7 +285,7 @@ func (acc *Accelerator) kernels() []*kernel {
 		acc.djdxF8, acc.embeddingF8,
 		acc.gemvF32, acc.gemvF16, acc.gemvBF16, acc.gemvF8,
 		acc.denseBig.f32, acc.denseBig.f16, acc.denseBig.bf16, acc.denseBig.f8,
-		acc.slice, acc.rope, acc.deltaRule, acc.deltaRuleState, acc.copy,
+		acc.slice, acc.rope, acc.deltaRule, acc.deltaRuleState, acc.lstm, acc.copy,
 	)
 }
 
