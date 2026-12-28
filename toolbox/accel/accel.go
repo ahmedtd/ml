@@ -1,5 +1,5 @@
-// Package accel chooses the commands' accelerator: the one their
-// -accelerator flag names, or by default the first that works of Vulkan
+// Package accel chooses a program's accelerator: the one its -accelerator
+// flag names, or by default the first that works of Vulkan
 // (vkops), WebGPU (wgpuops) and the CPU (simdops).
 package accel
 

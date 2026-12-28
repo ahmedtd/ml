@@ -74,7 +74,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/ahmedtd/ml/cmd/internal/accel"
+	"github.com/ahmedtd/ml/toolbox/accel"
 	"image"
 	"image/color"
 	"image/jpeg"

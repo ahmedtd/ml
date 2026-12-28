@@ -39,7 +39,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"github.com/ahmedtd/ml/cmd/internal/accel"
+	"github.com/ahmedtd/ml/toolbox/accel"
 	"log"
 	"math/rand/v2"
 	"os"
