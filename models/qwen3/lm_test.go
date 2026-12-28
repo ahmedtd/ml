@@ -11,9 +11,10 @@ import (
 	"testing"
 
 	"github.com/ahmedtd/ml/bpe"
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/golden"
 )
 
 // tinyLM is the configuration of testdata/tiny_lm.safetensors, which has a
@@ -222,8 +223,8 @@ func TestChatMatchesHF(t *testing.T) {
 }
 
 func testChatMatchesHF(t *testing.T, acc toolbox.Accelerator, path string, cfg Config, rtol float64) {
-	ref := golden.OpenGolden(t, "qwen3_chat.safetensors")
-	data, err := os.ReadFile(filepath.Join(golden.Dir(), "qwen3_chat.json"))
+	ref := goldendata.Open(t, "qwen3_chat.safetensors")
+	data, err := os.ReadFile(filepath.Join(goldendata.Dir(), "qwen3_chat.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

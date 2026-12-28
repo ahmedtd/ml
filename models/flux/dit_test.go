@@ -10,10 +10,11 @@ import (
 	"time"
 
 	"github.com/ahmedtd/ml/models/diffusion"
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/models/internal/stream"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/golden"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
@@ -47,7 +48,7 @@ func batched(a *array.AF32) *array.AF32 {
 }
 
 func TestPackMatchesComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_dit.safetensors")
+	ref := goldendata.Open(t, "flux_dit.safetensors")
 	x, err := ref.ReadAF32("x")
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +69,7 @@ func TestPackMatchesComfyUI(t *testing.T) {
 }
 
 func TestRopeTablesMatchComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_dit.safetensors")
+	ref := goldendata.Open(t, "flux_dit.safetensors")
 	cos, sin := ropeTables(Dev, 256, 16, 16)
 	golden.CompareArray(t, ref, "pe_cos", cos, 1e-6, 0)
 	golden.CompareArray(t, ref, "pe_sin", sin, 1e-6, 0)
@@ -81,7 +82,7 @@ func TestDiTMatchesComfyUI(t *testing.T) {
 }
 
 func testDiT(t *testing.T, checkpoint, goldenFile string, bf16 bool, loras ...*LoRA) {
-	ref := golden.OpenGolden(t, goldenFile)
+	ref := goldendata.Open(t, goldenFile)
 	path := filepath.Join(fluxDir(t), "diffusion_models", checkpoint)
 	if _, err := os.Stat(path); err != nil {
 		t.Skip(err)

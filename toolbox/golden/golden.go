@@ -1,14 +1,11 @@
-// Package golden helps model tests compare against reference outputs.
+// Package golden helps tests compare a model's values against reference
+// outputs, in safetensors files: golden files.
 //
-// The references for the real checkpoints are in testdata/golden. They were
-// computed by the reference implementations (HF transformers, diffusers,
-// ComfyUI), in fp32 on the CPU unless a test says otherwise. To keep them
-// small, most of their tensors are sampled: a tensor K is stored as
-// K.sample (F32), K.index (I32, the increasing flat indices of the sample's
-// values in the whole tensor) and K.shape (I32). The sample holds the
-// tensor's largest-magnitude values, so that max |golden| is exact, and a
-// random sample of the rest; logits are sampled the same way row by row.
-// Inputs, and small tensors, are stored whole.
+// To keep the files small, a tensor K may be sampled: it's stored as K.sample
+// (F32), K.index (I32, the increasing flat indices of the sample's values in
+// the whole tensor) and K.shape (I32).  The sample should hold the tensor's
+// largest-magnitude values, so that max |golden| is exact, and a random sample
+// of the rest.
 package golden
 
 import (
@@ -17,8 +14,6 @@ import (
 	"errors"
 	"math"
 	"os"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"testing"
 
@@ -30,12 +25,6 @@ import (
 	"github.com/ahmedtd/ml/toolbox/vkops"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
-
-// Dir is the directory of the golden files for the real checkpoints.
-func Dir() string {
-	_, file, _, _ := runtime.Caller(0)
-	return filepath.Join(filepath.Dir(file), "../../../testdata/golden")
-}
 
 // Open opens the safetensors file at path, closing it when the test ends.
 func Open(t testing.TB, path string) *array.SafeTensorsFile {
@@ -50,24 +39,6 @@ func Open(t testing.TB, path string) *array.SafeTensorsFile {
 		t.Fatalf("%s: %v", path, err)
 	}
 	return f
-}
-
-// OpenInputs opens the named checkpoint in $ML_TEXT_ENCODERS_DIR and the
-// named golden file, or skips the test if the checkpoint isn't available.
-func OpenInputs(t testing.TB, checkpoint, goldenFile string) (weights, golden *array.SafeTensorsFile) {
-	t.Helper()
-	g := OpenGolden(t, goldenFile)
-	dir := os.Getenv("ML_TEXT_ENCODERS_DIR")
-	if dir == "" {
-		t.Skip("ML_TEXT_ENCODERS_DIR not set")
-	}
-	return Open(t, filepath.Join(dir, checkpoint)), g
-}
-
-// OpenGolden opens the named golden file in Dir.
-func OpenGolden(t testing.TB, goldenFile string) *array.SafeTensorsFile {
-	t.Helper()
-	return Open(t, filepath.Join(Dir(), goldenFile))
 }
 
 // Tensor is a golden tensor: all of its values, or a sample of them.

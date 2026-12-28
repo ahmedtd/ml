@@ -7,9 +7,10 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/golden"
 )
 
 // testdata/tiny is a model with random weights, and greedy generation from
@@ -244,7 +245,7 @@ func TestLayersMatchHF(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	ref := golden.OpenGolden(t, "gemma4_layers.safetensors")
+	ref := goldendata.Open(t, "gemma4_layers.safetensors")
 	tokens, _ := golden.Ints(t, ref, "tokens")
 	want := rows(t, ref, "logits")
 	acc := golden.Accelerators(t)["wgpu"]
@@ -296,7 +297,7 @@ func TestChatMatchesHF(t *testing.T) {
 }
 
 func testChatMatchesHF(t *testing.T, acc toolbox.Accelerator, dir string, opts Options) {
-	ref := golden.OpenGolden(t, "gemma4_chat.safetensors")
+	ref := goldendata.Open(t, "gemma4_chat.safetensors")
 	m, err := Load(acc, dir, opts)
 	if err != nil {
 		t.Fatal(err)

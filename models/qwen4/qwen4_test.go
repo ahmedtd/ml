@@ -5,9 +5,9 @@ import (
 	"math"
 	"testing"
 
-	"github.com/ahmedtd/ml/models/internal/golden"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/golden"
 )
 
 // tinyPath has a model with random weights, in the checkpoint's formats, and

@@ -8,9 +8,10 @@ import (
 	"testing"
 
 	"github.com/ahmedtd/ml/models/hfhub"
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/golden"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
@@ -124,7 +125,7 @@ func releaseDir(t *testing.T) string {
 // pipeline's in fp32.
 func TestDiTMatchesPipeline(t *testing.T) {
 	dir := filepath.Join(releaseDir(t), "transformer")
-	ref := golden.OpenGolden(t, "mossimage_dit.safetensors")
+	ref := goldendata.Open(t, "mossimage_dit.safetensors")
 	acc, err := wgpuops.NewAccelerator(nil)
 	if err != nil {
 		t.Skip(err)

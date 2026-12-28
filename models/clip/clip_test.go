@@ -7,20 +7,21 @@ import (
 	"testing"
 
 	"github.com/ahmedtd/ml/bpe"
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/golden"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
 // openInputs opens the checkpoint and its golden file, or skips the test.
 func openInputs(t *testing.T) (weights, ref *array.SafeTensorsFile) {
-	return golden.OpenInputs(t, "clip_l.safetensors", "clip_l.safetensors")
+	return goldendata.OpenInputs(t, "clip_l.safetensors", "clip_l.safetensors")
 }
 
 // The golden inputs are what our tokenizer produces for the golden prompts.
 func TestGoldenTokens(t *testing.T) {
-	ref := golden.OpenGolden(t, "clip_l.safetensors")
+	ref := goldendata.Open(t, "clip_l.safetensors")
 	tok, err := bpe.NewCLIPTokenizer()
 	if err != nil {
 		t.Fatal(err)

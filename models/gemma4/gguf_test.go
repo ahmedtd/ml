@@ -9,9 +9,10 @@ import (
 	"testing"
 
 	"github.com/ahmedtd/ml/bpe"
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/models/ollama"
 	"github.com/ahmedtd/ml/toolbox/gguf"
+	"github.com/ahmedtd/ml/toolbox/golden"
 )
 
 // ggufFile opens a Gemma 4 12B GGUF file: $ML_GEMMA4_GGUF, or else that of
@@ -115,7 +116,7 @@ func TestGGUFTokenizer(t *testing.T) {
 // or misread tensor would make them far apart.
 func TestGGUFLayersNearHF(t *testing.T) {
 	path := ggufPath(t)
-	ref := golden.OpenGolden(t, "gemma4_layers.safetensors")
+	ref := goldendata.Open(t, "gemma4_layers.safetensors")
 	tokens, _ := golden.Ints(t, ref, "tokens")
 	want := rows(t, ref, "logits")
 	acc := golden.Accelerators(t)["wgpu"]

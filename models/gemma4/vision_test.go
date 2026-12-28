@@ -6,10 +6,11 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/models/llm"
 	"github.com/ahmedtd/ml/models/ollama"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/golden"
 )
 
 // The references here are HF's, for testdata/shapes.png.
@@ -53,7 +54,7 @@ func TestImageSize(t *testing.T) {
 // HF's image processor.  They can't match exactly: its resizing rounds
 // differently.
 func TestPrepareImageMatchesHF(t *testing.T) {
-	ref := golden.OpenGolden(t, "gemma4_vision.safetensors")
+	ref := goldendata.Open(t, "gemma4_vision.safetensors")
 	want := pixels(t, ref)
 	positions, _ := golden.Ints(t, ref, "positions")
 	m := &Model{vision: &vision{cfg: testVision}}
@@ -87,7 +88,7 @@ func TestPrepareImageMatchesHF(t *testing.T) {
 }
 
 func TestRenderChatImages(t *testing.T) {
-	ref := golden.OpenGolden(t, "gemma4_vision.safetensors")
+	ref := goldendata.Open(t, "gemma4_vision.safetensors")
 	text, _ := golden.Ints(t, ref, "text")
 	want := make([]byte, len(text))
 	for i, b := range text {
@@ -152,7 +153,7 @@ func visionModel(t *testing.T) *Model {
 // image, given HF's patches, and checks the image's embeddings and the
 // logits against HF's.
 func TestVisionMatchesHF(t *testing.T) {
-	ref := golden.OpenGolden(t, "gemma4_vision.safetensors")
+	ref := goldendata.Open(t, "gemma4_vision.safetensors")
 	m := visionModel(t)
 	img := &Image{Rows: 14, Cols: 20, Patches: pixels(t, ref)}
 	emb, err := m.embedImage(img)
@@ -199,7 +200,7 @@ func TestVisionMatchesHF(t *testing.T) {
 // HF's embeddings of the image: they're the same weights, differently
 // stored.
 func TestGGUFVision(t *testing.T) {
-	ref := golden.OpenGolden(t, "gemma4_vision.safetensors")
+	ref := goldendata.Open(t, "gemma4_vision.safetensors")
 	om, err := ollama.Find("gemma4:12b")
 	if err != nil || om.Projector == "" {
 		t.Skip("no gemma4:12b in Ollama's store")

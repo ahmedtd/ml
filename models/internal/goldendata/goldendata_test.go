@@ -1,10 +1,11 @@
-package golden
+package goldendata
 
 import (
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/ahmedtd/ml/toolbox/golden"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
@@ -17,13 +18,13 @@ func TestGoldenFiles(t *testing.T) {
 	}
 	for _, path := range paths {
 		t.Run(filepath.Base(path), func(t *testing.T) {
-			f := Open(t, path)
+			f := golden.Open(t, path)
 			for name := range f.Tensors {
 				key, ok := strings.CutSuffix(name, ".index")
 				if !ok {
 					continue
 				}
-				g := Read(t, f, key)
+				g := golden.Read(t, f, key)
 				size := tensor.Size(g.Shape)
 				for k, i := range g.Index {
 					if i < 0 || i >= size || k > 0 && i <= g.Index[k-1] {

@@ -7,9 +7,10 @@ import (
 	"testing"
 
 	"github.com/ahmedtd/ml/models/flux"
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/golden"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
@@ -57,7 +58,7 @@ func TestTinyVAEMatchesPipeline(t *testing.T) {
 // decoding in fp32.
 func TestVAEMatchesPipeline(t *testing.T) {
 	dir := filepath.Join(releaseDir(t), "vae")
-	ref := golden.OpenGolden(t, "mossimage_vae.safetensors")
+	ref := goldendata.Open(t, "mossimage_vae.safetensors")
 	acc, err := wgpuops.NewAccelerator(nil)
 	if err != nil {
 		t.Skip(err)

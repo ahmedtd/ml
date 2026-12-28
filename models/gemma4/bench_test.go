@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ahmedtd/ml/models/internal/golden"
 	"github.com/ahmedtd/ml/toolbox"
+	"github.com/ahmedtd/ml/toolbox/golden"
 )
 
 // BenchmarkDecode times a step of generation, a token after a context of

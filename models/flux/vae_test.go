@@ -6,9 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/golden"
 )
 
 // nchw reorders an image batch (N, H, W, C) to (N, C, H, W), as PyTorch has
@@ -29,7 +30,7 @@ func nchw(a *array.AF32) *array.AF32 {
 // TestVAEMatchesComfyUI decodes a random 64x64 latent (a 512x512 image) on
 // the GPU, and compares with ComfyUI's decoder, run in fp32.
 func TestVAEMatchesComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_vae.safetensors")
+	ref := goldendata.Open(t, "flux_vae.safetensors")
 	dir := fluxDir(t)
 	acc := gpu(t)
 

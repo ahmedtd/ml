@@ -7,8 +7,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/golden"
 )
 
 // The cases of flux_sampling.safetensors, from ComfyUI's sigmas.
@@ -25,7 +26,7 @@ var sigmaCases = []struct {
 }
 
 func TestSigmasMatchComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_sampling.safetensors")
+	ref := goldendata.Open(t, "flux_sampling.safetensors")
 	for i, c := range sigmaCases {
 		t.Run(fmt.Sprintf("%dx%d_%d_node%v", c.width, c.height, c.steps, c.node), func(t *testing.T) {
 			shift := DefaultMaxShift
@@ -53,7 +54,7 @@ func TestSigmasMatchComfyUI(t *testing.T) {
 // TestSampleEulerMatchesComfyUI runs the Euler sampler with a stand-in
 // model, v = sin(x)*sigma + 0.1x, against ComfyUI's with the same.
 func TestSampleEulerMatchesComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_sampling.safetensors")
+	ref := goldendata.Open(t, "flux_sampling.safetensors")
 	read := func(name string) *array.AF32 {
 		a, err := ref.ReadAF32(name)
 		if err != nil {
@@ -93,8 +94,8 @@ func TestSampleEulerMatchesComfyUI(t *testing.T) {
 // GPU, and compares with ComfyUI's sampler and DiT in fp32. The conditioning
 // is TestDiTMatchesComfyUI's.
 func TestSampleMatchesComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_sample.safetensors")
-	inputs := golden.OpenGolden(t, "flux_dit.safetensors")
+	ref := goldendata.Open(t, "flux_sample.safetensors")
+	inputs := goldendata.Open(t, "flux_dit.safetensors")
 	dir := fluxDir(t)
 	acc := gpu(t)
 	d, err := LoadDiT(acc, filepath.Join(dir, "diffusion_models", "flux1-dev.safetensors"), Dev)

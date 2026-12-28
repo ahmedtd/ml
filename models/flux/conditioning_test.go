@@ -8,8 +8,9 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/golden"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
@@ -17,7 +18,7 @@ import (
 // CLIPTextEncodeFlux, run in fp32 on the CPU. The cases cover prompt weights,
 // CLIP chunking, a T5 prompt longer than 256 tokens, and separate prompts.
 func TestEncodeMatchesComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_conditioning.safetensors")
+	ref := goldendata.Open(t, "flux_conditioning.safetensors")
 	dir := os.Getenv("ML_TEXT_ENCODERS_DIR")
 	if dir == "" {
 		t.Skip("ML_TEXT_ENCODERS_DIR not set")

@@ -9,9 +9,10 @@ import (
 	"time"
 
 	"github.com/ahmedtd/ml/models/hfhub"
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/golden"
 	"github.com/ahmedtd/ml/toolbox/vkops"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
@@ -67,7 +68,7 @@ func TestRealMatchesTransformers(t *testing.T) {
 		t.Skip("loads a 35B model")
 	}
 	dir := realDir(t)
-	ref := golden.OpenGolden(t, "qwen4_real.safetensors")
+	ref := goldendata.Open(t, "qwen4_real.safetensors")
 	ids, _ := golden.Ints(t, ref, "input_ids")
 	acc := newGPU(t)
 	m, err := Load(acc, dir, Qwen4_35B_A3B, Options{FP32: true})
@@ -114,7 +115,7 @@ func TestRealBF16(t *testing.T) {
 		t.Skip("loads a 35B model")
 	}
 	dir := realDir(t)
-	ref := golden.OpenGolden(t, "qwen4_real.safetensors")
+	ref := goldendata.Open(t, "qwen4_real.safetensors")
 	ids, _ := golden.Ints(t, ref, "input_ids")
 	if len(ids) < llm.PromptBF16Tokens {
 		t.Fatalf("the prompt is %d tokens, too few to run in bf16", len(ids))

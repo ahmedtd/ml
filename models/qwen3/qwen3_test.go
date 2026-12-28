@@ -6,7 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
+	"github.com/ahmedtd/ml/toolbox/golden"
 )
 
 // tiny is the configuration of testdata/tiny.safetensors, which has a model
@@ -83,7 +84,7 @@ func qwen3_4BDir(t testing.TB) string {
 // use.
 func TestMatchesComfyUI(t *testing.T) {
 	path := qwen3_4BDir(t)
-	ref := golden.OpenGolden(t, "zimage_text.safetensors")
+	ref := goldendata.Open(t, "zimage_text.safetensors")
 	acc, ok := golden.Accelerators(t)["wgpu"]
 	if !ok {
 		t.Skip("no GPU")

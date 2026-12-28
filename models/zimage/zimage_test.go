@@ -9,10 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/golden"
 	"github.com/ahmedtd/ml/toolbox/vkops"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
@@ -151,7 +152,7 @@ func TestDiTMatchesComfyUI(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Skip(err)
 	}
-	ref := golden.OpenGolden(t, "zimage_dit.safetensors")
+	ref := goldendata.Open(t, "zimage_dit.safetensors")
 	x, txt := read(t, ref, "x"), read(t, ref, "txt")
 	wgpu, ok := golden.Accelerators(t)["wgpu"].(*wgpuops.Accelerator)
 	if !ok {

@@ -7,8 +7,9 @@ import (
 	"testing"
 
 	"github.com/ahmedtd/ml/models/clip"
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox/array"
+	"github.com/ahmedtd/ml/toolbox/golden"
 )
 
 // goldenLoRAs loads the golden LoRAs, random ones in each format, at the
@@ -21,7 +22,7 @@ func goldenLoRAs(t *testing.T) []*LoRA {
 		name     string
 		strength float32
 	}{{"kohya", 0.8}, {"diffusers", 1}, {"native", -0.5}} {
-		path := filepath.Join(golden.Dir(), "flux_lora_"+l.name+".safetensors")
+		path := filepath.Join(goldendata.Dir(), "flux_lora_"+l.name+".safetensors")
 		lora, err := LoadLoRA(path, l.strength, Dev)
 		if err != nil {
 			t.Fatal(err)
@@ -32,7 +33,7 @@ func goldenLoRAs(t *testing.T) []*LoRA {
 }
 
 func TestLoRACLIPMatchesComfyUI(t *testing.T) {
-	ref := golden.OpenGolden(t, "flux_lora_clip.safetensors")
+	ref := goldendata.Open(t, "flux_lora_clip.safetensors")
 	loras := goldenLoRAs(t)
 	fh, f, err := openSafeTensors(filepath.Join(fluxDir(t), "text_encoders", "clip_l.safetensors"))
 	if err != nil {

@@ -7,9 +7,10 @@ import (
 	"testing"
 
 	"github.com/ahmedtd/ml/models/hfhub"
-	"github.com/ahmedtd/ml/models/internal/golden"
+	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/autograd"
+	"github.com/ahmedtd/ml/toolbox/golden"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
@@ -109,7 +110,7 @@ func TestLoadConfig(t *testing.T) {
 // against transformers in fp32.
 func TestMOSSImageEncoderMatchesTransformers(t *testing.T) {
 	dir := filepath.Join(releaseDir(t), "text_encoder")
-	ref := golden.OpenGolden(t, "mossimage_text.safetensors")
+	ref := goldendata.Open(t, "mossimage_text.safetensors")
 	acc, err := wgpuops.NewAccelerator(nil)
 	if err != nil {
 		t.Skip(err)
