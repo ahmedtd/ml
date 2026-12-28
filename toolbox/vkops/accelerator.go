@@ -40,6 +40,14 @@ type Options struct {
 	// installed, and prints what it finds.  Setting the environment
 	// variable VKOPS_VALIDATION does the same.
 	Validation bool
+
+	// Portability allows portability drivers, which implement Vulkan on top
+	// of another API and only partly, such as MoltenVK on macOS.  Setting
+	// the environment variable VKOPS_PORTABILITY does the same.  They're
+	// off by default because the kernels don't all work on them: on MoltenVK
+	// 1.4.2, Dense and Attention give wrong results, and there are no
+	// cooperative matrices.
+	Portability bool
 }
 
 // Accelerator holds a Vulkan device, the compute pipelines for each
