@@ -1,11 +1,12 @@
 // Package accel chooses a program's accelerator: the one its -accelerator
-// flag names, or by default the first that works of Vulkan
-// (vkops), WebGPU (wgpuops) and the CPU (simdops).
+// flag names, or by default the first that works of Metal (mtlops, on Apple
+// silicon), Vulkan (vkops), WebGPU (wgpuops) and the CPU (simdops).
 package accel
 
 import (
 	"flag"
 	"fmt"
+	"strings"
 
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/simdops"
@@ -14,7 +15,8 @@ import (
 	"github.com/gogpu/gputypes"
 )
 
-// Names are the accelerators, in the order Auto tries them.
+// Names are the accelerators, in the order Auto tries them.  On Apple
+// silicon, "metal" comes first (see metal.go).
 var Names = []string{"vulkan", "wgpu", "simd"}
 
 // Auto is the name that chooses the first of Names that works.
@@ -26,7 +28,7 @@ func Flag(fs *flag.FlagSet) *string {
 	if fs == nil {
 		fs = flag.CommandLine
 	}
-	return fs.String("accelerator", Auto, "where to run the math: vulkan, wgpu or simd (the CPU); auto is the first of those with a GPU, or else simd")
+	return fs.String("accelerator", Auto, "where to run the math: "+strings.Join(Names[:len(Names)-1], ", ")+" or simd (the CPU); auto is the first of those with a GPU, or else simd")
 }
 
 // Open opens the accelerator called name, one of Names or Auto, and returns
@@ -85,6 +87,8 @@ func open(name string, gpuOnly bool) (toolbox.Accelerator, func(), string, error
 		return acc, acc.Close, fmt.Sprintf("wgpu (%s)", info.Name), nil
 	case "simd":
 		return simdops.Accelerator{}, func() {}, "simd (the CPU)", nil
+	case "metal":
+		return openMetal()
 	}
-	return nil, nil, "", fmt.Errorf("unknown accelerator %q: want vulkan, wgpu, simd or auto", name)
+	return nil, nil, "", fmt.Errorf("unknown accelerator %q: want %s or auto", name, strings.Join(Names, ", "))
 }

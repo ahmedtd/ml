@@ -39,8 +39,18 @@ func testAccelerators(t testing.TB) map[string]toolbox.Accelerator {
 		t.Cleanup(vacc.Close)
 		accs["vulkan"] = vacc
 	}
+	for _, open := range platformAccelerators {
+		if name, acc := open(t); acc != nil {
+			accs[name] = acc
+		}
+	}
 	return accs
 }
+
+// platformAccelerators open the accelerators that only build on some
+// platforms (see accelerator_metal_test.go), returning a nil Accelerator if
+// there's no device.
+var platformAccelerators []func(t testing.TB) (string, toolbox.Accelerator)
 
 // checkTopologicalOrder verifies that order contains every node reachable from
 // roots exactly once, and that each node comes before all of its inputs.

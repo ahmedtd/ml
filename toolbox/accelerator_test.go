@@ -46,8 +46,18 @@ func testAccelerators(t *testing.T) map[string]Accelerator {
 		t.Cleanup(vacc.Close)
 		accs["vulkan"] = vacc
 	}
+	for _, open := range platformAccelerators {
+		if name, acc := open(t); acc != nil {
+			accs[name] = acc
+		}
+	}
 	return accs
 }
+
+// platformAccelerators open the accelerators that only build on some
+// platforms (see accelerator_metal_test.go), returning a nil Accelerator if
+// there's no device.
+var platformAccelerators []func(t *testing.T) (string, Accelerator)
 
 func randAF32(r *rand.Rand, shape ...int) *array.AF32 {
 	t := array.MakeAF32(shape...)
