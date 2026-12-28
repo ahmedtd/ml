@@ -1,6 +1,9 @@
 package simdops
 
 import (
+	"runtime"
+	"sync"
+
 	"github.com/ahmedtd/ml/toolbox/conv"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 )
@@ -28,12 +31,16 @@ func (Accelerator) Conv2D(wt, xt, bt, yt tensor.Tensor, p conv.Params) error {
 		return err
 	}
 
-	for n := range g.N {
-		for oh := range g.OH {
-			for ow := range g.OW {
-				yRow := y.V[((n*g.OH+oh)*g.OW+ow)*g.Cout:][:g.Cout]
+	// The output pixels are independent, so they're computed in parallel.
+	pixels := g.N * g.OH * g.OW
+	workers := min(pixels, runtime.GOMAXPROCS(0))
+	var wg sync.WaitGroup
+	for k := range workers {
+		wg.Go(func() {
+			for i := k * pixels / workers; i < (k+1)*pixels/workers; i++ {
+				yRow := y.V[i*g.Cout:][:g.Cout]
 				copy(yRow, b.V)
-				forEachTap(g, n, oh, ow, func(kh, kw, xOff int) {
+				forEachTap(g, i/(g.OH*g.OW), i/g.OW%g.OH, i%g.OW, func(kh, kw, xOff int) {
 					xRow := x.V[xOff : xOff+g.Cin]
 					for co := range yRow {
 						wRow := w.V[((co*g.KH+kh)*g.KW+kw)*g.Cin:][:g.Cin]
@@ -41,8 +48,9 @@ func (Accelerator) Conv2D(wt, xt, bt, yt tensor.Tensor, p conv.Params) error {
 					}
 				})
 			}
-		}
+		})
 	}
+	wg.Wait()
 	return nil
 }
 
