@@ -55,6 +55,11 @@ const (
 	// accurate as the driver's, which for arguments well outside [-π, π]
 	// can be poor: reduce large phases first.
 	Sin
+
+	// GELU is the exact GELU, x Φ(x), where Φ is the standard normal
+	// distribution's cumulative function: PyTorch's default, and BART's
+	// "gelu".
+	GELU
 )
 
 // geluC is sqrt(2/π).
@@ -82,6 +87,8 @@ func (a Activation) String() string {
 		return "SignedSqrt"
 	case Sin:
 		return "Sin"
+	case GELU:
+		return "GELU"
 	}
 	return fmt.Sprintf("Activation(%d)", int(a))
 }
@@ -89,7 +96,7 @@ func (a Activation) String() string {
 // Check returns an error if a is not one of the defined activations.
 func (a Activation) Check() error {
 	switch a {
-	case GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue, SignedSqrt, Sin:
+	case GELUTanh, QuickGELU, SiLU, Tanh, Sigmoid, Softplus, SiTUGate, SiTUValue, SignedSqrt, Sin, GELU:
 		return nil
 	}
 	return fmt.Errorf("invalid activation %v", a)
@@ -125,6 +132,8 @@ func (a Activation) F(x float64) float64 {
 		return math.Copysign(math.Sqrt(max(math.Abs(x), 1e-6)), x)
 	case Sin:
 		return math.Sin(x)
+	case GELU:
+		return 0.5 * x * math.Erfc(-x/math.Sqrt2)
 	}
 	panic(fmt.Sprintf("invalid activation %v", a))
 }
@@ -163,6 +172,8 @@ func (a Activation) DF(x float64) float64 {
 		return 0.5 / math.Sqrt(math.Abs(x))
 	case Sin:
 		return math.Cos(x)
+	case GELU:
+		return 0.5*math.Erfc(-x/math.Sqrt2) + x*math.Exp(-0.5*x*x)/math.Sqrt(2*math.Pi)
 	}
 	panic(fmt.Sprintf("invalid activation %v", a))
 }

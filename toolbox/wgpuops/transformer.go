@@ -102,6 +102,17 @@ fn stableTanh(x: f32) -> f32 {
 
 const geluC = 0.7978845608028654;
 
+// normalTail(x) is the probability that a standard normal variable is more than
+// |x|, to a relative error of about 1e-6.  It's half of erfc(|x|/sqrt(2)), by
+// the rational Chebyshev approximation in Numerical Recipes (erfcc).
+fn normalTail(x: f32) -> f32 {
+    let z = min(abs(x), 13.0) * 0.70710678;
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let p = -1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806 +
+        t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277))))))));
+    return 0.5 * t * exp(-z * z + p);
+}
+
 fn actF(kind: u32, x: f32) -> f32 {
     switch kind {
         case 1u: { // GELUTanh
@@ -130,6 +141,9 @@ fn actF(kind: u32, x: f32) -> f32 {
         }
         case 10u: { // Sin
             return sin(x);
+        }
+        case 11u: { // GELU
+            return max(x, 0.0) - abs(x) * normalTail(x);
         }
         default: { // Tanh
             return stableTanh(x);
@@ -172,6 +186,10 @@ fn actDF(kind: u32, x: f32) -> f32 {
         }
         case 10u: { // Sin
             return cos(x);
+        }
+        case 11u: { // GELU
+            let q = normalTail(x);
+            return select(q, 1.0 - q, x > 0.0) + x * exp(-0.5 * x * x) * 0.39894228;
         }
         default: { // Tanh
             let t = stableTanh(x);
