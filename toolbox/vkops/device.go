@@ -93,11 +93,29 @@ func openDevice(opts *Options) (_ *device, retErr error) {
 		PEngineName:      vk.CString("github.com/ahmedtd/ml"),
 		APIVersion:       apiVersion,
 	}
+	// If asked, list portability drivers too, such as MoltenVK on macOS,
+	// which the loader hides from instances that don't ask for them.
+	var instExts []string
+	var instFlags vk.Flags
+	availExts, err := g.EnumerateInstanceExtensionProperties()
+	if err != nil {
+		return nil, err
+	}
+	portability := opts.Portability || os.Getenv("VKOPS_PORTABILITY") != ""
+	if portability && slices.ContainsFunc(availExts, func(e vk.ExtensionProperties) bool {
+		return vk.GoString(e.ExtensionName[:]) == vk.KHRPortabilityEnumerationExtensionName
+	}) {
+		instExts = append(instExts, vk.KHRPortabilityEnumerationExtensionName)
+		instFlags |= vk.InstanceCreateEnumeratePortabilityBitKHR
+	}
 	inst, err := g.CreateInstance(&vk.InstanceCreateInfo{
-		SType:               vk.StructureTypeInstanceCreateInfo,
-		PApplicationInfo:    app,
-		EnabledLayerCount:   uint32(len(layers)),
-		PPEnabledLayerNames: vk.CStrings(layers),
+		SType:                   vk.StructureTypeInstanceCreateInfo,
+		Flags:                   instFlags,
+		PApplicationInfo:        app,
+		EnabledLayerCount:       uint32(len(layers)),
+		PPEnabledLayerNames:     vk.CStrings(layers),
+		EnabledExtensionCount:   uint32(len(instExts)),
+		PPEnabledExtensionNames: vk.CStrings(instExts),
 	})
 	if err != nil {
 		if errors.As(err, new(*vk.Error)) {
@@ -313,11 +331,17 @@ func (dev *device) create() error {
 	if exts[vk.KHRPushDescriptorExtensionName] {
 		enable = append(enable, vk.KHRPushDescriptorExtensionName)
 	}
+	// The spec requires enabling it wherever it's offered.
+	if exts[vk.KHRPortabilitySubsetExtensionName] {
+		enable = append(enable, vk.KHRPortabilitySubsetExtensionName)
+	}
 	if exts[vk.EXTMemoryBudgetExtensionName] {
 		enable = append(enable, vk.EXTMemoryBudgetExtensionName)
 		dev.budget = true
 	}
-	if have.v13.ShaderZeroInitializeWorkgroupMemory != 0 {
+	// MoltenVK claims the feature, but SPIRV-Cross's MSL for it refers to an
+	// undeclared gl_WorkGroupSize, so portability drivers get the polyfill.
+	if have.v13.ShaderZeroInitializeWorkgroupMemory != 0 && !exts[vk.KHRPortabilitySubsetExtensionName] {
 		want.v13.ShaderZeroInitializeWorkgroupMemory = vk.True
 		dev.zeroInitWorkgroup = true
 	}
@@ -326,9 +350,13 @@ func (dev *device) create() error {
 	want.v12.StorageBuffer8BitAccess = have.v12.StorageBuffer8BitAccess
 	want.v12.ShaderFloat16 = have.v12.ShaderFloat16
 
-	coopProps, err := inst.GetPhysicalDeviceCooperativeMatrixProperties(pd)
-	if err != nil {
-		return err
+	// The loader aborts if a driver without the extension is asked.
+	var coopProps []vk.CooperativeMatrixProperties
+	if exts[vk.KHRCooperativeMatrixExtensionName] {
+		coopProps, err = inst.GetPhysicalDeviceCooperativeMatrixProperties(pd)
+		if err != nil {
+			return err
+		}
 	}
 	if why := coopRequirements(p, exts, &have, &sizeControl, &subgroup, coopProps); why == "" {
 		dev.coop = true

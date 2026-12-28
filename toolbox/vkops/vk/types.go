@@ -307,7 +307,19 @@ const (
 	KHRShaderBfloat16ExtensionName    = "VK_KHR_shader_bfloat16"
 	EXTShaderFloat8ExtensionName      = "VK_EXT_shader_float8"
 	EXTMemoryBudgetExtensionName      = "VK_EXT_memory_budget"
-	KhronosValidationLayerName        = "VK_LAYER_KHRONOS_validation"
+
+	// KHRPortabilityEnumerationExtensionName is the instance extension that
+	// lists portability drivers, such as MoltenVK, which implement Vulkan on
+	// top of another API and so don't implement all of it.  A device from
+	// such a driver has KHRPortabilitySubsetExtensionName, which must be
+	// enabled.
+	KHRPortabilityEnumerationExtensionName = "VK_KHR_portability_enumeration"
+	KHRPortabilitySubsetExtensionName      = "VK_KHR_portability_subset"
+
+	// InstanceCreateEnumeratePortabilityBitKHR is the InstanceCreateInfo
+	// flag that lists portability drivers.
+	InstanceCreateEnumeratePortabilityBitKHR Flags = 0x00000001
+	KhronosValidationLayerName                     = "VK_LAYER_KHRONOS_validation"
 )
 
 // MaxMemoryTypes and MaxMemoryHeaps are VK_MAX_MEMORY_TYPES and
