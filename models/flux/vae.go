@@ -13,13 +13,13 @@ import (
 	"github.com/ahmedtd/ml/toolbox/conv"
 )
 
-// VAEConfig describes the decoder of a Flux VAE (ComfyUI's
-// comfy/ldm/modules/diffusionmodules/model.py Decoder).
+// VAEConfig describes a Flux VAE (ComfyUI's
+// comfy/ldm/modules/diffusionmodules/model.py Decoder and Encoder).
 type VAEConfig struct {
 	LatentChannels int
-	Channels       int   // base channel count
+	Channels       int   // the decoder's base channel count
 	ChannelMult    []int // per resolution level, from full resolution down
-	ResBlocks      int   // the decoder has ResBlocks+1 per level
+	ResBlocks      int   // per level of the encoder; the decoder has one more
 	Groups         int   // GroupNorm groups
 
 	// The latent format: the decoder's input is latent/Scale + Shift, for
@@ -79,10 +79,18 @@ type VAE struct {
 	// those activations stay allocated until Close.
 	Trace func(name string, v *autograd.Value) error
 
+	vaeNet
+	graphs map[[2]int]*vaeGraph
+}
+
+// vaeNet is what a VAE's decoder and encoder have in common: their weights,
+// and the layers they're made of.
+type vaeNet struct {
+	part    string // decoder or encoder
+	groups  int    // GroupNorm groups
 	acc     toolbox.Accelerator
 	inf     *autograd.Inferrer
-	weights map[string]*autograd.Value
-	graphs  map[[2]int]*vaeGraph
+	weights map[string]*autograd.Value // by BFL's name, without the part
 }
 
 type vaeGraph struct {
@@ -102,30 +110,40 @@ type tracePoint struct {
 // checkpoint has one, is applied before the decoder. Convolution weights are
 // reordered from PyTorch's (out, in, kh, kw) to (out, kh, kw, in).
 func LoadVAE(acc toolbox.Accelerator, path string, cfg VAEConfig) (*VAE, error) {
-	f, err := array.MapCheckpoint(path)
+	net, err := loadVAENet(acc, path, "decoder", "post_quant_conv", cfg)
 	if err != nil {
 		return nil, err
 	}
+	return &VAE{Config: cfg, vaeNet: net, graphs: map[[2]int]*vaeGraph{}}, nil
+}
+
+// loadVAENet reads the weights of part of a VAE, and those of the convolution
+// outside of it named extra, if there is one.
+func loadVAENet(acc toolbox.Accelerator, path, part, extra string, cfg VAEConfig) (vaeNet, error) {
+	f, err := array.MapCheckpoint(path)
+	if err != nil {
+		return vaeNet{}, err
+	}
 	defer f.Close()
-	v := &VAE{
-		Config:  cfg,
+	v := vaeNet{
+		part:    part,
+		groups:  cfg.Groups,
 		acc:     acc,
 		inf:     autograd.NewInferrer(acc),
 		weights: map[string]*autograd.Value{},
-		graphs:  map[[2]int]*vaeGraph{},
 	}
 	for name := range f.Tensors {
-		key, ok := strings.CutPrefix(name, "decoder.")
-		if strings.HasPrefix(name, "post_quant_conv.") {
+		key, ok := strings.CutPrefix(name, part+".")
+		if strings.HasPrefix(name, extra+".") {
 			key = name
 		} else if !ok {
 			continue
 		} else if key, ok = bflName(key, len(cfg.ChannelMult)); !ok {
-			return nil, fmt.Errorf("%s: unexpected tensor %s", path, name)
+			return vaeNet{}, fmt.Errorf("%s: unexpected tensor %s", path, name)
 		}
 		a, err := f.ReadAF32(name)
 		if err != nil {
-			return nil, err
+			return vaeNet{}, err
 		}
 		if len(a.Shape) == 4 {
 			a = convWeight(a)
@@ -133,14 +151,14 @@ func LoadVAE(acc toolbox.Accelerator, path string, cfg VAEConfig) (*VAE, error) 
 		v.weights[key] = autograd.Concrete(a)
 	}
 	if _, ok := v.weights["conv_in.weight"]; !ok {
-		return nil, fmt.Errorf("%s: no decoder weights", path)
+		return vaeNet{}, fmt.Errorf("%s: no %s weights", path, part)
 	}
 	return v, nil
 }
 
-// bflName returns the name in BFL's checkpoints of a decoder tensor named
-// as diffusers' AutoencoderKL names it, which has levels of resolution. BFL's
-// names are returned as they are.
+// bflName returns the name in BFL's checkpoints of a tensor of a VAE's decoder
+// or encoder, given its name in diffusers' AutoencoderKL, which has levels of
+// resolution. BFL's names are returned as they are.
 func bflName(name string, levels int) (string, bool) {
 	parts := strings.Split(name, ".")
 	at := func(i int) string {
@@ -165,9 +183,18 @@ func bflName(name string, levels int) (string, bool) {
 			return "mid.attn_1." + inner.Replace(rest), true
 		}
 		return "", false
-	case "up_blocks":
+	case "up_blocks", "down_blocks":
 		var k int
 		if _, err := fmt.Sscan(at(1), &k); err != nil || k < 0 || k >= levels {
+			return "", false
+		}
+		if at(0) == "down_blocks" {
+			switch {
+			case at(2) == "resnets":
+				return fmt.Sprintf("down.%d.block.%s.%s", k, at(3), inner.Replace(strings.Join(parts[4:], "."))), true
+			case at(2) == "downsamplers" && at(3) == "0":
+				return fmt.Sprintf("down.%d.downsample.%s", k, strings.Join(parts[4:], ".")), true
+			}
 			return "", false
 		}
 		// Diffusers counts up from the lowest resolution, BFL down.
@@ -208,6 +235,11 @@ func (v *VAE) Close() {
 			roots = append(roots, t.v)
 		}
 	}
+	v.close(roots)
+}
+
+// close frees the weights, and the graphs that roots are the roots of.
+func (v *vaeNet) close(roots []*autograd.Value) {
 	for _, w := range v.weights {
 		roots = append(roots, w)
 	}
@@ -215,28 +247,28 @@ func (v *VAE) Close() {
 	v.inf.Close()
 }
 
-func (v *VAE) w(name string) *autograd.Value {
+func (v *vaeNet) w(name string) *autograd.Value {
 	w, ok := v.weights[name]
 	if !ok {
-		panic(fmt.Sprintf("flux: VAE checkpoint has no tensor decoder.%s", name))
+		panic(fmt.Sprintf("flux: VAE checkpoint has no tensor %s.%s", v.part, name))
 	}
 	return w
 }
 
-func (v *VAE) conv(x *autograd.Value, name string) *autograd.Value {
+func (v *vaeNet) conv(x *autograd.Value, name string) *autograd.Value {
 	w := v.w(name + ".weight")
 	return autograd.Conv2D(x, w, v.w(name+".bias"), conv.Same(w.Shape[1], w.Shape[2]))
 }
 
-func (v *VAE) norm(x *autograd.Value, name string) *autograd.Value {
-	return autograd.GroupNorm(x, v.Config.Groups, v.w(name+".weight"), v.w(name+".bias"), vaeNormEps)
+func (v *vaeNet) norm(x *autograd.Value, name string) *autograd.Value {
+	return autograd.GroupNorm(x, v.groups, v.w(name+".weight"), v.w(name+".bias"), vaeNormEps)
 }
 
-func (v *VAE) normSiLU(x *autograd.Value, name string) *autograd.Value {
+func (v *vaeNet) normSiLU(x *autograd.Value, name string) *autograd.Value {
 	return autograd.Activate(act.SiLU, v.norm(x, name))
 }
 
-func (v *VAE) resBlock(x *autograd.Value, name string) *autograd.Value {
+func (v *vaeNet) resBlock(x *autograd.Value, name string) *autograd.Value {
 	h := v.conv(v.normSiLU(x, name+".norm1"), name+".conv1")
 	h = v.conv(v.normSiLU(h, name+".norm2"), name+".conv2")
 	if _, ok := v.weights[name+".nin_shortcut.weight"]; ok {
@@ -246,7 +278,7 @@ func (v *VAE) resBlock(x *autograd.Value, name string) *autograd.Value {
 }
 
 // attnBlock is single-head self-attention over the pixels.
-func (v *VAE) attnBlock(x *autograd.Value, name string) *autograd.Value {
+func (v *vaeNet) attnBlock(x *autograd.Value, name string) *autograd.Value {
 	n, h, w, c := x.Shape[0], x.Shape[1], x.Shape[2], x.Shape[3]
 	hn := autograd.Reshape(v.norm(x, name+".norm"), n, 1, h*w, c)
 	// The 1x1 convolutions, as linears over the channels.
