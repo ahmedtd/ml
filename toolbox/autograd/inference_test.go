@@ -4,7 +4,6 @@ import (
 	"math"
 	"math/rand"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ahmedtd/ml/toolbox"
@@ -356,8 +355,7 @@ func TestHeadAttentionMatchesAttention(t *testing.T) {
 	}
 }
 
-// TestFusedAttention checks FusedAttention against HeadAttention, and that it
-// refuses to backpropagate.
+// TestFusedAttention checks FusedAttention against HeadAttention.
 func TestFusedAttention(t *testing.T) {
 	for name, acc := range testAccelerators(t) {
 		t.Run(name, func(t *testing.T) {
@@ -375,10 +373,69 @@ func TestFusedAttention(t *testing.T) {
 					t.Fatalf("out[%d] = %v, HeadAttention gives %v", i, g[i], w[i])
 				}
 			}
-			if err := Backpropagate(acc, []*Value{got}); err == nil || !strings.Contains(err.Error(), "no gradient") {
-				t.Errorf("Backpropagate returned %v, want an error about gradients", err)
-			}
 		})
+	}
+}
+
+// TestFusedAttentionGradient checks FusedAttention's gradients against
+// HeadAttention's, with the queries in one chunk and in several, the last of
+// them smaller, and with gradients needed for only some of the inputs.
+func TestFusedAttentionGradient(t *testing.T) {
+	defer func(n int) { attentionGradScores = n }(attentionGradScores)
+	const B, H, Tq, Tk, Dh = 1, 2, 300, 140, 16
+	for name, acc := range testAccelerators(t) {
+		for _, c := range []struct {
+			name    string
+			scores  int
+			q, k, v bool
+		}{
+			{"one chunk", 1 << 25, true, true, true},
+			{"chunks", 1, true, true, true},
+			{"chunks, q", 1, true, false, false},
+			{"chunks, k", 1, false, true, false},
+			{"chunks, v", 1, false, false, true},
+		} {
+			t.Run(name+"/"+c.name, func(t *testing.T) {
+				attentionGradScores = c.scores
+				grads := func(build func(q, k, v *Value) *Value) [][]float32 {
+					r := rand.New(rand.NewSource(6))
+					q, k, v := randParam(r, B, H, Tq, Dh), randParam(r, B, H, Tk, Dh), randParam(r, B, H, Tk, Dh)
+					q.Trainable, k.Trainable, v.Trainable = c.q, c.k, c.v
+					out := build(q, k, v)
+					roots := []*Value{out}
+					defer Free(roots)
+					if err := ForwardEvaluate(acc, roots); err != nil {
+						t.Fatal(err)
+					}
+					setGrad(t, acc, out, randParam(r, out.Shape...).Init.V)
+					// Twice, to check that gradients are cleared in between.
+					for range 2 {
+						if err := Backpropagate(acc, roots); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var gs [][]float32
+					for _, p := range []*Value{q, k, v} {
+						if p.Trainable {
+							gs = append(gs, grad(t, p).V)
+						}
+					}
+					return gs
+				}
+				want := grads(func(q, k, v *Value) *Value { return HeadAttention(q, k, v, 0.3, 0) })
+				got := grads(func(q, k, v *Value) *Value { return FusedAttention(q, k, v, 0.3) })
+				for i := range want {
+					var maxErr, maxAbs float64
+					for j, w := range want[i] {
+						maxErr = max(maxErr, math.Abs(float64(got[i][j]-w)))
+						maxAbs = max(maxAbs, math.Abs(float64(w)))
+					}
+					if !(maxErr <= 1e-5*maxAbs) || maxAbs == 0 {
+						t.Errorf("gradient %d: max |err| %g, of max |value| %g", i, maxErr, maxAbs)
+					}
+				}
+			})
+		}
 	}
 }
 

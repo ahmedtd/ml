@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/matmul"
 	"github.com/ahmedtd/ml/toolbox/tensor"
@@ -109,8 +110,8 @@ func HeadAttention(q, k, v *Value, scale float32, chunk int) *Value {
 }
 
 // FusedAttention is HeadAttention as a single operation, which is faster and
-// needs less memory.  It's only for inference: Backpropagate fails if
-// gradients are needed through it.
+// needs less memory.  The scores aren't kept for Backpropagate, which computes
+// them again, a chunk of queries at a time.
 func FusedAttention(q, k, v *Value, scale float32) *Value {
 	if _, err := matmul.NewAttentionGeometry(q.Shape, k.Shape, v.Shape, q.Shape); err != nil {
 		panic(fmt.Sprintf("FusedAttention: %v", err))
@@ -121,6 +122,135 @@ func FusedAttention(q, k, v *Value, scale float32) *Value {
 		Shape: slices.Clone(q.Shape),
 		Scale: scale,
 	}
+}
+
+// attentionGradScores is about how many attention scores attentionBackprop
+// computes at once: 128 MiB of them, WebGPU's default limit for a binding.  It
+// has three tensors of that size.  (It's only a variable for tests.)
+var attentionGradScores = 1 << 25
+
+// attentionGradTile is what the number of queries in attentionBackprop's
+// chunks is a multiple of, but for the last: the GPU accelerators' largest
+// tiles.
+const attentionGradTile = 128
+
+// attentionBackprop adds the gradients of an OpAttention node into its
+// inputs' DJDY.  With S = scale Q Kᵀ, P = softmax(S) and Y = P V,
+//
+//	dV = Pᵀ dY    dP = dY Vᵀ    dQ = scale dS K    dK = scale dSᵀ Q
+//
+// and dS from dP by SoftmaxBackprop.  Each query has its own rows of S, P, dP
+// and dS, so it's computed for a chunk of queries at a time, adding up dV and
+// dK, without ever holding all of the scores.
+func attentionBackprop(acc toolbox.Accelerator, cur *Value, needsGrad map[*Value]bool) (err error) {
+	q, k, v := cur.X[0], cur.X[1], cur.X[2]
+	needQK := needsGrad[q] || needsGrad[k]
+	rank := len(q.Shape)
+	axis := rank - 2 // of the queries
+	batch, tq, tk := tensor.Size(q.Shape[:axis]), q.Shape[axis], k.Shape[axis]
+	if tensor.Size(q.Shape) == 0 {
+		return nil
+	}
+	chunk := max(attentionGradScores/(batch*tk)/attentionGradTile, 1) * attentionGradTile
+	chunk = min(chunk, tq)
+
+	var temps []toolbox.Tensor
+	free := func() {
+		for _, t := range temps {
+			acc.Free(t)
+		}
+		temps = nil
+	}
+	defer free()
+	// alloc allocates a tensor with n queries, each a row of length d.
+	alloc := func(n, d int) toolbox.Tensor {
+		if err != nil {
+			return nil
+		}
+		shape := slices.Clone(q.Shape)
+		shape[axis], shape[axis+1] = n, d
+		var t toolbox.Tensor
+		if t, err = acc.Alloc(shape...); err == nil {
+			temps = append(temps, t)
+		}
+		return t
+	}
+
+	// scores holds S, and then dP.  qc, dyc and dqc are the chunk's parts of
+	// Q, dY and dQ, if it isn't all of them.
+	var scores, probs, dScores, qc, dyc, dqc toolbox.Tensor
+	size := 0 // of the chunk they're allocated for
+	for start := 0; start < tq; start += chunk {
+		n := min(chunk, tq-start)
+		if n != size {
+			free()
+			size = n
+			d := q.Shape[axis+1]
+			scores, probs = alloc(n, tk), alloc(n, tk)
+			if needQK {
+				dScores = alloc(n, tk)
+			}
+			qc, dyc, dqc = q.Y, cur.DJDY, q.DJDY
+			if n < tq {
+				qc, dyc = alloc(n, d), alloc(n, d)
+				if needsGrad[q] {
+					dqc = alloc(n, d)
+				}
+			}
+			if err != nil {
+				return fmt.Errorf("while allocating attention's working memory: %w", err)
+			}
+		}
+		if n < tq {
+			if err := acc.Slice(q.Y, qc, axis, start, false); err != nil {
+				return err
+			}
+			if err := acc.Slice(cur.DJDY, dyc, axis, start, false); err != nil {
+				return err
+			}
+		}
+		if err := acc.MatMul(qc, k.Y, scores, matmul.Params{TransB: true, Scale: cur.Scale}); err != nil {
+			return err
+		}
+		if err := acc.Softmax(scores, probs); err != nil {
+			return err
+		}
+		if needsGrad[v] {
+			if err := acc.MatMul(probs, dyc, v.DJDY, matmul.Params{TransA: true, Accumulate: true}); err != nil {
+				return err
+			}
+		}
+		if !needQK {
+			continue
+		}
+		if err := acc.MatMul(dyc, v.Y, scores, matmul.Params{TransB: true}); err != nil {
+			return err
+		}
+		if err := acc.Zero(dScores); err != nil {
+			return err
+		}
+		if err := acc.SoftmaxBackprop(probs, scores, dScores); err != nil {
+			return err
+		}
+		if needsGrad[k] {
+			if err := acc.MatMul(dScores, qc, k.DJDY, matmul.Params{TransA: true, Scale: cur.Scale, Accumulate: true}); err != nil {
+				return err
+			}
+		}
+		if needsGrad[q] {
+			// All of dQ is accumulated into, but a chunk of it is computed
+			// on its own first.
+			if err := acc.MatMul(dScores, k.Y, dqc, matmul.Params{Scale: cur.Scale, Accumulate: n == tq}); err != nil {
+				return err
+			}
+			if n < tq {
+				if err := acc.SliceInto(dqc, q.DJDY, axis, start, true); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // GatedDeltaRule constructs an OpGatedDeltaRule node, Gated DeltaNet's

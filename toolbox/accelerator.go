@@ -141,7 +141,8 @@ type Accelerator interface {
 	//
 	// for each of a batch of heads.  It's the same as a MatMul, a Softmax and
 	// another MatMul, but needs less memory than their intermediate results,
-	// and can be faster.  It has no gradient operation.
+	// and can be faster.  It has no gradient operation of its own: autograd
+	// makes its gradient from the others.
 	//
 	// Shapes, with the same batch dimensions everywhere:
 	//   - q, y: (Batch..., Tq, D)

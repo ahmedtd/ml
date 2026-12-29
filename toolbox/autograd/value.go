@@ -1387,7 +1387,7 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 			}
 
 		case OpAttention:
-			err = fmt.Errorf("FusedAttention (value %d) has no gradient; use HeadAttention", cur.ID)
+			err = attentionBackprop(acc, cur, needsGrad)
 
 		case OpGatedDeltaRule:
 			err = fmt.Errorf("GatedDeltaRule (value %d) has no gradient", cur.ID)
