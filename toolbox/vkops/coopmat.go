@@ -67,6 +67,9 @@ func coopSources() ([]source, error) {
 	}{
 		{"matmul", []wgpuops.Binding{ro, ro, rw, uni}},
 		{"matmul-transb", []wgpuops.Binding{ro, ro, rw, uni}},
+		{"matmul-acc", []wgpuops.Binding{ro, ro, rw, uni}},
+		{"matmul-acc-transa", []wgpuops.Binding{ro, ro, rw, uni}},
+		{"matmul-acc-transb", []wgpuops.Binding{ro, ro, rw, uni}},
 	}
 	for _, name := range denseSPIRV {
 		files = append(files, struct {
@@ -102,6 +105,9 @@ const coopMinRows = 16
 type coopKernels struct {
 	matmul, matmulTransB *kernel
 
+	// These add to their output, as gradients are.
+	matmulAcc, matmulAccTransA, matmulAccTransB *kernel
+
 	// dense[f] reads w in format denseFormats[f].
 	dense [len(denseFormats)]*kernel
 
@@ -116,11 +122,31 @@ type coopKernels struct {
 	operands [3]*buffer
 }
 
-// SetBF16 sets whether Dense, MatMul and Attention may round their operands
-// to bfloat16, as PyTorch's autocast does, where the device has cooperative
-// matrices (see DeviceInfo).  The sums, and results, are still float32.  It's
-// off at first.  Gradient operations, and products that are transposed or
-// accumulated as gradients are, always use float32.
+// matmulFor returns the kernel for products with p's transposes and
+// accumulation, or nil if there isn't one: a transposed a is only for
+// gradients, and both transposed is only for gradients of those.
+func (k *coopKernels) matmulFor(p matmul.Params) *kernel {
+	switch [3]bool{p.TransA, p.TransB, p.Accumulate} {
+	case [3]bool{false, false, false}:
+		return k.matmul
+	case [3]bool{false, true, false}:
+		return k.matmulTransB
+	case [3]bool{false, false, true}:
+		return k.matmulAcc
+	case [3]bool{true, false, true}:
+		return k.matmulAccTransA
+	case [3]bool{false, true, true}:
+		return k.matmulAccTransB
+	}
+	return nil
+}
+
+// SetBF16 sets whether Dense, MatMul, Attention, BackpropDjdw and
+// BackpropDjdx may round their operands to bfloat16, as PyTorch's autocast
+// does, where the device has cooperative matrices (see DeviceInfo).  The
+// sums, and results, are still float32, so gradients accumulate in float32.
+// It's off at first.  Convolutions, and the products that matmulFor has no
+// kernel for, always use float32.
 //
 // While it's on, the accelerator keeps bfloat16 copies of the latest
 // product's operands; turning it off frees them, and Attention's working
@@ -207,12 +233,8 @@ func (acc *Accelerator) denseCoop(w, x tensor.Tensor, b, y *buffer, batchSize, i
 		uint32(batchSize), uint32(inputSize), uint32(outputSize))
 }
 
-// matMulCoop is MatMul on the cooperative matrix kernels.
-func (acc *Accelerator) matMulCoop(a, b tensor.Tensor, y *buffer, g matmul.Geometry) error {
-	k := acc.coop.matmul
-	if g.TransB {
-		k = acc.coop.matmulTransB
-	}
+// matMulCoop is MatMul on k, a cooperative matrix kernel from matmulFor.
+func (acc *Accelerator) matMulCoop(k *kernel, a, b tensor.Tensor, y *buffer, g matmul.Geometry) error {
 	wgX, wgY := ceilDiv(g.N, coopTileSize), ceilDiv(g.M, coopTileSize)
 	if err := acc.checkTiles(k.label, wgX, wgY, g.Batch); err != nil {
 		return err
@@ -221,7 +243,11 @@ func (acc *Accelerator) matMulCoop(a, b tensor.Tensor, y *buffer, g matmul.Geome
 	if err != nil {
 		return err
 	}
+	aStride := g.K
+	if g.TransA {
+		aStride = g.M
+	}
 	return acc.run(k, grid{uint32(wgX), uint32(wgY), uint32(g.Batch)}, append(bufs, y),
 		[]uint32{uint32(g.M), uint32(g.K), uint32(g.N), math.Float32bits(g.EffectiveScale()),
-			uint32(g.M * g.K), 0, uint32(g.K), uint32(g.M * g.N), 0}, false)
+			uint32(g.M * g.K), 0, uint32(aStride), uint32(g.M * g.N), 0}, false)
 }

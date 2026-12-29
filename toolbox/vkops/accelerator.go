@@ -324,6 +324,9 @@ func (acc *Accelerator) assignKernels() error {
 		}
 		acc.coop.matmul = get("coop-matmul")
 		acc.coop.matmulTransB = get("coop-matmul-transb")
+		acc.coop.matmulAcc = get("coop-matmul-acc")
+		acc.coop.matmulAccTransA = get("coop-matmul-acc-transa")
+		acc.coop.matmulAccTransB = get("coop-matmul-acc-transb")
 		acc.coop.softmax = get("softmax-bf16")
 		acc.coop.toBF16 = weightKernels{
 			f32:   get("f32-to-bf16"),

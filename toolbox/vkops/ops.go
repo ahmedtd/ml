@@ -8,6 +8,7 @@ import (
 	"math"
 
 	"github.com/ahmedtd/ml/toolbox/conv"
+	"github.com/ahmedtd/ml/toolbox/matmul"
 	"github.com/ahmedtd/ml/toolbox/tensor"
 	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
@@ -211,6 +212,13 @@ func (acc *Accelerator) BackpropDjdw(x, djdy, djdw tensor.Tensor) error {
 	if err := tensor.CheckBatchShape("djdy", djdy, x, outputSize); err != nil {
 		return err
 	}
+	if batchSize*inputSize*outputSize > 0 && acc.useCoop(outputSize) {
+		// djdw += transpose(djdy) x.
+		return acc.matMulCoop(acc.coop.matmulAccTransA, djdy, x, bufs[2], matmul.Geometry{
+			Params: matmul.Params{TransA: true, Accumulate: true},
+			Batch:  1, M: outputSize, K: batchSize, N: inputSize,
+		})
+	}
 	return acc.runTiled(acc.djdw, outputSize*inputSize,
 		ceilDiv(inputSize, tileSize), ceilDiv(outputSize, tileSize), bufs,
 		uint32(batchSize), uint32(inputSize), uint32(outputSize))
@@ -223,11 +231,6 @@ func (acc *Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.djdx, acc.djdxF16, acc.djdxBF16, acc.djdxF8, acc.djdxQ})
-	if err != nil {
-		return err
-	}
-	bufs = []*buffer{bufs[0], wb, bufs[1]}
 	batchSize, inputSize, outputSize, err := tensor.DenseShapes(w, djdx, "djdx")
 	if err != nil {
 		return err
@@ -235,6 +238,18 @@ func (acc *Accelerator) BackpropDjdx(djdy, w, djdx tensor.Tensor) error {
 	if err := tensor.CheckBatchShape("djdy", djdy, djdx, outputSize); err != nil {
 		return err
 	}
+	if batchSize*inputSize*outputSize > 0 && acc.useCoop(batchSize) {
+		// djdx += djdy w.
+		return acc.matMulCoop(acc.coop.matmulAcc, djdy, w, bufs[1], matmul.Geometry{
+			Params: matmul.Params{Accumulate: true},
+			Batch:  1, M: batchSize, K: outputSize, N: inputSize,
+		})
+	}
+	wb, k, err := acc.weightBuffer("w", w, weightKernels{acc.djdx, acc.djdxF16, acc.djdxBF16, acc.djdxF8, acc.djdxQ})
+	if err != nil {
+		return err
+	}
+	bufs = []*buffer{bufs[0], wb, bufs[1]}
 	return acc.runTiled(k, batchSize*inputSize,
 		ceilDiv(inputSize, tileSize), ceilDiv(batchSize, tileSize), bufs,
 		uint32(batchSize), uint32(inputSize), uint32(outputSize))

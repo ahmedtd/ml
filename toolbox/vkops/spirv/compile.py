@@ -19,6 +19,9 @@ VARIANTS = {
     "dense-f8b128": ["TRANSB", "BIAS", "B_F8B128"],
     "matmul": [],
     "matmul-transb": ["TRANSB"],
+    "matmul-acc": ["ACCUM"],
+    "matmul-acc-transa": ["ACCUM", "TRANSA"],
+    "matmul-acc-transb": ["ACCUM", "TRANSB"],
 }
 
 COMPUTE_SHADER = 2  # shaderc_compute_shader

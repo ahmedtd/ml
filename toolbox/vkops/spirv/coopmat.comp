@@ -8,12 +8,15 @@
 //
 //	y[i, j] = scale * sum_k a[i, k] * b[k, j] + bias[j]
 //
-// with a (M, K), y (M, N), and b stored as (N, K) if TRANSB and (K, N) if
-// not. The products are of bfloat16s; bias, y and the sum are f32. Macros:
+// (adding to y instead, if ACCUM) with y (M, N), a stored as (K, M) if TRANSA
+// and (M, K) if not, and b stored as (N, K) if TRANSB and (K, N) if not. The
+// products are of bfloat16s; bias, y and the sum are f32. Macros:
 //
+//	TRANSA  a is stored as (K, M)
 //	TRANSB  b is stored as (N, K)
 //	BIAS    there's a bias (and no scale or batches); otherwise there's a
 //	        scale, and the matrices are stacked in batches
+//	ACCUM   the products are added to y, as gradients are (without BIAS)
 //	B_F16, B_F8, B_F8B128
 //	        b is float16, F8E4M3 or F8B128 (see tensor.F8B128), not bfloat16
 //
@@ -63,7 +66,11 @@ layout(binding = 3) writeonly buffer YBuf { float y[]; };
 layout(binding = 4) uniform Params { uint M, K, N, pad; };
 #define aStride K
 #else
+#ifdef ACCUM
+layout(binding = 2) buffer YBuf { float y[]; };
+#else
 layout(binding = 2) writeonly buffer YBuf { float y[]; };
+#endif
 layout(binding = 3) uniform Params {
     uint M, K, N;
     float scale;
@@ -157,8 +164,9 @@ uint loadB(uint at) { return uint(b[at]); }
 uvec4 loadB8(uint at) { return bVec[at / VEC]; }
 #endif
 
-// aSlab holds a[i0.., k..], (TILE, S), and bSlab b[k.., j0..], which is
-// (TILE, S) if TRANSB and (S, TILE) if not. They're 0 outside the matrices.
+// aSlab holds a[i0.., k..], which is (S, TILE) if TRANSA and (TILE, S) if not,
+// and bSlab b[k.., j0..], which is (TILE, S) if TRANSB and (S, TILE) if not.
+// They're 0 outside the matrices.
 shared uvec4 aSlab[TILE * S / VEC];
 shared uvec4 bSlab[TILE * S / VEC];
 
@@ -234,7 +242,11 @@ void main() {
 
     for (uint k = 0; k < K; k += S) {
         barrier();
+#ifdef TRANSA
+        COPY_SLAB(aSlab, loadA, loadA8, aBase, aStride, k, i0, S, TILE, K, M)
+#else
         COPY_SLAB(aSlab, loadA, loadA8, aBase, aStride, i0, k, TILE, S, M, K)
+#endif
 #ifdef TRANSB
         COPY_SLAB(bSlab, loadB, loadB8, bBase, K, j0, k, TILE, S, N, K)
 #else
@@ -244,7 +256,11 @@ void main() {
 
         MatA ma[BLOCKS];
         [[unroll]] for (uint p = 0; p < BLOCKS; p++) {
+#ifdef TRANSA
+            coopMatLoad(ma[p], aSlab, (iSub + p * S) / VEC, TILE / VEC, COLS);
+#else
             coopMatLoad(ma[p], aSlab, (iSub + p * S) * S / VEC, S / VEC, ROWS);
+#endif
         }
         [[unroll]] for (uint q = 0; q < BLOCKS; q++) {
             MatB mb;
@@ -268,14 +284,24 @@ void main() {
             const MatY m = acc[p][q] * scale;
 #endif
             if (i + S <= M && j + S <= N) {
+#ifdef ACCUM
+                MatY y0;
+                coopMatLoad(y0, y, yBase + i * N + j, N, ROWS);
+                coopMatStore(y0 + m, y, yBase + i * N + j, N, ROWS);
+#else
                 coopMatStore(m, y, yBase + i * N + j, N, ROWS);
+#endif
             } else if (i < M && j < N) {
                 subgroupBarrier();
                 coopMatStore(m, stage, stageBase, S, ROWS);
                 subgroupBarrier();
                 FOR_STAGE {
                     if (i + r < M && j + c < N) {
+#ifdef ACCUM
+                        y[yBase + (i + r) * N + j + c] += stage[e];
+#else
                         y[yBase + (i + r) * N + j + c] = stage[e];
+#endif
                     }
                 }
                 subgroupBarrier();

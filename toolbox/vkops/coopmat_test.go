@@ -180,7 +180,8 @@ func TestMatMulBF16(t *testing.T) {
 	acc := newBF16Accelerator(t)
 	r := rand.New(rand.NewPCG(3, 4))
 	for _, c := range [][4]int{{1, 64, 16, 64}, {3, 128, 128, 192}, {2, 17, 15, 33}, {3, 65, 17, 63}, {2, 100, 100, 100}, {2, 8, 20, 70}} {
-		for _, p := range []matmul.Params{{}, {TransB: true, Scale: 0.125}, {TransA: true}, {Scale: -2, Accumulate: true}} {
+		for _, p := range []matmul.Params{{}, {TransB: true, Scale: 0.125}, {TransA: true}, {Scale: -2, Accumulate: true},
+			{TransA: true, Scale: 0.5, Accumulate: true}, {TransB: true, Accumulate: true}, {TransA: true, TransB: true, Accumulate: true}} {
 			t.Run(fmt.Sprintf("%v %+v", c, p), func(t *testing.T) {
 				batch, M, K, N := c[0], c[1], c[2], c[3]
 				as, bs := []int{batch, M, K}, []int{batch, K, N}
@@ -222,6 +223,91 @@ func TestMatMulBF16(t *testing.T) {
 					}
 				}
 				checkClose(t, got.V, want, mag)
+			})
+		}
+	}
+}
+
+// TestDenseBackpropBF16 checks that BackpropDjdw and BackpropDjdx, with the
+// cooperative matrix kernels and without, add the right products to what's
+// there, for each format of w.
+func TestDenseBackpropBF16(t *testing.T) {
+	acc := newBF16Accelerator(t)
+	r := rand.New(rand.NewPCG(5, 6))
+	for _, c := range [][3]int{{128, 64, 192}, {130, 33, 129}, {200, 100, 20}, {64, 17, 4}, {5, 40, 70}} {
+		B, I, O := c[0], c[1], c[2]
+		x, djdy := randomArray(r, 2, B/2, I), randomArray(r, 2, B/2, O)
+		if B%2 != 0 {
+			x, djdy = randomArray(r, B, I), randomArray(r, B, O)
+		}
+		xT, djdyT := upload(t, acc, x), upload(t, acc, djdy)
+		check := func(t *testing.T, y tensor.Tensor, y0 *array.AF32, M, K, N int, term func(i, k, j int) float64) {
+			t.Helper()
+			got := array.MakeAF32(y0.Shape...)
+			if err := acc.Download(got, y); err != nil {
+				t.Fatal(err)
+			}
+			want, mag := make([]float64, M*N), make([]float64, M*N)
+			for i := range M {
+				for j := range N {
+					s, m := float64(y0.V[i*N+j]), 0.0
+					for k := range K {
+						v := term(i, k, j)
+						s, m = s+v, m+math.Abs(v)
+					}
+					want[i*N+j], mag[i*N+j] = s, m
+				}
+			}
+			checkClose(t, got.V, want, mag)
+		}
+		t.Run(fmt.Sprintf("djdw %v", c), func(t *testing.T) {
+			y0 := randomArray(r, O, I)
+			y := upload(t, acc, y0)
+			if err := acc.BackpropDjdw(xT, djdyT, y); err != nil {
+				t.Fatal(err)
+			}
+			check(t, y, y0, O, B, I, func(i, k, j int) float64 { return float64(djdy.V[k*O+i]) * float64(x.V[k*I+j]) })
+		})
+		for _, dtype := range []tensor.DType{tensor.F32, tensor.F16, tensor.BF16, tensor.F8E4M3} {
+			t.Run(fmt.Sprintf("djdx %v %v", c, dtype), func(t *testing.T) {
+				wa := randomArray(r, O, I)
+				w, err := upload(t, acc, wa), error(nil)
+				bits := make([]uint16, O*I)
+				switch dtype {
+				case tensor.F16:
+					for i := range bits {
+						bits[i] = uint16(r.UintN(2)<<15 | r.UintN(0x4400)) // up to 4
+					}
+					array.F16ToF32(wa.V, bits)
+				case tensor.BF16:
+					for i := range bits {
+						bits[i] = toBF16(wa.V[i])
+					}
+					array.BF16ToF32(wa.V, bits)
+				case tensor.F8E4M3:
+					bits8 := make([]uint8, O*I)
+					for i := range bits8 {
+						bits8[i] = uint8(r.UintN(2)<<7 | r.UintN(0x48)) // up to 4
+					}
+					array.F8E4M3ToF32(wa.V, bits8)
+					if w, err = acc.Alloc8(O, I); err == nil {
+						err = acc.Upload8(w, bits8)
+					}
+				}
+				if dtype.Is16() {
+					if w, err = acc.Alloc16(dtype, O, I); err == nil {
+						err = acc.Upload16(w, bits)
+					}
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				y0 := randomArray(r, x.Shape...)
+				y := upload(t, acc, y0)
+				if err := acc.BackpropDjdx(djdyT, w, y); err != nil {
+					t.Fatal(err)
+				}
+				check(t, y, y0, B, O, I, func(i, k, j int) float64 { return float64(djdy.V[i*O+k]) * float64(wa.V[k*I+j]) })
 			})
 		}
 	}
@@ -281,6 +367,32 @@ func BenchmarkDense(b *testing.B) {
 				}
 				y := upload(b, acc, array.MakeAF32(T, O))
 				benchmarkProduct(b, acc, 2*T*I*O, func() error { return acc.Dense(w, x, bias, y) })
+			})
+		}
+	}
+}
+
+// BenchmarkDenseBackprop times the gradients of a MOSS-Image feed-forward
+// layer at 1024x1024, and of a rank 32 LoRA's matrix after it.
+func BenchmarkDenseBackprop(b *testing.B) {
+	const T, I, O, R = 4352, 3072, 16384, 32
+	for _, on := range []bool{false, true} {
+		b.Run(fmt.Sprintf("djdx bf16=%v", on), func(b *testing.B) {
+			acc := newBF16Accelerator(b)
+			acc.SetBF16(on)
+			w, err := acc.Alloc16(tensor.BF16, O, I)
+			if err != nil {
+				b.Fatal(err)
+			}
+			djdy, djdx := upload(b, acc, array.MakeAF32(T, O)), upload(b, acc, array.MakeAF32(T, I))
+			benchmarkProduct(b, acc, 2*T*I*O, func() error { return acc.BackpropDjdx(djdy, w, djdx) })
+		})
+		for _, in := range []int{R, I} {
+			b.Run(fmt.Sprintf("djdw in=%d bf16=%v", in, on), func(b *testing.B) {
+				acc := newBF16Accelerator(b)
+				acc.SetBF16(on)
+				x, djdy, djdw := upload(b, acc, array.MakeAF32(T, in)), upload(b, acc, array.MakeAF32(T, O)), upload(b, acc, array.MakeAF32(O, in))
+				benchmarkProduct(b, acc, float64(2*T*in*O), func() error { return acc.BackpropDjdw(x, djdy, djdw) })
 			})
 		}
 	}
