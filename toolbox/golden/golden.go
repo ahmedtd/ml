@@ -194,8 +194,8 @@ func Prompts(t testing.TB, f *array.SafeTensorsFile) []string {
 	return prompts
 }
 
-// Accelerators returns the accelerators to test on: simdops, and wgpuops if
-// a GPU is available.  With $GOLDEN_VULKAN set, it adds vkops, as "vulkan",
+// Accelerators returns the accelerators to test on: simdops, wgpuops if a GPU
+// is available, and mtlops, as "metal", on Apple silicon.  With $GOLDEN_VULKAN set, it adds vkops, as "vulkan",
 // if a Vulkan device is available.  (Not by default: each GPU accelerator
 // holds its own copy of a model's weights.)
 func Accelerators(t testing.TB) map[string]toolbox.Accelerator {
@@ -221,6 +221,7 @@ func Accelerators(t testing.TB) map[string]toolbox.Accelerator {
 			accs["vulkan"] = vacc
 		}
 	}
+	addMetal(t, accs)
 	return accs
 }
 

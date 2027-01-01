@@ -28,10 +28,15 @@ func BenchmarkDecodeGGUF(b *testing.B) {
 }
 
 func benchmarkDecode(b *testing.B, load func(toolbox.Accelerator) (*Model, error)) {
-	acc, ok := golden.Accelerators(b)["wgpu"]
-	if !ok {
-		b.Skip("no GPU")
+	accs := golden.Accelerators(b)
+	for _, name := range []string{"metal", "wgpu"} {
+		if acc, ok := accs[name]; ok {
+			b.Run(name, func(b *testing.B) { benchmarkDecodeOn(b, acc, load) })
+		}
 	}
+}
+
+func benchmarkDecodeOn(b *testing.B, acc toolbox.Accelerator, load func(toolbox.Accelerator) (*Model, error)) {
 	start := time.Now()
 	m, err := load(acc)
 	if err != nil {
@@ -68,6 +73,7 @@ func benchmarkDecode(b *testing.B, load func(toolbox.Accelerator) (*Model, error
 					b.Fatal(err)
 				}
 			}
+			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "tok/s")
 			b.ReportMetric(float64(n)/prompt.Seconds(), "prompt-tok/s")
 		})
 	}

@@ -543,8 +543,12 @@ type graph struct {
 	// Heads/KVHeads: see build.
 	maskSliding, maskGlobal *autograd.Value
 	// k[i] and v[i] are layer i's keys and values of the tokens, (1,
-	// KVHeads, n, HeadDim), to add to the cache.
+	// KVHeads, n, HeadDim), to add to the cache, unless inPlace.
 	k, v []*autograd.Value
+	// inPlace is whether the graph adds its token's keys and values to the
+	// cache itself, and attends to them there, rather than to a copy of the
+	// cache with them at the end.  Graphs for one token do.
+	inPlace bool
 	// logits are the scores of the token after the last one, divided by
 	// Softcap and passed through tanh if there's a Softcap, (1, 1,
 	// VocabSize).
@@ -572,7 +576,17 @@ func (m *Model) build(n int, c *kvCache) *graph {
 	}
 	gs := cfg.Heads / cfg.Sliding.KVHeads
 	gg := cfg.Heads / cfg.Full.KVHeads
+	inPlace := n == 1 && c != nil
+	extra := n // keys after the cache's
+	if inPlace {
+		extra = 0
+		if m.slotsSliding == nil {
+			m.slotsSliding = autograd.Zeros(1, cfg.Sliding.KVHeads, 1)
+			m.slotsGlobal = autograd.Zeros(1, cfg.Full.KVHeads, 1)
+		}
+	}
 	g := &graph{
+		inPlace:     inPlace,
 		n:           n,
 		cache:       cache,
 		embeddings:  autograd.Zeros(1, n, cfg.Width),
@@ -580,8 +594,8 @@ func (m *Model) build(n int, c *kvCache) *graph {
 		sinSliding:  autograd.Zeros(n, cfg.Sliding.HeadDim/2),
 		cosGlobal:   autograd.Zeros(n, cfg.Full.HeadDim/2),
 		sinGlobal:   autograd.Zeros(n, cfg.Full.HeadDim/2),
-		maskSliding: autograd.Zeros(gs*n, sliding+n),
-		maskGlobal:  autograd.Zeros(gg*n, cache+n),
+		maskSliding: autograd.Zeros(gs*n, sliding+extra),
+		maskGlobal:  autograd.Zeros(gg*n, cache+extra),
 	}
 
 	norm := func(x, w *autograd.Value) *autograd.Value { return autograd.RMSNorm(x, w, cfg.Eps) }
@@ -606,9 +620,9 @@ func (m *Model) build(n int, c *kvCache) *graph {
 	for i, l := range m.layers {
 		a := cfg.attention(l.global)
 		G, dh := cfg.Heads/a.KVHeads, a.HeadDim
-		cos, sin, mask := g.cosSliding, g.sinSliding, g.maskSliding
+		cos, sin, mask, slots := g.cosSliding, g.sinSliding, g.maskSliding, m.slotsSliding
 		if l.global {
-			cos, sin, mask = g.cosGlobal, g.sinGlobal, g.maskGlobal
+			cos, sin, mask, slots = g.cosGlobal, g.sinGlobal, g.maskGlobal, m.slotsGlobal
 		}
 
 		h := norm(x, l.inNorm)
@@ -623,8 +637,12 @@ func (m *Model) build(n int, c *kvCache) *graph {
 			vp = autograd.Reshape(linear(h, l.v), 1, n, a.KVHeads, dh)
 		}
 		v := byHead(autograd.Normalize(vp, cfg.Eps, false))
-		g.k, g.v = append(g.k, k), append(g.v, v)
-		if c != nil {
+		if inPlace {
+			k, v = autograd.AddRows(c.k[i], slots, k), autograd.AddRows(c.v[i], slots, v)
+		} else {
+			g.k, g.v = append(g.k, k), append(g.v, v)
+		}
+		if c != nil && !inPlace {
 			k, v = autograd.Concat(2, c.k[i], k), autograd.Concat(2, c.v[i], v)
 		}
 		scores := autograd.MatMul(q, k, matmul.Params{TransB: true, Scale: 1})
@@ -667,8 +685,8 @@ func (m *Model) set(g *graph, tokens []int, pos int) error {
 	for t := range blocks {
 		blocks[t] = m.imageAt(pos + t)
 	}
-	maskS := slidingMask(cfg.Heads/cfg.Sliding.KVHeads, g.n, slots, m.base, pos, cfg.Window, blocks)
-	maskG := globalMask(cfg.Heads/cfg.Full.KVHeads, g.n, g.cache, pos)
+	maskS := slidingMask(cfg.Heads/cfg.Sliding.KVHeads, g.n, slots, m.base, pos, cfg.Window, blocks, g.inPlace)
+	maskG := globalMask(cfg.Heads/cfg.Full.KVHeads, g.n, g.cache, pos, g.inPlace)
 	for _, in := range []struct {
 		v *autograd.Value
 		a *array.AF32
@@ -680,19 +698,39 @@ func (m *Model) set(g *graph, tokens []int, pos int) error {
 			return err
 		}
 	}
+	if !g.inPlace {
+		return nil
+	}
+	// The rows of the caches, seen as (KVHeads*size, HeadDim).
+	for _, s := range []struct {
+		v          *autograd.Value
+		size, slot int
+	}{{m.slotsSliding, m.cache.slidingSize, pos - m.base}, {m.slotsGlobal, m.cache.size, pos}} {
+		a := array.MakeAF32(s.v.Shape...)
+		for h := range a.V {
+			a.V[h] = float32(h*s.size + s.slot)
+		}
+		if err := s.v.Set(m.acc, a); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 // globalMask returns the attention mask of a global layer: query t*G+j, of
 // the token at position pos+t, sees the cached keys before pos, and the
-// graph's tokens up to itself.
-func globalMask(G, n, cache, pos int) *array.AF32 {
-	keys := cache + n
+// graph's tokens up to itself.  Those follow the cached keys, or, if inPlace,
+// are among them.
+func globalMask(G, n, cache, pos int, inPlace bool) *array.AF32 {
+	keys, end := cache+n, pos // end is the end of the cached keys
+	if inPlace {
+		keys, end = cache, pos+n
+	}
 	out := array.MakeAF32(G*n, keys)
 	for t := range n {
 		row := out.V[t*G*keys : (t*G+1)*keys]
 		for j := range row {
-			if j < cache && j >= pos || j >= cache && j-cache > t {
+			if j < cache && (j >= end || j > pos+t) || j >= cache && j-cache > t {
 				row[j] = autograd.MaskedScore
 			}
 		}
@@ -708,9 +746,13 @@ func globalMask(G, n, cache, pos int) *array.AF32 {
 // pos+t sees the keys of positions before it, back to window-1 before it,
 // and those of the other tokens of its image.  blocks[t] is the index of
 // the image of the token at pos+t, or -1; an image is never split between
-// the cache and the tokens.
-func slidingMask(G, n, slots, base, pos, window int, blocks []int) *array.AF32 {
-	keys := slots + n
+// the cache and the tokens.  The tokens' keys follow the cached ones, or, if
+// inPlace, which is for one token, are among them.
+func slidingMask(G, n, slots, base, pos, window int, blocks []int, inPlace bool) *array.AF32 {
+	keys, end := slots+n, pos // end is the end of the cached positions
+	if inPlace {
+		keys, end = slots, pos+n
+	}
 	out := array.MakeAF32(G*n, keys)
 	for t := range n {
 		q := pos + t
@@ -720,7 +762,7 @@ func slidingMask(G, n, slots, base, pos, window int, blocks []int) *array.AF32 {
 			if j >= slots {
 				k = pos + j - slots
 			}
-			if k > q || q-k >= window || j < slots && k >= pos {
+			if k > q || q-k >= window || j < slots && k >= end {
 				row[j] = autograd.MaskedScore
 			}
 			if j >= slots && blocks[t] >= 0 && blocks[j-slots] == blocks[t] {
@@ -973,6 +1015,8 @@ func (m *Model) append(tokens []int) ([]float32, error) {
 		return nil, err
 	}
 	roots := slices.Concat(g.k, g.v, []*autograd.Value{g.logits})
+	// Even if it fails, the graph may write to the cache.
+	m.written = m.pos + n
 	if err := in.Infer(roots); err != nil {
 		return nil, err
 	}
@@ -980,7 +1024,6 @@ func (m *Model) append(tokens []int) ([]float32, error) {
 		return nil, err
 	}
 	m.pos += n
-	m.written = m.pos
 	m.ran += n
 	m.tokens = append(m.tokens, tokens...)
 	logits := array.MakeAF32(g.logits.Shape...)
@@ -991,66 +1034,27 @@ func (m *Model) append(tokens []int) ([]float32, error) {
 }
 
 // write copies the keys and values of a graph's tokens into the cache, at
-// m.pos.
+// m.pos, unless the graph did so itself.
 //
-// For one token, the position changes at every step, and wgpuops sets up a
-// SliceInto for each start it's given, which would take longer than the
-// step.  So the keys and values are added into their cache rows, which are
-// zero, with EmbeddingBackpropDjdw, which takes the rows as data: each
-// cache, (1, KVHeads, size, HeadDim), is briefly reshaped to (KVHeads*size,
-// HeadDim) for it, without copying.
+// Graphs for one token do, with AddRows, which adds them into their cache rows,
+// which are zero.  That takes the rows as data: the position changes at every
+// step, and wgpuops sets up a SliceInto for each start it's given, which would
+// take longer than the step.
 func (m *Model) write(g *graph) error {
-	c := m.cache
-	slot := m.pos - m.base
-	if g.n > 1 {
-		for i, l := range m.layers {
-			at := slot
-			if l.global {
-				at = m.pos
-			}
-			if err := m.acc.SliceInto(g.k[i].Y, c.k[i].Y, 2, at, false); err != nil {
-				return err
-			}
-			if err := m.acc.SliceInto(g.v[i].Y, c.v[i].Y, 2, at, false); err != nil {
-				return err
-			}
-		}
+	if g.inPlace {
 		return nil
 	}
-	cfg := m.Config
-	if m.slotsSliding == nil {
-		m.slotsSliding = autograd.Zeros(1, cfg.Sliding.KVHeads, 1)
-		m.slotsGlobal = autograd.Zeros(1, cfg.Full.KVHeads, 1)
-	}
-	for _, s := range []struct {
-		v          *autograd.Value
-		size, slot int
-	}{{m.slotsSliding, c.slidingSize, slot}, {m.slotsGlobal, c.size, m.pos}} {
-		a := array.MakeAF32(s.v.Shape...)
-		for h := range a.V {
-			a.V[h] = float32(h*s.size + s.slot)
+	c := m.cache
+	for i, l := range m.layers {
+		at := m.pos - m.base
+		if l.global {
+			at = m.pos
 		}
-		if err := s.v.Set(m.acc, a); err != nil {
+		if err := m.acc.SliceInto(g.k[i].Y, c.k[i].Y, 2, at, false); err != nil {
 			return err
 		}
-	}
-	for i, l := range m.layers {
-		a, slots, size := cfg.Sliding, m.slotsSliding, c.slidingSize
-		if l.global {
-			a, slots, size = cfg.Full, m.slotsGlobal, c.size
-		}
-		for _, kv := range [][2]*autograd.Value{{g.k[i], c.k[i]}, {g.v[i], c.v[i]}} {
-			rows, err := m.acc.Reshape(kv[1].Y, a.KVHeads*size, a.HeadDim)
-			if err != nil {
-				return err
-			}
-			kv[1].Y = rows
-			if err := m.acc.EmbeddingBackpropDjdw(slots.Y, kv[0].Y, rows); err != nil {
-				return err
-			}
-			if kv[1].Y, err = m.acc.Reshape(rows, 1, a.KVHeads, size, a.HeadDim); err != nil {
-				return err
-			}
+		if err := m.acc.SliceInto(g.v[i].Y, c.v[i].Y, 2, at, false); err != nil {
+			return err
 		}
 	}
 	return nil

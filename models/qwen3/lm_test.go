@@ -282,10 +282,15 @@ func testChatMatchesHF(t *testing.T, acc toolbox.Accelerator, path string, cfg C
 // steps (30x), since each adds to the context.
 func BenchmarkDecode(b *testing.B) {
 	dir := qwen3_4BDir(b)
-	acc, ok := golden.Accelerators(b)["wgpu"]
-	if !ok {
-		b.Skip("no GPU")
+	accs := golden.Accelerators(b)
+	for _, name := range []string{"metal", "wgpu"} {
+		if acc, ok := accs[name]; ok {
+			b.Run(name, func(b *testing.B) { benchmarkDecode(b, acc, dir) })
+		}
 	}
+}
+
+func benchmarkDecode(b *testing.B, acc toolbox.Accelerator, dir string) {
 	m, err := Load(acc, dir, Qwen3_4B)
 	if err != nil {
 		b.Fatal(err)
@@ -317,6 +322,7 @@ func BenchmarkDecode(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "tok/s")
 		})
 	}
 }

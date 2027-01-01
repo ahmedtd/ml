@@ -333,8 +333,12 @@ type graph struct {
 	// Heads/KVHeads: see build.
 	mask *autograd.Value
 	// k[i] and v[i] are layer i's keys and values of the tokens, (1,
-	// KVHeads, n, HeadDim), to add to the cache.
+	// KVHeads, n, HeadDim), to add to the cache, unless inPlace.
 	k, v []*autograd.Value
+	// inPlace is whether the graph adds its token's keys and values to the
+	// cache itself, and attends to them there, rather than to a copy of the
+	// cache with them at the end. Graphs for one token do.
+	inPlace bool
 	// logits are the scores of the token after the last one, (1, 1,
 	// VocabSize), with Head.
 	logits *autograd.Value
@@ -367,13 +371,22 @@ func (e *Model) build(n int, c *kvCache) *graph {
 		cache = c.size
 	}
 	G, dh := cfg.Heads/cfg.KVHeads, cfg.HeadDim
+	inPlace := n == 1 && c != nil
+	keys := cache + n
+	if inPlace {
+		keys = cache
+		if e.slots == nil {
+			e.slots = autograd.Zeros(1, cfg.KVHeads, 1)
+		}
+	}
 	g := &graph{
-		n:      n,
-		cache:  cache,
-		hidden: []*autograd.Value{autograd.Zeros(1, n, cfg.Width)},
-		cos:    autograd.Zeros(n, dh/2),
-		sin:    autograd.Zeros(n, dh/2),
-		mask:   autograd.Zeros(G*n, cache+n),
+		inPlace: inPlace,
+		n:       n,
+		cache:   cache,
+		hidden:  []*autograd.Value{autograd.Zeros(1, n, cfg.Width)},
+		cos:     autograd.Zeros(n, dh/2),
+		sin:     autograd.Zeros(n, dh/2),
+		mask:    autograd.Zeros(G*n, keys),
 	}
 	scale := float32(1 / math.Sqrt(float64(dh)))
 
@@ -403,8 +416,12 @@ func (e *Model) build(n int, c *kvCache) *graph {
 		q = autograd.Reshape(autograd.Permute(q, 0, 2, 1, 3, 4), 1, cfg.KVHeads, n*G, dh)
 		k := byHead(heads(linear(h, l.k), l.kNorm, cfg.KVHeads))
 		v := byHead(autograd.Reshape(linear(h, l.v), 1, n, cfg.KVHeads, dh))
-		g.k, g.v = append(g.k, k), append(g.v, v)
-		if c != nil {
+		if inPlace {
+			k, v = autograd.AddRows(c.k[i], e.slots, k), autograd.AddRows(c.v[i], e.slots, v)
+		} else {
+			g.k, g.v = append(g.k, k), append(g.v, v)
+		}
+		if c != nil && !inPlace {
 			k, v = autograd.Concat(2, c.k[i], k), autograd.Concat(2, c.v[i], v)
 		}
 		scores := autograd.MatMul(q, k, matmul.Params{TransB: true, Scale: scale})
@@ -441,24 +458,35 @@ func (e *Model) set(g *graph, tokens []int, pos int) error {
 	for _, in := range []struct {
 		v *autograd.Value
 		a *array.AF32
-	}{{g.hidden[0], x}, {g.cos, cos}, {g.sin, sin}, {g.mask, mask(G, g.n, g.cache, pos)}} {
+	}{{g.hidden[0], x}, {g.cos, cos}, {g.sin, sin}, {g.mask, mask(G, g.n, g.cache, pos, g.inPlace)}} {
 		if err := in.v.Set(e.acc, in.a); err != nil {
 			return err
 		}
 	}
-	return nil
+	if !g.inPlace {
+		return nil
+	}
+	// The rows of the caches, seen as (KVHeads*size, HeadDim).
+	slots := array.MakeAF32(e.slots.Shape...)
+	for h := range slots.V {
+		slots.V[h] = float32(h*g.cache + pos)
+	}
+	return e.slots.Set(e.acc, slots)
 }
 
 // mask returns the attention mask of a graph: query t*G+j, of the token at
 // position pos+t, sees the cached keys before pos, and the graph's tokens up
-// to itself.
-func mask(G, n, cache, pos int) *array.AF32 {
-	keys := cache + n
+// to itself. Those follow the cached keys, or, if inPlace, are among them.
+func mask(G, n, cache, pos int, inPlace bool) *array.AF32 {
+	keys, end := cache+n, pos // end is the end of the cached keys
+	if inPlace {
+		keys, end = cache, pos+n
+	}
 	m := array.MakeAF32(G*n, keys)
 	for t := range n {
 		row := make([]float32, keys)
 		for j := range row {
-			if j < cache && j >= pos || j >= cache && j-cache > t {
+			if j < cache && (j >= end || j > pos+t) || j >= cache && j-cache > t {
 				row[j] = autograd.MaskedScore
 			}
 		}
@@ -598,6 +626,8 @@ func (e *Model) append(tokens []int) ([]float32, error) {
 		return nil, err
 	}
 	roots := slices.Concat(g.k, g.v, []*autograd.Value{g.logits})
+	// Even if it fails, the graph may write to the cache.
+	e.written = e.pos + n
 	if err := in.Infer(roots); err != nil {
 		return nil, err
 	}
@@ -605,7 +635,6 @@ func (e *Model) append(tokens []int) ([]float32, error) {
 		return nil, err
 	}
 	e.pos += n
-	e.written = e.pos
 	logits := array.MakeAF32(g.logits.Shape...)
 	if err := g.logits.Get(logits); err != nil {
 		return nil, err
@@ -614,50 +643,22 @@ func (e *Model) append(tokens []int) ([]float32, error) {
 }
 
 // write copies the keys and values of a graph's tokens into the cache, at
-// e.pos.
+// e.pos, unless the graph did so itself.
 //
-// For one token, the position changes at every step, and wgpuops sets up a
-// SliceInto for each start it's given, which would take longer than the
-// step. So the keys and values are added into their cache rows, which are
-// zero, with EmbeddingBackpropDjdw, which takes the rows as data: each
-// cache, (1, KVHeads, size, HeadDim), is briefly reshaped to (KVHeads*size,
-// HeadDim) for it, without copying.
+// Graphs for one token do, with AddRows, which adds them into their cache
+// rows, which are zero. That takes the rows as data: the position changes at
+// every step, and wgpuops sets up a SliceInto for each start it's given, which
+// would take longer than the step.
 func (e *Model) write(g *graph) error {
-	if g.n > 1 {
-		for i := range e.layers {
-			if err := e.acc.SliceInto(g.k[i].Y, e.cache.k[i].Y, 2, e.pos, false); err != nil {
-				return err
-			}
-			if err := e.acc.SliceInto(g.v[i].Y, e.cache.v[i].Y, 2, e.pos, false); err != nil {
-				return err
-			}
-		}
+	if g.inPlace {
 		return nil
 	}
-	cfg, size := e.Config, e.cache.size
-	if e.slots == nil {
-		e.slots = autograd.Zeros(1, cfg.KVHeads, 1)
-	}
-	slots := array.MakeAF32(e.slots.Shape...)
-	for h := range cfg.KVHeads {
-		slots.V[h] = float32(h*size + e.pos)
-	}
-	if err := e.slots.Set(e.acc, slots); err != nil {
-		return err
-	}
 	for i := range e.layers {
-		for _, kv := range [][2]*autograd.Value{{g.k[i], e.cache.k[i]}, {g.v[i], e.cache.v[i]}} {
-			rows, err := e.acc.Reshape(kv[1].Y, cfg.KVHeads*size, cfg.HeadDim)
-			if err != nil {
-				return err
-			}
-			kv[1].Y = rows
-			if err := e.acc.EmbeddingBackpropDjdw(e.slots.Y, kv[0].Y, rows); err != nil {
-				return err
-			}
-			if kv[1].Y, err = e.acc.Reshape(rows, 1, cfg.KVHeads, size, cfg.HeadDim); err != nil {
-				return err
-			}
+		if err := e.acc.SliceInto(g.k[i].Y, e.cache.k[i].Y, 2, e.pos, false); err != nil {
+			return err
+		}
+		if err := e.acc.SliceInto(g.v[i].Y, e.cache.v[i].Y, 2, e.pos, false); err != nil {
+			return err
 		}
 	}
 	return nil

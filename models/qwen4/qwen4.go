@@ -101,7 +101,6 @@ type Model struct {
 	cache   *kvCache
 	written int               // positions of the cache that may be nonzero
 	slots   *autograd.Value   // cache rows to write one token's keys and values to
-	slotsAt [2]int            // the cache size and position that slots are for
 	conv    []*autograd.Value // linear layers' convolution inputs, (ConvKernel-1, convDim)
 	ssm     []*autograd.Value // linear layers' DeltaNet state, (LinearValueHeads, LinearKeyDim, LinearValueDim)
 	pleConv *autograd.Value   // PLE's convolution inputs, (pleHistory, Streams*Width)
@@ -532,7 +531,12 @@ type graphs struct {
 	res      *autograd.Value // the residual streams, (n, Streams*Width), carried from layer to layer
 	emb      *autograd.Value // PLE's embeddings of the tokens, (n, PLEDim)
 	cos, sin *autograd.Value // the rotations of the tokens' positions, (n, HeadDim/2)
-	mask     *autograd.Value // which keys each query sees, (G*n, cache+n)
+	mask     *autograd.Value // which keys each query sees, (G*n, cache+n), or (G, cache) if inPlace
+
+	// inPlace is whether the graphs add their token's keys and values to the
+	// cache themselves, and attend to them there, rather than to a copy of
+	// the cache with them at the end. Graphs for one token do.
+	inPlace bool
 
 	layers []*layerGraphs
 	// The experts, by the sizes of their batches (see expertGraph), which
@@ -563,7 +567,7 @@ type layerGraphs struct {
 	// others' are added.
 	rA, x, inj2, route, sh *autograd.Value
 	conv, pleConv          *autograd.Value // new convolution states, to copy into the model's
-	k, v                   *autograd.Value // the tokens' keys and values, (1, KVHeads, n, HeadDim)
+	k, v                   *autograd.Value // the tokens' keys and values, (1, KVHeads, n, HeadDim), unless inPlace
 
 	// The residual after the experts.
 	rAIn, inj2In, shIn *autograd.Value // borrowing rA, inj2 and sh
@@ -637,15 +641,24 @@ func leaf(shape ...int) *autograd.Value { return autograd.Zeros(shape...) }
 func (m *Model) build(n, cache int, all bool) *graphs {
 	c := m.Config
 	G := c.Heads / c.KVHeads
+	inPlace := n == 1 && cache > 0
+	keys := cache + n
+	if inPlace {
+		keys = cache
+		if m.slots == nil {
+			m.slots = autograd.Zeros(1, c.KVHeads, 1)
+			m.shared[m.slots] = true
+		}
+	}
 	g := &graphs{
-		n: n, cache: cache,
+		n: n, cache: cache, inPlace: inPlace,
 		in:      autograd.NewInferrer(m.acc),
 		xIn:     leaf(n, c.Width),
 		experts: map[string]*expertGraph{},
 		res:     leaf(n, c.mixed()),
 		cos:     leaf(n, c.HeadDim/2),
 		sin:     leaf(n, c.HeadDim/2),
-		mask:    leaf(G*n, cache+n),
+		mask:    leaf(G*n, keys),
 	}
 	if m.ple != nil {
 		g.emb = leaf(n, c.PLEDim)
@@ -823,7 +836,10 @@ func (m *Model) buildAttention(g *graphs, i int, h *autograd.Value) (out, k, v *
 	k = byHead(rope(autograd.Reshape(m.linear(h, l.k), n, c.KVHeads, dh), l.kNorm, c.KVHeads))
 	v = byHead(autograd.Reshape(m.linear(h, l.v), n, c.KVHeads, dh))
 	keys, values := k, v
-	if g.cache > 0 {
+	if g.inPlace {
+		keys, values = autograd.AddRows(m.cache.k[i], m.slots, k), autograd.AddRows(m.cache.v[i], m.slots, v)
+		k, v = nil, nil
+	} else if g.cache > 0 {
 		keys, values = autograd.Concat(2, m.cache.k[i], k), autograd.Concat(2, m.cache.v[i], v)
 	}
 	q = autograd.Reshape(autograd.Permute(autograd.Reshape(q, 1, n, c.KVHeads, G, dh), 0, 2, 1, 3, 4), 1, c.KVHeads, n*G, dh)
@@ -858,9 +874,13 @@ func ropeTables(c Config, pos, n int) (cos, sin *array.AF32) {
 
 // mask returns the attention mask of a graph of n tokens at positions from
 // pos, after a cache of the given size (or none): query t*G+j sees the keys
-// that allowed(t) says, of positions up to pos+t, nil meaning all of them.
-func mask(G, n, cache, pos int, allowed func(t int) []bool) *array.AF32 {
-	keys := cache + n
+// that allowed(t) says, of positions up to pos+t, nil meaning all of them. The
+// tokens' keys follow the cached ones, or, if inPlace, are among them.
+func mask(G, n, cache, pos int, inPlace bool, allowed func(t int) []bool) *array.AF32 {
+	keys, end := cache+n, pos // end is the end of the cached keys
+	if inPlace {
+		keys, end = cache, pos+n
+	}
 	out := array.MakeAF32(G*n, keys)
 	for t := range n {
 		row := out.V[t*G*keys:][:keys]
@@ -872,7 +892,7 @@ func mask(G, n, cache, pos int, allowed func(t int) []bool) *array.AF32 {
 			p := j // the key's position
 			if j >= cache {
 				p = pos + j - cache
-			} else if j >= pos {
+			} else if j >= end {
 				row[j] = autograd.MaskedScore
 				continue
 			}
@@ -1035,7 +1055,7 @@ func (m *Model) step(tokens []int, all bool) (*array.AF32, error) {
 		inputs = append(inputs, struct {
 			v *autograd.Value
 			a *array.AF32
-		}{g.mask, mask(G, n, cache, pos, nil)})
+		}{g.mask, mask(G, n, cache, pos, g.inPlace, nil)})
 	}
 	if m.ple != nil {
 		inputs = append(inputs, struct {
@@ -1048,6 +1068,19 @@ func (m *Model) step(tokens []int, all bool) (*array.AF32, error) {
 			return nil, err
 		}
 	}
+
+	if g.inPlace {
+		// The rows of the caches, seen as (KVHeads*size, HeadDim).
+		slots := array.MakeAF32(m.slots.Shape...)
+		for h := range slots.V {
+			slots.V[h] = float32(h*cache + pos)
+		}
+		if err := m.slots.Set(m.acc, slots); err != nil {
+			return nil, err
+		}
+	}
+	// Even if it fails, a layer may write to the cache.
+	m.written = pos + n
 
 	for i := range m.layers {
 		if err := m.runLayer(g, i, pos, needQSA); err != nil {
@@ -1109,7 +1142,9 @@ func (m *Model) runLayer(g *graphs, i, pos int, needQSA bool) error {
 				return err
 			}
 		}
-		roots = append(roots, lg.k, lg.v)
+		if !g.inPlace {
+			roots = append(roots, lg.k, lg.v)
+		}
 	}
 	roots = append(roots, lg.rA, lg.x, lg.inj2, lg.route, lg.sh)
 	for _, v := range []*autograd.Value{lg.conv, lg.pleConv} {
@@ -1197,7 +1232,7 @@ func (m *Model) chooseKeys(g *graphs, i, pos int) error {
 		indexQueries(c, q, m.layers[i].indexQNorm, pos+t)
 		return m.qsa[i].allowed(c, q, pos+t)
 	}
-	return g.mask.Set(m.acc, mask(c.Heads/c.KVHeads, n, g.cache, pos, allowed))
+	return g.mask.Set(m.acc, mask(c.Heads/c.KVHeads, n, g.cache, pos, g.inPlace, allowed))
 }
 
 // route returns the experts that each token goes to, and their weights, as
@@ -1349,55 +1384,21 @@ func (m *Model) buildExperts(g *graphs, batches []*expertBatch) *expertGraph {
 }
 
 // write copies the keys and values of layer i's tokens, in g, into the
-// cache, at m.pos.
+// cache, at m.pos, unless the graph did so itself.
 //
-// For one token, the position changes at every step, and wgpuops sets up a
-// SliceInto for each start it's given, which would take longer than the
-// step. So the keys and values are added into their cache rows, which are
-// zero, with EmbeddingBackpropDjdw, which takes the rows as data: each
-// cache, (1, KVHeads, size, HeadDim), is briefly reshaped to (KVHeads*size,
-// HeadDim) for it, without copying. (As in package qwen3.)
+// Graphs for one token do, with AddRows, which adds them into their cache
+// rows, which are zero. That takes the rows as data: the position changes at
+// every step, and wgpuops sets up a SliceInto for each start it's given, which
+// would take longer than the step. (As in package qwen3.)
 func (m *Model) write(g *graphs, i int) error {
-	c, size, lg := m.Config, m.cache.size, g.layers[i]
-	m.written = max(m.written, m.pos+g.n)
-	if g.n > 1 {
-		if err := m.acc.SliceInto(lg.k.Y, m.cache.k[i].Y, 2, m.pos, false); err != nil {
-			return err
-		}
-		return m.acc.SliceInto(lg.v.Y, m.cache.v[i].Y, 2, m.pos, false)
+	if g.inPlace {
+		return nil
 	}
-	if m.slots == nil {
-		m.slots = autograd.Zeros(1, c.KVHeads, 1)
-		m.shared[m.slots] = true
-		slots := array.MakeAF32(m.slots.Shape...)
-		if err := m.slots.Set(m.acc, slots); err != nil {
-			return err
-		}
+	lg := g.layers[i]
+	if err := m.acc.SliceInto(lg.k.Y, m.cache.k[i].Y, 2, m.pos, false); err != nil {
+		return err
 	}
-	if m.slotsAt != [2]int{size, m.pos} {
-		slots := array.MakeAF32(m.slots.Shape...)
-		for h := range c.KVHeads {
-			slots.V[h] = float32(h*size + m.pos)
-		}
-		if err := m.slots.Set(m.acc, slots); err != nil {
-			return err
-		}
-		m.slotsAt = [2]int{size, m.pos}
-	}
-	for _, kv := range [][2]*autograd.Value{{lg.k, m.cache.k[i]}, {lg.v, m.cache.v[i]}} {
-		rows, err := m.acc.Reshape(kv[1].Y, c.KVHeads*size, c.HeadDim)
-		if err != nil {
-			return err
-		}
-		kv[1].Y = rows
-		if err := m.acc.EmbeddingBackpropDjdw(m.slots.Y, kv[0].Y, rows); err != nil {
-			return err
-		}
-		if kv[1].Y, err = m.acc.Reshape(rows, 1, c.KVHeads, size, c.HeadDim); err != nil {
-			return err
-		}
-	}
-	return nil
+	return m.acc.SliceInto(lg.v.Y, m.cache.v[i].Y, 2, m.pos, false)
 }
 
 // clearAfter zeroes the cache's positions from pos to m.written.
@@ -1517,7 +1518,7 @@ func (m *Model) Close() {
 		vs = append(vs, v)
 	}
 	autograd.Release(vs...)
-	m.steps, m.cache, m.tokens, m.pos, m.written, m.slots, m.slotsAt = nil, nil, nil, 0, 0, nil, [2]int{}
+	m.steps, m.cache, m.tokens, m.pos, m.written, m.slots = nil, nil, nil, 0, 0, nil
 	m.layers, m.head, m.shared = nil, nil, nil
 	m.file.Close()
 	m.file = nil

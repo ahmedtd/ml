@@ -39,6 +39,7 @@ const (
 	OpGatedDeltaRule
 	OpConvTranspose2D
 	OpLSTM
+	OpAddRows
 )
 
 // Value is a node in a computation graph.
@@ -992,7 +993,7 @@ func (in *Inferrer) Infer(roots []*Value) error {
 	// graph runs again, they go back to the pool at the end.
 	demand := map[int]int{}
 	needsTensor := func(v *Value) bool {
-		return v.acc == nil && v.Op != OpConcrete && !slices.Contains(roots, v)
+		return v.acc == nil && v.Op != OpConcrete && v.Op != OpAddRows && !slices.Contains(roots, v)
 	}
 	for _, cur := range order {
 		if needsTensor(cur) {
@@ -1021,7 +1022,35 @@ func (in *Inferrer) Infer(roots []*Value) error {
 		}
 	}()
 
+	// retire records that cur has read its inputs, recycling the tensors of
+	// those with no readers left.
+	retire := func(cur *Value) {
+		for _, inp := range distinct(cur.X) {
+			pending[inp]--
+			if pending[inp] == 0 && recycled[inp] {
+				if k := key(inp.Shape); demand[k] > 0 {
+					pool[k] = append(pool[k], inp.Y)
+				} else {
+					idle = append(idle, inp.Y)
+				}
+				inp.acc, inp.Y = nil, nil
+			}
+		}
+	}
+
 	for _, cur := range order {
+		if cur.Op == OpAddRows {
+			if slices.Contains(roots, cur) {
+				return fmt.Errorf("value %d is a root, but AddRows has no tensor of its own", cur.ID)
+			}
+			if err := addRows(acc, cur); err != nil {
+				return fmt.Errorf("while evaluating value %d (AddRows): %w", cur.ID, err)
+			}
+			// It only borrows its input's tensor while the graph runs.
+			defer func() { cur.acc, cur.Y = nil, nil }()
+			retire(cur)
+			continue
+		}
 		if fused[cur] {
 			// Take the product from the OpNormalize node, which has no
 			// other consumer, as a reshape takes its input's tensor.
@@ -1095,17 +1124,7 @@ func (in *Inferrer) Infer(roots []*Value) error {
 		} else if err := evaluate(acc, cur); err != nil {
 			return err
 		}
-		for _, inp := range distinct(cur.X) {
-			pending[inp]--
-			if pending[inp] == 0 && recycled[inp] {
-				if k := key(inp.Shape); demand[k] > 0 {
-					pool[k] = append(pool[k], inp.Y)
-				} else {
-					idle = append(idle, inp.Y)
-				}
-				inp.acc, inp.Y = nil, nil
-			}
-		}
+		retire(cur)
 	}
 	return nil
 }
@@ -1221,6 +1240,9 @@ func evaluate(acc toolbox.Accelerator, cur *Value) error {
 			}
 			start += x.Shape[cur.Axis]
 		}
+
+	case OpAddRows:
+		err = fmt.Errorf("AddRows is only for Infer")
 
 	default:
 		err = fmt.Errorf("unknown op %v", cur.Op)
@@ -1394,6 +1416,9 @@ func Backpropagate(acc toolbox.Accelerator, roots []*Value) error {
 
 		case OpLSTM:
 			err = fmt.Errorf("LSTM (value %d) has no gradient", cur.ID)
+
+		case OpAddRows:
+			err = fmt.Errorf("AddRows (value %d) has no gradient", cur.ID)
 
 		case OpConcat:
 			start := 0
