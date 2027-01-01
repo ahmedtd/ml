@@ -1,6 +1,8 @@
-// The page: the conversation, and a box to add to it.
+// The page: a list of conversations, and one of them, with a box to add to it.
 
-import {send, stop, useConversation} from './api.js';
+import {imageURL, newConversation, send, stop, useConversation} from './api.js';
+import {ModelButton, SystemPrompt, Tools} from './settings.js';
+import {Sidebar} from './sidebar.js';
 
 const e = React.createElement;
 const {useEffect, useLayoutEffect, useRef, useState} = React;
@@ -22,15 +24,15 @@ const ToolResult = ({content}) => {
            e('pre', {}, content));
 };
 
-const Message = ({message, queued, live}) => {
+const Message = ({id, message, queued, live}) => {
   const {role, thinking, content, images, toolCalls, toolName} = message;
   const empty = !thinking && !content && toolCalls.length === 0 && images.length === 0;
   return e('article', {className: `message ${role}${queued ? ' queued' : ''}`},
            e('h2', {}, toolName ? `${role}: ${toolName}` : role, queued ? ' (waiting for the reply)' : null),
            images.length === 0 ? null :
-             e('div', {className: 'images'}, images.map((id, i) =>
-               e('a', {key: i, href: `api/images/${id}`, target: '_blank', rel: 'noreferrer'},
-                 e('img', {src: `api/images/${id}`, alt: 'Attached image'})))),
+             e('div', {className: 'images'}, images.map((image, i) =>
+               e('a', {key: i, href: imageURL(id, image), target: '_blank', rel: 'noreferrer'},
+                 e('img', {src: imageURL(id, image), alt: 'Attached image'})))),
            thinking ? e('details', {className: 'thinking', open: true},
                         e('summary', {}, 'Thinking'), e('div', {className: 'text'}, thinking.trim())) : null,
            role === 'tool' ? e(ToolResult, {content}) :
@@ -44,7 +46,7 @@ const Message = ({message, queued, live}) => {
 // needn't be rendered again for each token.
 const MessageCard = React.memo(Message);
 
-const Conversation = ({state}) => {
+const Conversation = ({state, onError}) => {
   const pane = useRef(null);
   // Follow the end of the conversation, unless the user has scrolled up.
   const follow = useRef(true);
@@ -66,10 +68,12 @@ const Conversation = ({state}) => {
     }
   }, [state.messages, state.queued]);
   return e('main', {ref: pane, onScroll, tabIndex: 0, 'aria-label': 'Conversation'},
+           e(SystemPrompt, {id: state.id, text: state.system, editable: !state.started, onError}),
+           e(Tools, {tools: state.tools, known: state.toolsKnown}),
            count === 0 ? e('p', {className: 'hint'}, 'Send a message to start.') : null,
            state.messages.map((message, i) =>
-             e(MessageCard, {key: i, message, live: state.generating && i === state.messages.length - 1})),
-           state.queued.map((message, i) => e(MessageCard, {key: `queued-${i}`, message, queued: true})));
+             e(MessageCard, {key: i, id: state.id, message, live: state.generating && i === state.messages.length - 1})),
+           state.queued.map((message, i) => e(MessageCard, {key: `queued-${i}`, id: state.id, message, queued: true})));
 };
 
 const Attachment = ({file, onRemove}) => {
@@ -84,24 +88,29 @@ const Attachment = ({file, onRemove}) => {
            e('button', {type: 'button', 'aria-label': `Remove ${file.name}`, title: 'Remove', onClick: onRemove}, '✕'));
 };
 
-const Status = ({state, sendError}) => {
-  if (!state.connected) {
-    return e('p', {className: 'status error', role: 'status'}, 'Not connected to the server. Trying again…');
+const Status = ({state, connected, problem}) => {
+  const error = text => e('p', {className: 'status error', role: 'alert'}, text);
+  if (!connected) {
+    return error('Not connected to the server. Trying again…');
   }
-  if (sendError) {
-    return e('p', {className: 'status error', role: 'alert'}, `Couldn't send: ${sendError}`);
+  if (problem) {
+    return error(problem);
   }
-  if (state.generating) {
-    return e('p', {className: 'status', role: 'status'}, 'Generating… (Esc to stop)');
+  if (state.saveError) {
+    return error(`This conversation isn't being saved: ${state.saveError}`);
   }
   if (state.error) {
-    return e('p', {className: 'status error', role: 'alert'}, `Error: ${state.error}`);
+    return error(`Error: ${state.error}`);
   }
-  return e('p', {className: 'status', role: 'status'}, state.stopped ? 'Stopped' : '');
+  const text = state.loading ? 'Waiting for the model… (Esc to stop)' :
+    state.generating ? 'Generating… (Esc to stop)' : state.stopped ? 'Stopped' : '';
+  return e('p', {className: 'status', role: 'status'}, text);
 };
 
-const Composer = ({state, files, setFiles, addFiles, onError}) => {
-  const [text, setText] = useState('');
+const Composer = ({state, connected, draft, setDraft, addFiles, onError}) => {
+  const {text, files} = draft;
+  const setText = text => setDraft(draft => ({...draft, text}));
+  const setFiles = files => setDraft(draft => ({...draft, files}));
   const [sending, setSending] = useState(false);
   const box = useRef(null);
   const picker = useRef(null);
@@ -112,7 +121,7 @@ const Composer = ({state, files, setFiles, addFiles, onError}) => {
     box.current.style.height = `${box.current.scrollHeight + 2}px`;
   }, [text]);
 
-  const canSend = state.connected && !sending && text.trim() !== '';
+  const canSend = connected && !sending && text.trim() !== '';
   const submit = async () => {
     if (!canSend) {
       return;
@@ -120,13 +129,14 @@ const Composer = ({state, files, setFiles, addFiles, onError}) => {
     setSending(true);
     onError('');
     try {
-      await send(text, files);
-      setText('');
-      setFiles([]);
+      await send(state.id, text, files);
+      setDraft(() => NO_DRAFT);
     } catch (err) {
-      onError(err.message);
-    } finally {
-      setSending(false);
+      onError(`Couldn't send: ${err.message}`);
+    }
+    setSending(false);
+    // The user may have gone to another conversation.
+    if (box.current) {
       box.current.focus();
     }
   };
@@ -149,49 +159,89 @@ const Composer = ({state, files, setFiles, addFiles, onError}) => {
                e(Attachment, {key: `${i}-${file.name}-${file.size}`, file,
                               onRemove: () => setFiles(files.filter((_, j) => j !== i))}))),
            e('div', {className: 'row'},
-             state.vision ? e(React.Fragment, {},
+             state.blindModel ? null : e(React.Fragment, {},
                e('input', {ref: picker, type: 'file', accept: 'image/png,image/jpeg,image/gif', multiple: true, hidden: true,
                            onChange: ev => { addFiles([...ev.target.files]); ev.target.value = ''; }}),
                e('button', {type: 'button', title: 'Attach images, or paste or drop them',
-                            onClick: () => picker.current.click()}, 'Image')) : null,
+                            onClick: () => picker.current.click()}, 'Image')),
              e('textarea', {ref: box, value: text, rows: 1, autoFocus: true, readOnly: sending,
                             placeholder: 'Message', 'aria-label': 'Message',
                             title: 'Enter sends, Shift+Enter starts a new line',
                             onChange: ev => setText(ev.target.value), onKeyDown, onPaste}),
-             state.generating ? e('button', {type: 'button', onClick: () => stop().catch(err => onError(err.message))}, 'Stop') : null,
+             state.generating ? e('button', {type: 'button', onClick: () => stop(state.id)}, 'Stop') : null,
              e('button', {type: 'submit', className: 'primary', disabled: !canSend}, 'Send')));
 };
 
+const NO_DRAFT = {text: '', files: []};
+
+// useFragment returns the URL's fragment: the conversation's ID, or ''.
+const useFragment = () => {
+  const [fragment, setFragment] = useState(location.hash.slice(1));
+  useEffect(() => {
+    const onChange = () => setFragment(location.hash.slice(1));
+    window.addEventListener('hashchange', onChange);
+    return () => window.removeEventListener('hashchange', onChange);
+  }, []);
+  return fragment;
+};
+
 const App = () => {
-  const state = useConversation();
-  const [files, setFiles] = useState([]);
-  const [sendError, setSendError] = useState('');
+  const id = useFragment();
+  const [problem, setProblem] = useState('');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  // What's been written but not sent, by conversation.
+  const [drafts, setDrafts] = useState({});
 
+  const startNew = async replace => {
+    try {
+      const fragment = `#${await newConversation()}`;
+      if (replace === true) {
+        // Going back shouldn't come to a page without a conversation.
+        location.replace(fragment);
+      } else {
+        location.hash = fragment;
+      }
+      setSidebarOpen(false);
+    } catch (err) {
+      setProblem(`Couldn't start a conversation: ${err.message}`);
+    }
+  };
+  const {conversation: state, list, connected} = useConversation(id, () => startNew(true));
   useEffect(() => {
-    document.title = state.model ? `${state.model} – Coxswain` : 'Coxswain';
-  }, [state.model]);
+    setProblem('');
+    if (!id) {
+      startNew(true);
+    }
+  }, [id]);
 
+  const title = (list.find(item => item.id === id) || {}).title;
   useEffect(() => {
-    if (!state.generating) {
+    document.title = title ? `${title} – Coxswain` : 'Coxswain';
+  }, [title]);
+
+  const generating = Boolean(state) && state.generating;
+  useEffect(() => {
+    if (!generating) {
       return undefined;
     }
     const onKeyDown = ev => {
       if (ev.key === 'Escape' && !ev.isComposing) {
-        stop().catch(err => setSendError(err.message));
+        stop(id);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [state.generating]);
+  }, [id, generating]);
 
+  const setDraft = update => setDrafts(drafts => ({...drafts, [id]: update(drafts[id] || NO_DRAFT)}));
   const addFiles = added => {
-    if (!state.vision) {
-      setSendError("the model can't see images");
+    if (!state || state.blindModel) {
+      setProblem("The model can't see images");
       return;
     }
     const images = added.filter(file => file.type.startsWith('image/'));
-    setSendError(images.length < added.length ? 'only images can be attached' : '');
-    setFiles(files => [...files, ...images]);
+    setProblem(images.length < added.length ? 'Only images can be attached' : '');
+    setDraft(draft => ({...draft, files: [...draft.files, ...images]}));
   };
   const onDrop = ev => {
     if (ev.dataTransfer.files.length > 0) {
@@ -206,11 +256,18 @@ const App = () => {
     }
   };
   return e('div', {className: 'app', onDrop, onDragOver},
-           e('header', {}, e('h1', {}, 'Coxswain'), e('span', {}, state.model)),
-           e(Conversation, {state}),
-           e('footer', {},
-             e(Status, {state, sendError}),
-             e(Composer, {state, files, setFiles, addFiles, onError: setSendError})));
+           e(Sidebar, {list, current: id, open: sidebarOpen, onNew: startNew, onClose: () => setSidebarOpen(false)}),
+           e('div', {className: 'conversation'},
+             e('header', {},
+               e('button', {type: 'button', className: 'menu', 'aria-expanded': sidebarOpen,
+                            onClick: () => setSidebarOpen(open => !open)}, 'Conversations'),
+               state ? e(ModelButton, {key: id, id, model: state.model, disabled: state.generating}) : null,
+               state ? e('span', {className: 'scratch', title: 'The conversation’s scratch directory'}, state.scratchDir) : null),
+             // Keyed by conversation, so that nothing of one is left in the next.
+             state ? e(Conversation, {key: id, state, onError: setProblem}) : e('main', {}),
+             e('footer', {},
+               state || problem || !connected ? e(Status, {state: state || {}, connected: connected || !id, problem}) : null,
+               state ? e(Composer, {key: id, state, connected, draft: drafts[id] || NO_DRAFT, setDraft, addFiles, onError: setProblem}) : null)));
 };
 
 ReactDOM.createRoot(document.getElementById('root')).render(e(App));

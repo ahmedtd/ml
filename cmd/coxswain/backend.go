@@ -6,16 +6,50 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/ahmedtd/ml/models/llm"
 	"github.com/ahmedtd/ml/models/llm/auto"
 	"github.com/ahmedtd/ml/models/llm/ollamachat"
+	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/accel"
 	olapi "github.com/ollama/ollama/api"
 )
 
-// backendFlags choose the model to chat with, for every user interface.
-type backendFlags struct {
+// The backends that models run on.
+const (
+	backendOllama = "ollama" // an Ollama server, through its API
+	backendLocal  = "local"  // this repo's models, in this process
+)
+
+// ModelRef names a model, and the backend that it runs on.
+type ModelRef struct {
+	Backend string `json:"backend"`
+	// Model is the model's name in Ollama, or with backendLocal, a name as
+	// auto.Load takes it: a Hugging Face model's, or "ollama:" and one in
+	// Ollama's store.
+	Model string `json:"model"`
+}
+
+func (r ModelRef) String() string { return r.Backend + " " + r.Model }
+
+// ParseModelRef parses a ModelRef as String writes it.  The backend may be
+// left out, if it's defaultBackend.
+func ParseModelRef(s, defaultBackend string) (ModelRef, error) {
+	f := strings.Fields(s)
+	switch {
+	case len(f) == 1 && f[0] != backendOllama && f[0] != backendLocal:
+		return ModelRef{defaultBackend, f[0]}, nil
+	case len(f) == 2 && (f[0] == backendOllama || f[0] == backendLocal):
+		return ModelRef{f[0], f[1]}, nil
+	}
+	return ModelRef{}, fmt.Errorf("a model is written [%s|%s] <name>, not %q", backendLocal, backendOllama, s)
+}
+
+// modelFlags say which model new conversations use, and how models run.
+type modelFlags struct {
 	backend    string
 	model      string
 	think      bool
@@ -25,53 +59,122 @@ type backendFlags struct {
 	fp32       bool
 }
 
-func (c *backendFlags) SetFlags(f *flag.FlagSet) {
-	f.StringVar(&c.backend, "backend", "ollama", `where the model runs: "ollama", through an Ollama server's API, or "local", on the GPU with this repo's models`)
-	f.StringVar(&c.model, "model", "", `the model: its name in Ollama (default "gemma4:12b") with -backend ollama, or as cmd/chat's -model takes it (default "Qwen/Qwen3-4B") with -backend local`)
-	f.BoolVar(&c.think, "think", true, "let the model reason before it answers, if it can")
+func (c *modelFlags) SetFlags(f *flag.FlagSet) {
+	f.StringVar(&c.backend, "backend", backendOllama, `where new conversations' model runs: "ollama", through an Ollama server's API, or "local", on the GPU with this repo's models`)
+	f.StringVar(&c.model, "model", "", `new conversations' model: its name in Ollama (default "gemma4:12b") with -backend ollama, or as cmd/chat's -model takes it (default "Qwen/Qwen3-4B") with -backend local`)
+	f.BoolVar(&c.think, "think", true, "let models reason before they answer, if they can")
 	f.IntVar(&c.maxTokens, "max-tokens", 0, "the most tokens in a reply; 0 is as many as fit in the context")
-	f.IntVar(&c.maxContext, "context", 8192, "the most tokens in the chat, with -backend local")
+	f.IntVar(&c.maxContext, "context", 8192, "the most tokens in a chat, with local models")
 	c.accel = accel.Flag(f)
-	f.BoolVar(&c.fp32, "fp32", false, "with -backend local, run prompts in fp32 even if the GPU has fast bf16 hardware (slower)")
+	f.BoolVar(&c.fp32, "fp32", false, "with local models, run prompts in fp32 even if the GPU has fast bf16 hardware (slower)")
+}
+
+// ref is the model for new conversations.
+func (c *modelFlags) ref() (ModelRef, error) {
+	r := ModelRef{c.backend, c.model}
+	switch {
+	case r.Backend != backendOllama && r.Backend != backendLocal:
+		return r, fmt.Errorf("unknown -backend %q", r.Backend)
+	case r.Model != "":
+	case r.Backend == backendOllama:
+		r.Model = "gemma4:12b"
+	default:
+		r.Model = "Qwen/Qwen3-4B"
+	}
+	return r, nil
 }
 
 // backend is a model that's ready to chat.
 type backend struct {
 	chatter llm.Chatter
-	model   string
 	opts    ConversationOptions
 	// tools are those the model may call: none if it can't.
 	tools []Tool
 	// vision is whether the model can see images.
 	vision bool
-	// close releases the model, which mustn't be in use.
-	close func()
 }
 
-// open loads the model, or connects to it.
-func (c *backendFlags) open(ctx context.Context) (*backend, error) {
-	b := &backend{
-		model: c.model,
-		opts: ConversationOptions{
-			Think:     c.think,
-			MaxTokens: c.maxTokens,
-		},
+// modelSource gives Conversations their models.
+type modelSource interface {
+	// acquire returns a model that's ready to chat, loading it if need be,
+	// for use until release is called.  It waits for others to release the
+	// models that are in the way, or for ctx.
+	acquire(ctx context.Context, ref ModelRef) (b *backend, release func(), err error)
+	// check returns an error if there's no such model, without loading it.
+	check(ctx context.Context, ref ModelRef) error
+	// vision reports whether a model can see images, if that's known.
+	vision(ref ModelRef) (can, known bool)
+	// toolsFor returns the tools that a model is given, and whether that's
+	// known.  If it isn't, they're those that it's given if it can call tools.
+	toolsFor(ref ModelRef) (tools []Tool, known bool)
+	// available lists models that there are.
+	available(ctx context.Context) []ModelRef
+}
+
+// models is the modelSource for real models.
+//
+// It keeps at most one local model loaded, the last one used, since they
+// take much of the GPU's memory.
+type models struct {
+	flags *modelFlags
+	tools []Tool
+
+	// turn holds a value while a local model is in use, or being loaded.
+	// It guards the fields after it.
+	turn     chan struct{}
+	acc      toolbox.Accelerator
+	closeAcc func()
+	local    *auto.Model // nil if none is loaded
+	localRef ModelRef
+
+	mu sync.Mutex
+	// used are what's known of the models that have been used.
+	used map[ModelRef]modelInfo
+}
+
+type modelInfo struct {
+	vision bool
+	tools  []Tool
+}
+
+func newModels(flags *modelFlags) *models {
+	return &models{
+		flags: flags,
 		tools: []Tool{&HTTPTool{}},
-		close: func() {},
+		turn:  make(chan struct{}, 1),
+		used:  map[ModelRef]modelInfo{},
 	}
-	switch c.backend {
-	case "ollama":
-		if b.model == "" {
-			b.model = "gemma4:12b"
-		}
-		olClient, err := olapi.ClientFromEnvironment()
+}
+
+// close frees the local model.  No model may be in use.
+func (m *models) close() {
+	m.turn <- struct{}{}
+	defer func() { <-m.turn }()
+	m.unload()
+	if m.acc != nil {
+		m.closeAcc()
+		m.acc = nil
+	}
+}
+
+func (m *models) unload() {
+	if m.local != nil {
+		m.local.Close()
+		m.local = nil
+	}
+}
+
+func (m *models) acquire(ctx context.Context, ref ModelRef) (*backend, func(), error) {
+	b := &backend{
+		opts:  ConversationOptions{Think: m.flags.think, MaxTokens: m.flags.maxTokens},
+		tools: m.tools,
+	}
+	release := func() {}
+	switch ref.Backend {
+	case backendOllama:
+		oc, info, err := m.ollama(ctx, ref)
 		if err != nil {
-			return nil, fmt.Errorf("while creating Ollama client: %w", err)
-		}
-		oc := ollamachat.New(olClient, b.model)
-		info, err := oc.Info(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("while getting the model's details: %w", err)
+			return nil, nil, err
 		}
 		b.opts.Sampler = info.Sampler
 		if !info.Thinking {
@@ -83,34 +186,116 @@ func (c *backendFlags) open(ctx context.Context) (*backend, error) {
 		b.vision = info.Vision
 		b.chatter = oc
 
-	case "local":
-		if b.model == "" {
-			b.model = "Qwen/Qwen3-4B"
+	case backendLocal:
+		select {
+		case m.turn <- struct{}{}:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
 		}
-		acc, closeAcc, desc, err := accel.Open(*c.accel, log.Printf)
-		if err != nil {
-			return nil, err
+		if err := m.load(ref); err != nil {
+			<-m.turn
+			return nil, nil, err
 		}
-		log.Printf("running on %s", desc)
-		m, err := auto.Load(acc, b.model, auto.Options{MaxContext: c.maxContext, FP32: c.fp32})
-		if err != nil {
-			closeAcc()
-			return nil, fmt.Errorf("while loading %s: %w", b.model, err)
-		}
-		b.close = func() {
-			m.Close()
-			closeAcc()
-		}
-		b.opts.Sampler = m.Sampler(c.think)
+		b.opts.Sampler = m.local.Sampler(b.opts.Think)
 		b.opts.Sampler.Rand = rand.New(rand.NewPCG(rand.Uint64(), 0))
-		b.chatter = m
-		if !m.CanCallTools() {
+		if !m.local.CanCallTools() {
 			b.tools = nil
 		}
-		b.vision = m.CanSeeImages()
+		b.vision = m.local.CanSeeImages()
+		b.chatter = m.local
+		release = func() { <-m.turn }
 
 	default:
-		return nil, fmt.Errorf("unknown -backend %q", c.backend)
+		return nil, nil, fmt.Errorf("unknown backend %q", ref.Backend)
 	}
-	return b, nil
+	m.mu.Lock()
+	m.used[ref] = modelInfo{b.vision, b.tools}
+	m.mu.Unlock()
+	return b, release, nil
+}
+
+// load makes ref the loaded local model.
+func (m *models) load(ref ModelRef) error {
+	if m.local != nil && m.localRef == ref {
+		return nil
+	}
+	// Before giving up the one that's loaded.
+	if err := auto.Check(ref.Model); err != nil {
+		return err
+	}
+	if m.acc == nil {
+		acc, closeAcc, desc, err := accel.Open(*m.flags.accel, log.Printf)
+		if err != nil {
+			return err
+		}
+		log.Printf("running local models on %s", desc)
+		m.acc, m.closeAcc = acc, closeAcc
+	}
+	m.unload()
+	start := time.Now()
+	local, err := auto.Load(m.acc, ref.Model, auto.Options{MaxContext: m.flags.maxContext, FP32: m.flags.fp32})
+	if err != nil {
+		return fmt.Errorf("while loading %s: %w", ref.Model, err)
+	}
+	log.Printf("loaded %s in %v", ref.Model, time.Since(start).Round(time.Millisecond))
+	m.local, m.localRef = local, ref
+	return nil
+}
+
+func (m *models) ollama(ctx context.Context, ref ModelRef) (*ollamachat.Chatter, *ollamachat.Info, error) {
+	client, err := olapi.ClientFromEnvironment()
+	if err != nil {
+		return nil, nil, fmt.Errorf("while creating Ollama client: %w", err)
+	}
+	oc := ollamachat.New(client, ref.Model)
+	info, err := oc.Info(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("while getting the model's details: %w", err)
+	}
+	return oc, info, nil
+}
+
+func (m *models) check(ctx context.Context, ref ModelRef) error {
+	switch ref.Backend {
+	case backendOllama:
+		_, _, err := m.ollama(ctx, ref)
+		return err
+	case backendLocal:
+		return auto.Check(ref.Model)
+	}
+	return fmt.Errorf("unknown backend %q", ref.Backend)
+}
+
+func (m *models) vision(ref ModelRef) (can, known bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	info, known := m.used[ref]
+	return info.vision, known
+}
+
+func (m *models) toolsFor(ref ModelRef) (tools []Tool, known bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if info, ok := m.used[ref]; ok {
+		return info.tools, true
+	}
+	return m.tools, false
+}
+
+func (m *models) available(ctx context.Context) []ModelRef {
+	var refs []ModelRef
+	for _, name := range auto.Available() {
+		refs = append(refs, ModelRef{backendLocal, name})
+	}
+	// There may be no server.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if client, err := olapi.ClientFromEnvironment(); err == nil {
+		if list, err := client.List(ctx); err == nil {
+			for _, om := range list.Models {
+				refs = append(refs, ModelRef{backendOllama, om.Name})
+			}
+		}
+	}
+	return refs
 }

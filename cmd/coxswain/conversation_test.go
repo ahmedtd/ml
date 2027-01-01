@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
@@ -37,6 +38,49 @@ func (s *scriptedChatter) Chat(ctx context.Context, req *llm.ChatRequest, update
 	return &llm.ChatResponse{Message: reply, DoneReason: llm.DoneStop}, nil
 }
 
+// fakeModels is a modelSource whose models are all chatter, and records which
+// were used.
+type fakeModels struct {
+	chatter llm.Chatter
+	tools   []Tool
+	blind   bool
+
+	mu   sync.Mutex
+	used []ModelRef
+}
+
+func (f *fakeModels) acquire(ctx context.Context, ref ModelRef) (*backend, func(), error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.used = append(f.used, ref)
+	return &backend{chatter: f.chatter, tools: f.tools, vision: !f.blind}, func() {}, nil
+}
+
+func (f *fakeModels) check(ctx context.Context, ref ModelRef) error {
+	if ref.Model == "missing" {
+		return errors.New("no such model")
+	}
+	return nil
+}
+
+func (f *fakeModels) vision(ref ModelRef) (can, known bool) { return !f.blind, true }
+
+func (f *fakeModels) toolsFor(ref ModelRef) (tools []Tool, known bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tools, slices.Contains(f.used, ref)
+}
+
+func (f *fakeModels) available(ctx context.Context) []ModelRef {
+	return []ModelRef{{backendLocal, "org/small"}, {backendOllama, "big:70b"}}
+}
+
+// testConversation returns a conversation with chatter that isn't saved, and
+// has no system prompt.
+func testConversation(chatter llm.Chatter, tools ...Tool) *Conversation {
+	return newConversation(&fakeModels{chatter: chatter, tools: tools}, storedConversation{ID: "test"}, nil)
+}
+
 type echoTool struct{}
 
 func (echoTool) Describe() *ToolDescription {
@@ -53,7 +97,7 @@ func TestPumpToolLoop(t *testing.T) {
 		{Role: llm.Assistant, Content: "Fetching.", ToolCalls: []llm.ToolCall{call}},
 		{Role: llm.Assistant, Content: "Done."},
 	}}
-	convo := NewConversation(chatter, ConversationOptions{}, []Tool{echoTool{}})
+	convo := testConversation(chatter, echoTool{})
 	convo.AddUserMessage("go")
 	if err := convo.Pump(context.Background()); err != nil {
 		t.Fatal(err)
@@ -65,7 +109,7 @@ func TestPumpToolLoop(t *testing.T) {
 		{Role: llm.Tool, ToolCallID: "c1", ToolName: "httprequest", Content: `echo {"url":"u"}`},
 		{Role: llm.Assistant, Content: "Done."},
 	}
-	if got := convo.MessageHistory(); !reflect.DeepEqual(got, want) {
+	if got := convo.Snapshot().Messages; !reflect.DeepEqual(got, want) {
 		t.Errorf("history:\n%+v\nwant:\n%+v", got, want)
 	}
 	if len(chatter.requests) != 2 {
@@ -91,7 +135,7 @@ func TestPumpPartialAndConcurrentInput(t *testing.T) {
 		}
 		// While the first reply is being generated, it shows in the
 		// history, and another message and Pump come in.
-		h := convo.MessageHistory()
+		h := convo.Snapshot().Messages
 		if last := h[len(h)-1]; last.Role != llm.Assistant {
 			t.Errorf("during the reply, history ends with %+v", last)
 		}
@@ -100,7 +144,7 @@ func TestPumpPartialAndConcurrentInput(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	convo = NewConversation(chatter, ConversationOptions{}, nil)
+	convo = testConversation(chatter)
 	convo.AddUserMessage("hi")
 	if err := convo.Pump(context.Background()); err != nil {
 		t.Fatal(err)
@@ -112,7 +156,7 @@ func TestPumpPartialAndConcurrentInput(t *testing.T) {
 		{Role: llm.User, Content: "again"},
 		{Role: llm.Assistant, Content: "Two."},
 	}
-	if got := convo.MessageHistory(); !reflect.DeepEqual(got, want) {
+	if got := convo.Snapshot().Messages; !reflect.DeepEqual(got, want) {
 		t.Errorf("history:\n%+v\nwant:\n%+v", got, want)
 	}
 }
@@ -130,7 +174,7 @@ func (b *blockingChatter) Chat(ctx context.Context, req *llm.ChatRequest, update
 
 func TestPumpCancel(t *testing.T) {
 	chatter := &blockingChatter{started: make(chan struct{})}
-	convo := NewConversation(chatter, ConversationOptions{}, nil)
+	convo := testConversation(chatter)
 	convo.AddUserMessage("hi")
 	go func() {
 		<-chatter.started
@@ -146,7 +190,7 @@ func TestPumpCancel(t *testing.T) {
 		t.Error("still Pumping after Pump returned")
 	}
 	want := []llm.Message{{Role: llm.User, Content: "hi"}, {Role: llm.Assistant, Content: "partial"}}
-	if got := convo.MessageHistory(); !reflect.DeepEqual(got, want) {
+	if got := convo.Snapshot().Messages; !reflect.DeepEqual(got, want) {
 		t.Errorf("history:\n%+v\nwant:\n%+v", got, want)
 	}
 }

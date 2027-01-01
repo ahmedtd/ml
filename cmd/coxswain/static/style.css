@@ -4,6 +4,8 @@
   --on-accent: light-dark(#fff, #06282b);
   --faint: light-dark(#5c6669, #9aa5a8);
   --line: light-dark(#d5dbdc, #3a4244);
+  --hover: light-dark(#e6ebeb, #2a3235);
+  --selected: light-dark(#d9e7e8, #24444a);
   --raised: light-dark(#f2f5f5, #20272a);
   --error: light-dark(#b3261e, #ff8a80);
   --page: light-dark(#fff, #161b1d);
@@ -15,10 +17,54 @@ body { margin: 0; background: var(--page); color: var(--text); font: 16px/1.5 sy
 button, textarea { font: inherit; color: inherit; }
 pre { margin: 0; font: 13px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-.app { display: flex; flex-direction: column; height: 100dvh; }
-header { display: flex; align-items: baseline; gap: 12px; padding: 10px 20px; border-bottom: 1px solid var(--line); }
-header h1 { margin: 0; font-size: 17px; }
-header span { color: var(--faint); font-size: 14px; overflow-wrap: anywhere; }
+.app { display: flex; height: 100dvh; }
+.conversation { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 12px; padding: 8px 20px; min-height: 52px; border-bottom: 1px solid var(--line); }
+header .scratch { color: var(--faint); font: 12px ui-monospace, Menlo, monospace; margin-left: auto; min-width: 0;
+                  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+small { color: var(--faint); font-size: 13px; }
+.error { color: var(--error); }
+
+/* Buttons, but for those with styles of their own. */
+header button, .sidebar button, dialog button { min-height: 36px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px;
+                                                background: var(--raised); cursor: pointer; }
+header button:disabled, dialog button:disabled { opacity: 0.5; cursor: default; }
+header .model { overflow-wrap: anywhere; text-align: left; }
+header .menu { display: none; }
+
+.sidebar { width: 270px; flex: none; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: var(--raised); }
+.sidebar-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px 8px 18px; min-height: 52px; }
+.sidebar h1 { margin: 0; font-size: 17px; }
+.sidebar button { background: var(--page); }
+.sidebar ul { flex: 1; overflow-y: auto; list-style: none; margin: 0; padding: 0 8px 12px; }
+.sidebar a { display: block; padding: 7px 10px; border-radius: 8px; color: inherit; text-decoration: none; }
+.sidebar a:hover { background: var(--hover); }
+.sidebar a[aria-current] { background: var(--selected); }
+.sidebar a:focus-visible { outline: 2px solid var(--accent); }
+.sidebar span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar .title { font-size: 15px; }
+.detail { color: var(--faint); font-size: 13px; font-weight: normal; }
+@media (max-width: 760px) {
+  header .menu { display: block; }
+  header .scratch { display: none; }
+  .sidebar { display: none; position: fixed; inset: 52px 0 0 0; width: auto; z-index: 1; border: 0; }
+  .sidebar.open { display: flex; }
+}
+
+dialog { width: min(480px, 100vw - 32px); border: 1px solid var(--line); border-radius: 12px; padding: 20px; background: var(--page); color: var(--text); }
+dialog::backdrop { background: #0008; }
+dialog form { display: grid; gap: 14px; }
+dialog h2, dialog p { margin: 0; font-size: 15px; }
+dialog h2 { font-size: 18px; }
+dialog label { display: grid; gap: 4px; font-size: 14px; }
+dialog .choice { display: flex; align-items: center; gap: 8px; padding: 3px 0; overflow-wrap: anywhere; }
+dialog fieldset { margin: 0; padding: 6px 12px 10px; border: 1px solid var(--line); border-radius: 8px; max-height: 30vh; overflow-y: auto; }
+dialog legend { font-size: 14px; }
+dialog select, dialog label > input:not([type=radio]) { font: inherit; font-size: 16px; color: inherit; padding: 7px 10px; background: var(--page);
+                                                        border: 1px solid var(--line); border-radius: 8px; }
+dialog .error { font-size: 14px; overflow-wrap: anywhere; }
+dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; }
+.primary, dialog button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 
 /* The conversation and the box below it share a column. */
 main { flex: 1; overflow-y: auto; padding: 20px max(20px, 50% - 400px); }
@@ -30,6 +76,13 @@ main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .message h2 { margin: 0 0 4px; font-size: 13px; color: var(--faint); }
 .message h2::first-letter { text-transform: uppercase; }
 .message.user { background: var(--raised); border-radius: 10px; padding: 10px 14px; }
+.message.system summary { font-size: 13px; font-weight: bold; color: var(--faint); }
+.message.system textarea { width: 100%; max-height: none; resize: vertical; margin-top: 8px; font-size: 15px; }
+.message.system .text { margin-top: 8px; color: var(--faint); font-size: 15px; }
+.message.system { margin-bottom: 10px; }
+.message.system p { margin: 8px 0; }
+.message.system h3, .message.system h4 { margin: 12px 0 4px; font-size: 14px; }
+.message.system h4 { font-size: 13px; color: var(--faint); }
 .message.queued { opacity: 0.65; }
 .text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .waiting { color: var(--faint); animation: pulse 1.2s ease-in-out infinite alternate; }

@@ -20,7 +20,6 @@ import (
 	"os/signal"
 	"path"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -30,14 +29,15 @@ import (
 
 // The web user interface is static files, which use React without a build
 // step: the browser runs static/app.js as it is.  The server holds the
-// conversation, which every page that's open shows, and can add to.
+// conversations.  Each page shows one, named by its URL's fragment, and a list
+// of them all, and several pages can show the same one.
 
 //go:embed static
 var staticFS embed.FS
 
 // WebUICommand serves the agent loop to a browser.
 type WebUICommand struct {
-	backend   backendFlags
+	sessions  sessionFlags
 	listen    string
 	staticDir string
 }
@@ -51,7 +51,7 @@ func (*WebUICommand) Synopsis() string { return "Run the agent loop in a web bro
 func (*WebUICommand) Usage() string { return `` }
 
 func (c *WebUICommand) SetFlags(f *flag.FlagSet) {
-	c.backend.SetFlags(f)
+	c.sessions.SetFlags(f)
 	f.StringVar(&c.listen, "listen", "127.0.0.1:8080", "the address to serve on; there's no login, so anyone who can reach it can use the model and its tools")
 	f.StringVar(&c.staticDir, "static-dir", "", "serve the page's files from this directory, rather than the copies in the binary, to try changes to them by reloading")
 }
@@ -65,18 +65,17 @@ func (c *WebUICommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...any) s
 }
 
 func (c *WebUICommand) do(ctx context.Context) error {
-	// Listen first, to fail before loading the model if the port is taken.
 	ln, err := net.Listen("tcp", c.listen)
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
 
-	b, err := c.backend.open(ctx)
+	sessions, err := c.sessions.open()
 	if err != nil {
 		return err
 	}
-	defer b.close()
+	defer sessions.Close()
 
 	files, err := fs.Sub(staticFS, "static")
 	if err != nil {
@@ -88,11 +87,8 @@ func (c *WebUICommand) do(ctx context.Context) error {
 
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ui := newWebUI(ctx, NewConversation(b.chatter, b.opts, b.tools), b.model, b.vision, files)
-	// The model mustn't be closed while it's generating.
-	defer ui.wait()
 	server := &http.Server{
-		Handler:           ui,
+		Handler:           newWebUI(ctx, sessions, files),
 		ReadHeaderTimeout: 10 * time.Second,
 		// Ends the pages' event streams, which Shutdown waits for.
 		BaseContext: func(net.Listener) context.Context { return ctx },
@@ -100,7 +96,7 @@ func (c *WebUICommand) do(ctx context.Context) error {
 	if addr, ok := ln.Addr().(*net.TCPAddr); ok && !addr.IP.IsLoopback() {
 		log.Printf("warning: %v isn't only reachable from this machine, and there's no login", addr)
 	}
-	log.Printf("chat with %s at http://%s/", b.model, ln.Addr())
+	log.Printf("serving http://%s/", ln.Addr())
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(ln) }()
@@ -119,35 +115,32 @@ func (c *WebUICommand) do(ctx context.Context) error {
 
 // webUI is the web user interface's HTTP handler.
 type webUI struct {
-	// ctx ends replies being generated, and event streams.
-	ctx     context.Context
-	convo   *Conversation
-	model   string
-	vision  bool
-	handler http.Handler
-
-	// pumps are the running Pumps.
-	pumps sync.WaitGroup
-
-	mu sync.Mutex
-	// images are the images in the conversation, by ID: see imageID.
-	images map[string]llm.Image
+	// ctx ends event streams.
+	ctx      context.Context
+	sessions *Sessions
+	handler  http.Handler
 }
 
-func newWebUI(ctx context.Context, convo *Conversation, model string, vision bool, files fs.FS) *webUI {
-	ui := &webUI{
-		ctx:    ctx,
-		convo:  convo,
-		model:  model,
-		vision: vision,
-		images: map[string]llm.Image{},
-	}
+func newWebUI(ctx context.Context, sessions *Sessions, files fs.FS) *webUI {
+	ui := &webUI{ctx: ctx, sessions: sessions}
 	mux := http.NewServeMux()
 	mux.Handle("GET /", staticHandler(files))
-	mux.HandleFunc("GET /api/events", ui.serveEvents)
-	mux.HandleFunc("GET /api/images/{id}", ui.serveImage)
-	mux.HandleFunc("POST /api/messages", ui.serveSend)
-	mux.HandleFunc("POST /api/stop", ui.serveStop)
+	mux.HandleFunc("GET /api/models", ui.serveModels)
+	mux.HandleFunc("POST /api/conversations", ui.serveNew)
+	conversation := func(pattern string, f func(http.ResponseWriter, *http.Request, *Conversation)) {
+		method, path, _ := strings.Cut(pattern, " ")
+		mux.HandleFunc(method+" /api/conversations/{id}"+path, func(w http.ResponseWriter, r *http.Request) {
+			if c, ok := ui.conversation(w, r.PathValue("id")); ok {
+				f(w, r, c)
+			}
+		})
+	}
+	conversation("GET /events", ui.serveEvents)
+	conversation("GET /images/{image}", ui.serveImage)
+	conversation("POST /messages", ui.serveSend)
+	conversation("POST /stop", ui.serveStop)
+	conversation("PUT /system", ui.serveSetSystem)
+	conversation("PUT /model", ui.serveSetModel)
 	// The model can make HTTP requests, so no other site that the browser
 	// visits may talk to it.  CrossOriginProtection refuses requests that
 	// they make to this one, and checkHost those that they make to themselves
@@ -158,8 +151,42 @@ func newWebUI(ctx context.Context, convo *Conversation, model string, vision boo
 
 func (ui *webUI) ServeHTTP(w http.ResponseWriter, r *http.Request) { ui.handler.ServeHTTP(w, r) }
 
-// wait waits for the replies being generated to end, once ctx is done.
-func (ui *webUI) wait() { ui.pumps.Wait() }
+// conversation returns a conversation by its ID, or replies with an error.
+func (ui *webUI) conversation(w http.ResponseWriter, id string) (*Conversation, bool) {
+	c, err := ui.sessions.Get(id)
+	if errors.Is(err, errNoConversation) {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return nil, false
+	}
+	if err != nil {
+		log.Printf("while opening conversation %s: %v", id, err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return nil, false
+	}
+	return c, true
+}
+
+// readJSON reads a request's body into v, or replies with an error.
+func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	err := json.UnmarshalRead(http.MaxBytesReader(w, r.Body, maxBodyBytes), v)
+	if tooBig := (*http.MaxBytesError)(nil); errors.As(err, &tooBig) {
+		http.Error(w, fmt.Sprintf("that's more than %d MiB", maxBodyBytes>>20), http.StatusRequestEntityTooLarge)
+		return false
+	}
+	if err != nil {
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.MarshalWrite(w, v); err != nil {
+		log.Printf("while writing a response: %v", err)
+	}
+}
 
 // checkHost refuses requests to a host given by a name other than localhost.
 func checkHost(h http.Handler) http.Handler {
@@ -219,10 +246,34 @@ func staticHandler(files fs.FS) http.Handler {
 	})
 }
 
-// webEvent is a change to the conversation, as a page sees it.
+// webEvent is a change, as a page sees it: to its conversation, or to the list
+// of them, or both.
 type webEvent struct {
-	Model  string `json:"model"`
-	Vision bool   `json:"vision"`
+	Conversation *webConversation `json:"conversation,omitzero"`
+	List         []webSummary     `json:"list,omitzero"`
+}
+
+type webSummary struct {
+	ID         string    `json:"id"`
+	Title      string    `json:"title"`
+	Model      string    `json:"model"`
+	Updated    time.Time `json:"updated"`
+	Generating bool      `json:"generating"`
+}
+
+type webConversation struct {
+	ID    string   `json:"id"`
+	Model ModelRef `json:"model"`
+	// BlindModel is whether the model is known not to see images.
+	BlindModel bool   `json:"blindModel"`
+	ScratchDir string `json:"scratchDir"`
+	System     string `json:"system"`
+	// Tools are those that the model is given, along with System, and
+	// ToolsKnown is whether it's known that it can call them.
+	Tools      []webTool `json:"tools"`
+	ToolsKnown bool      `json:"toolsKnown"`
+	// Started is whether it's too late to edit System.
+	Started bool `json:"started"`
 
 	// Messages replace the page's from index Start on.
 	Start    int          `json:"start"`
@@ -231,10 +282,20 @@ type webEvent struct {
 	Queued []webMessage `json:"queued"`
 
 	Generating bool `json:"generating"`
+	// Loading is whether the reply is waiting for its model.
+	Loading bool `json:"loading"`
 	// Stopped is whether the last reply was stopped by the user, and Error
 	// what else went wrong with it.
 	Stopped bool   `json:"stopped"`
 	Error   string `json:"error"`
+	// SaveError is why the conversation couldn't be saved, if it couldn't.
+	SaveError string `json:"saveError"`
+}
+
+type webTool struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Parameters  string `json:"parameters"` // a JSON Schema, indented
 }
 
 type webMessage struct {
@@ -276,29 +337,82 @@ func toWebMessages(msgs []llm.Message) []webMessage {
 // reply's tokens are sent several at a time.
 const eventInterval = 40 * time.Millisecond
 
+// webConversation returns c's state, with its messages from index start on.
+func (ui *webUI) webConversation(c *Conversation, s Snapshot, start int) *webConversation {
+	can, known := ui.sessions.models.vision(s.Model)
+	tools, toolsKnown := ui.sessions.models.toolsFor(s.Model)
+	wc := &webConversation{
+		ToolsKnown: toolsKnown,
+		ID:         c.id,
+		Model:      s.Model,
+		BlindModel: known && !can,
+		ScratchDir: c.ScratchDir(),
+		System:     s.System,
+		Started:    s.Started,
+		Start:      start,
+		Messages:   toWebMessages(s.Messages[start:]),
+		Queued:     toWebMessages(s.Queued),
+		Generating: s.Pumping,
+		Loading:    s.Loading,
+	}
+	specs, err := toolSpecs(tools)
+	if err != nil {
+		// Replies fail with the same error.
+		log.Printf("while describing the tools: %v", err)
+	}
+	for _, t := range specs {
+		wc.Tools = append(wc.Tools, webTool{t.Name, strings.TrimSpace(t.Description), indentJSON(t.Parameters)})
+	}
+	if errors.Is(s.Err, context.Canceled) {
+		wc.Stopped = true
+	} else if s.Err != nil {
+		wc.Error = s.Err.Error()
+	}
+	if s.SaveErr != nil {
+		wc.SaveError = s.SaveErr.Error()
+	}
+	return wc
+}
+
+func (ui *webUI) webList() []webSummary {
+	list := []webSummary{}
+	for _, s := range ui.sessions.List() {
+		list = append(list, webSummary{ID: s.ID, Title: s.Title, Model: s.Model.Model, Updated: s.Updated, Generating: s.Pumping})
+	}
+	return list
+}
+
 // serveEvents streams webEvents, as server-sent events: one with the whole
-// conversation, and then one for each change.
-func (ui *webUI) serveEvents(w http.ResponseWriter, r *http.Request) {
+// conversation and the list, and then one for each change.
+func (ui *webUI) serveEvents(w http.ResponseWriter, r *http.Request, c *Conversation) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	rc := http.NewResponseController(w)
 	start := 0
+	var changed, listChanged <-chan struct{}
+	isNew := func(ch <-chan struct{}) bool {
+		if ch == nil {
+			return true
+		}
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
 	for {
-		s := ui.convo.Snapshot()
-		ev := webEvent{
-			Model:      ui.model,
-			Vision:     ui.vision,
-			Start:      start,
-			Messages:   toWebMessages(s.Messages[start:]),
-			Queued:     toWebMessages(s.Queued),
-			Generating: s.Pumping,
+		var ev webEvent
+		if isNew(changed) {
+			s := c.Snapshot()
+			ev.Conversation = ui.webConversation(c, s, start)
+			start, changed = s.Settled, s.Changed
 		}
-		if errors.Is(s.Err, context.Canceled) {
-			ev.Stopped = true
-		} else if s.Err != nil {
-			ev.Error = s.Err.Error()
+		if isNew(listChanged) {
+			// Before the list, so as not to miss changes after it.
+			listChanged = ui.sessions.Changed()
+			ev.List = ui.webList()
 		}
-		start = s.Settled
 		data, err := json.Marshal(&ev)
 		if err != nil {
 			log.Printf("while marshaling an event: %v", err)
@@ -311,27 +425,38 @@ func (ui *webUI) serveEvents(w http.ResponseWriter, r *http.Request) {
 		if err := rc.Flush(); err != nil {
 			return
 		}
-		for _, wait := range []<-chan struct{}{after(eventInterval), s.Changed} {
-			select {
-			case <-wait:
-			case <-r.Context().Done():
-				return
-			case <-ui.ctx.Done():
-				return
-			}
+		select {
+		case <-time.After(eventInterval):
+		case <-r.Context().Done():
+			return
+		case <-ui.ctx.Done():
+			return
+		}
+		select {
+		case <-changed:
+		case <-listChanged:
+		case <-r.Context().Done():
+			return
+		case <-ui.ctx.Done():
+			return
 		}
 	}
 }
 
-// after is time.After, as a channel that's closed.
-func after(d time.Duration) <-chan struct{} {
-	c := make(chan struct{})
-	time.AfterFunc(d, func() { close(c) })
-	return c
+func (ui *webUI) serveModels(w http.ResponseWriter, r *http.Request) {
+	refs := ui.sessions.models.available(r.Context())
+	if refs == nil {
+		refs = []ModelRef{}
+	}
+	writeJSON(w, refs)
 }
 
-// maxSendBytes bounds the size of a message with its images.
-const maxSendBytes = 64 << 20
+func (ui *webUI) serveNew(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]string{"id": ui.sessions.New().id})
+}
+
+// maxBodyBytes bounds the size of a request, such as a message with its images.
+const maxBodyBytes = 64 << 20
 
 // sendRequest is the body of a request to send a message.
 type sendRequest struct {
@@ -340,22 +465,13 @@ type sendRequest struct {
 	Images [][]byte `json:"images"`
 }
 
-func (ui *webUI) serveSend(w http.ResponseWriter, r *http.Request) {
+func (ui *webUI) serveSend(w http.ResponseWriter, r *http.Request, c *Conversation) {
 	var req sendRequest
-	if err := json.UnmarshalRead(http.MaxBytesReader(w, r.Body, maxSendBytes), &req); err != nil {
-		if tooBig := (*http.MaxBytesError)(nil); errors.As(err, &tooBig) {
-			http.Error(w, fmt.Sprintf("the message is more than %d MiB", maxSendBytes>>20), http.StatusRequestEntityTooLarge)
-			return
-		}
-		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+	if !readJSON(w, r, &req) {
 		return
 	}
 	if strings.TrimSpace(req.Text) == "" {
 		http.Error(w, "the message is empty", http.StatusBadRequest)
-		return
-	}
-	if len(req.Images) > 0 && !ui.vision {
-		http.Error(w, "the model can't see images", http.StatusBadRequest)
 		return
 	}
 	var images []llm.Image
@@ -366,29 +482,43 @@ func (ui *webUI) serveSend(w http.ResponseWriter, r *http.Request) {
 		}
 		images = append(images, data)
 	}
-	if ui.ctx.Err() != nil {
-		http.Error(w, "shutting down", http.StatusServiceUnavailable)
+	// Pages get the replies' errors from the conversation.
+	if err := ui.sessions.Send(c, req.Text, images...); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	ui.mu.Lock()
-	for _, img := range images {
-		ui.images[imageID(img)] = img
-	}
-	ui.mu.Unlock()
-	ui.convo.AddUserMessage(req.Text, images...)
-	// If a reply is being generated, its Pump submits the message, and this
-	// one returns at once.  Pages get errors from the conversation.
-	ui.pumps.Go(func() {
-		if err := ui.convo.Pump(ui.ctx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("Error: %v", err)
-		}
-	})
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (ui *webUI) serveStop(w http.ResponseWriter, r *http.Request) {
-	ui.convo.Cancel()
+func (ui *webUI) serveStop(w http.ResponseWriter, r *http.Request, c *Conversation) {
+	c.Cancel()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (ui *webUI) serveSetSystem(w http.ResponseWriter, r *http.Request, c *Conversation) {
+	var req struct {
+		Text string `json:"text"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := c.SetSystem(req.Text); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (ui *webUI) serveSetModel(w http.ResponseWriter, r *http.Request, c *Conversation) {
+	var ref ModelRef
+	if !readJSON(w, r, &ref) {
+		return
+	}
+	ref.Model = strings.TrimSpace(ref.Model)
+	if err := ui.sessions.SetModel(r.Context(), c, ref); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -398,11 +528,9 @@ func imageID(img llm.Image) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (ui *webUI) serveImage(w http.ResponseWriter, r *http.Request) {
-	ui.mu.Lock()
-	img, ok := ui.images[r.PathValue("id")]
-	ui.mu.Unlock()
-	if !ok {
+func (ui *webUI) serveImage(w http.ResponseWriter, r *http.Request, c *Conversation) {
+	img := findImage(c.Snapshot(), r.PathValue("image"))
+	if img == nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -416,4 +544,18 @@ func (ui *webUI) serveImage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	w.Write(img)
+}
+
+// findImage returns the image in a conversation with this ID, or nil.
+func findImage(s Snapshot, id string) llm.Image {
+	for _, msgs := range [][]llm.Message{s.Messages, s.Queued} {
+		for _, m := range msgs {
+			for _, img := range m.Images {
+				if imageID(img) == id {
+					return img
+				}
+			}
+		}
+	}
+	return nil
 }

@@ -136,6 +136,39 @@ func Find(name string) (*Model, error) {
 	return nil, fmt.Errorf("model %s isn't in Ollama's store (tried %s); \"ollama pull %s\" fetches it", n, strings.Join(tried, ", "), name)
 }
 
+// List returns the names of the models in Ollama's store, in the form that
+// people write them: without the host, namespace and tag that ParseName
+// assumes, except for the tag of a model that has one.
+func List() ([]string, error) {
+	seen := map[string]bool{}
+	var names []string
+	for _, store := range Stores() {
+		root := filepath.Join(store, "manifests")
+		paths, err := filepath.Glob(filepath.Join(root, "*", "*", "*", "*"))
+		if err != nil {
+			return nil, err
+		}
+		for _, path := range paths {
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return nil, err
+			}
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			name := parts[2] + ":" + parts[3]
+			if parts[0] != "registry.ollama.ai" {
+				name = parts[0] + "/" + parts[1] + "/" + name
+			} else if parts[1] != "library" {
+				name = parts[1] + "/" + name
+			}
+			if !seen[name] && !strings.HasPrefix(parts[3], ".") {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+	}
+	return names, nil
+}
+
 type layer struct {
 	MediaType string `json:"mediaType"`
 	Digest    string `json:"digest"`

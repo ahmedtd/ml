@@ -20,6 +20,7 @@ require (
 	github.com/ollama/ollama v0.40.16
 	github.com/rivo/uniseg v0.4.7
 	github.com/sbinet/npyio v0.8.0
+	go.etcd.io/bbolt v1.5.1
 	golang.org/x/text v0.43.0
 )
 

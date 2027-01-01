@@ -3,12 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/ahmedtd/ml/models/llm"
 	"github.com/google/jsonschema-go/jsonschema"
@@ -139,6 +146,15 @@ func toolSpecs(tools []Tool) ([]llm.ToolSpec, error) {
 	return specs, nil
 }
 
+// indentJSON returns v with indentation, for people.
+func indentJSON(v jsontext.Value) string {
+	v = v.Clone()
+	if err := v.Indent(); err != nil {
+		return string(v)
+	}
+	return string(v)
+}
+
 // ConversationOptions are the settings of each request a Conversation makes.
 type ConversationOptions struct {
 	Think     bool
@@ -146,19 +162,44 @@ type ConversationOptions struct {
 	MaxTokens int
 }
 
+// defaultSystemPrompt is the system prompt of new conversations, until the user
+// edits it.
+const defaultSystemPrompt = `You are Coxswain, a helpful assistant.  Answer directly and concisely, and say so when you aren't sure of something.
+
+If you have tools, use them when they would help, and base your answer on what they return.`
+
+// Conversation is a chat between the user and a model, which may call tools.
+//
+// It starts with a system prompt, which the user can edit until they send the
+// first message.
 type Conversation struct {
-	chatter llm.Chatter
-	opts    ConversationOptions
-	tools   []Tool
+	id      string
+	created time.Time
+	models  modelSource
+	// store is where it's saved, or nil if it isn't.
+	store *store
+	// onSummary, if set, is called when its summary changes, with lock held.
+	onSummary func()
 
 	// Lock guards access to all fields below.
 	lock sync.Mutex
 
+	model   ModelRef
+	system  string
+	updated time.Time
+
 	messageHistory      []llm.Message
 	unsubmittedMessages []llm.Message
 
-	// partial is the reply that is being generated, if one is.
+	// saved is how many messages of messageHistory are in the store, and
+	// saveErr the error of the last save.
+	saved   int
+	saveErr error
+
+	// partial is the reply that is being generated, if one is, and loading
+	// whether it's waiting for its model.
 	partial *llm.Message
+	loading bool
 
 	// pumping is whether Pump is running, and cancel cancels it.
 	pumping bool
@@ -170,22 +211,120 @@ type Conversation struct {
 	changeChan chan struct{}
 }
 
-func NewConversation(chatter llm.Chatter, opts ConversationOptions, tools []Tool) *Conversation {
+// newConversation returns a conversation that was saved as c, with its
+// messages, or a new one.
+func newConversation(models modelSource, c storedConversation, msgs []llm.Message) *Conversation {
 	return &Conversation{
-		chatter:    chatter,
-		opts:       opts,
-		changeChan: make(chan struct{}),
-		tools:      tools,
+		id:             c.ID,
+		created:        c.Created,
+		models:         models,
+		model:          c.Model,
+		system:         c.System,
+		updated:        c.Updated,
+		messageHistory: msgs,
+		saved:          len(msgs),
+		changeChan:     make(chan struct{}),
 	}
 }
 
-// WaitForChange blocks until an event has happened.
-func (c *Conversation) WaitForChange() {
-	c.lock.Lock()
-	waitChan := c.changeChan
-	c.lock.Unlock()
+// ScratchDir is a directory for the conversation's temporary files, which
+// exists once the user has sent a message.
+func (c *Conversation) ScratchDir() string { return filepath.Join("/tmp", "coxswain-"+c.id) }
 
-	<-waitChan
+// makeScratchDir makes ScratchDir, if it isn't there: the system may have
+// deleted it since the conversation was last used.
+func (c *Conversation) makeScratchDir() error {
+	if err := os.Mkdir(c.ScratchDir(), 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("while making the scratch directory: %w", err)
+	}
+	return nil
+}
+
+// titleLocked is the start of the first message from the user.
+func (c *Conversation) titleLocked() string {
+	for _, msgs := range [][]llm.Message{c.messageHistory, c.unsubmittedMessages} {
+		for _, m := range msgs {
+			if m.Role == llm.User {
+				title := strings.Join(strings.Fields(m.Content), " ")
+				if r := []rune(title); len(r) > 60 {
+					title = strings.TrimSpace(string(r[:60])) + "…"
+				}
+				return title
+			}
+		}
+	}
+	return ""
+}
+
+func (c *Conversation) startedLocked() bool {
+	return len(c.messageHistory)+len(c.unsubmittedMessages) > 0
+}
+
+func (c *Conversation) summary() Summary {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return Summary{ID: c.id, Title: c.titleLocked(), Model: c.model, Updated: c.updated, Pumping: c.pumping}
+}
+
+// untouched reports whether it's as a new conversation with this model is.
+func (c *Conversation) untouched(model ModelRef) bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return !c.startedLocked() && c.system == defaultSystemPrompt && c.model == model
+}
+
+// saveLocked saves what has changed, if the conversation has messages.
+func (c *Conversation) saveLocked() {
+	if c.store == nil || len(c.messageHistory) == 0 {
+		return
+	}
+	c.saveErr = c.store.save(storedConversation{
+		ID:      c.id,
+		Title:   c.titleLocked(),
+		Model:   c.model,
+		System:  c.system,
+		Created: c.created,
+		Updated: c.updated,
+	}, c.saved, c.messageHistory[c.saved:])
+	if c.saveErr == nil {
+		c.saved = len(c.messageHistory)
+	}
+}
+
+// SetSystem changes the system prompt.  It's an error once the conversation has
+// messages.
+func (c *Conversation) SetSystem(text string) error {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.startedLocked() {
+		return errors.New("the system prompt can't change once the conversation has started")
+	}
+	c.system = text
+	c.notifySubscribersLocked()
+	return nil
+}
+
+// setModel changes the model that the next replies are from.
+func (c *Conversation) setModel(ref ModelRef) error {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.pumping {
+		return errors.New("the model can't change while it's replying")
+	}
+	c.model = ref
+	// What went wrong may have been the last model's fault.
+	c.err = nil
+	c.saveLocked()
+	c.notifySummaryLocked()
+	return nil
+}
+
+// notifySummaryLocked tells subscribers, and those of its summary.
+func (c *Conversation) notifySummaryLocked() {
+	c.notifySubscribersLocked()
+	if c.onSummary != nil {
+		c.onSummary()
+	}
 }
 
 func (c *Conversation) notifySubscribersLocked() {
@@ -195,6 +334,11 @@ func (c *Conversation) notifySubscribersLocked() {
 
 // Snapshot is the state of a Conversation at one moment.
 type Snapshot struct {
+	Model  ModelRef
+	System string
+	// Started is whether there are messages, so that System can't change.
+	Started bool
+
 	// Messages are the submitted messages, of which the first Settled won't
 	// change.  After those is the reply being generated, if there is one.
 	Messages []llm.Message
@@ -203,8 +347,13 @@ type Snapshot struct {
 	Queued []llm.Message
 
 	Pumping bool
+	// Loading is whether the reply is waiting for its model, to load or to
+	// finish others' replies.
+	Loading bool
 	// Err is what the last Pump returned, if none is running.
 	Err error
+	// SaveErr is why the conversation couldn't be saved, if it couldn't.
+	SaveErr error
 
 	// Changed is closed when the Conversation next changes.
 	Changed <-chan struct{}
@@ -215,6 +364,11 @@ func (c *Conversation) Snapshot() Snapshot {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	s := Snapshot{
+		Model:    c.model,
+		System:   c.system,
+		Started:  c.startedLocked(),
+		Loading:  c.loading,
+		SaveErr:  c.saveErr,
 		Messages: slices.Clone(c.messageHistory),
 		Settled:  len(c.messageHistory),
 		Queued:   slices.Clone(c.unsubmittedMessages),
@@ -230,28 +384,6 @@ func (c *Conversation) Snapshot() Snapshot {
 	return s
 }
 
-// MessageHistory returns a copy of the submitted messages, followed by the
-// reply being generated, if there is one.
-func (c *Conversation) MessageHistory() []llm.Message {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-	history := slices.Clone(c.messageHistory)
-	if c.partial != nil {
-		history = append(history, *c.partial)
-	}
-	return history
-}
-
-func (c *Conversation) AddSystemMessage(content string) {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-	c.unsubmittedMessages = append(c.unsubmittedMessages, llm.Message{
-		Role:    llm.System,
-		Content: content,
-	})
-	c.notifySubscribersLocked()
-}
-
 // AddUserMessage adds a message from the user, with images, which the
 // model has to be able to see.
 func (c *Conversation) AddUserMessage(content string, images ...llm.Image) {
@@ -262,14 +394,17 @@ func (c *Conversation) AddUserMessage(content string, images ...llm.Image) {
 		Content: content,
 		Images:  images,
 	})
-	c.notifySubscribersLocked()
+	c.updated = time.Now()
+	c.notifySummaryLocked()
 }
 
 func (c *Conversation) addMessage(msg llm.Message) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	c.messageHistory = append(c.messageHistory, msg)
-	c.notifySubscribersLocked()
+	c.updated = time.Now()
+	c.saveLocked()
+	c.notifySummaryLocked()
 }
 
 // Pump handles multiple rounds of generation and tool calls.  It stops when
@@ -300,7 +435,7 @@ func (c *Conversation) Pump(ctx context.Context) (retErr error) {
 		c.cancel = nil
 		c.partial = nil
 		c.err = err
-		c.notifySubscribersLocked()
+		c.notifySummaryLocked()
 	}
 	defer func() {
 		c.lock.Lock()
@@ -308,42 +443,41 @@ func (c *Conversation) Pump(ctx context.Context) (retErr error) {
 		finishLocked(retErr)
 	}()
 
-	toolSpecs, err := toolSpecs(c.tools)
-	if err != nil {
-		return err
-	}
-
 	for {
 		// Put all currently-unsubmitted messages into the message history,
 		// then take a snapshot of it for the inference call.
 		c.lock.Lock()
 		c.messageHistory = append(c.messageHistory, c.unsubmittedMessages...)
 		c.unsubmittedMessages = nil
-		history := slices.Clone(c.messageHistory)
+		c.saveLocked()
+		var history []llm.Message
+		if strings.TrimSpace(c.system) != "" {
+			history = append(history, llm.Message{Role: llm.System, Content: c.system})
+		}
+		history = append(history, c.messageHistory...)
+		model := c.model
 		c.partial = &llm.Message{Role: llm.Assistant}
-		c.notifySubscribersLocked()
+		c.loading = true
+		c.notifySummaryLocked()
 		c.lock.Unlock()
 
-		resp, err := c.generate(ctx, &llm.ChatRequest{
-			Messages:  history,
-			Think:     c.opts.Think,
-			Sampler:   c.opts.Sampler,
-			MaxTokens: c.opts.MaxTokens,
-			Tools:     toolSpecs,
-		})
+		resp, tools, err := c.generate(ctx, model, history)
 		c.lock.Lock()
 		c.partial = nil
+		c.loading = false
 		if resp != nil {
 			c.messageHistory = append(c.messageHistory, resp.Message)
+			c.updated = time.Now()
+			c.saveLocked()
 		}
-		c.notifySubscribersLocked()
+		c.notifySummaryLocked()
 		c.lock.Unlock()
 		if err != nil {
 			return fmt.Errorf("while generating a reply: %w", err)
 		}
 
 		for _, tc := range resp.Message.ToolCalls {
-			c.addMessage(c.callTool(ctx, tc))
+			c.addMessage(callTool(ctx, tools, tc))
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -381,8 +515,24 @@ func (c *Conversation) Cancel() {
 	}
 }
 
-// generate runs one request, updating the partial reply as it streams in.
-func (c *Conversation) generate(ctx context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+// generate gets the model's reply to history, updating the partial reply as it
+// streams in.  It returns the tools that the model might have called, too.
+func (c *Conversation) generate(ctx context.Context, model ModelRef, history []llm.Message) (*llm.ChatResponse, []Tool, error) {
+	b, release, err := c.models.acquire(ctx, model)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Not while tools run, so that other conversations can have a turn.
+	defer release()
+	specs, err := toolSpecs(b.tools)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.lock.Lock()
+	c.loading = false
+	c.notifySubscribersLocked()
+	c.lock.Unlock()
+
 	updates := make(chan llm.Delta)
 	done := make(chan struct{})
 	go func() {
@@ -395,13 +545,19 @@ func (c *Conversation) generate(ctx context.Context, req *llm.ChatRequest) (*llm
 			c.lock.Unlock()
 		}
 	}()
-	resp, err := c.chatter.Chat(ctx, req, updates)
+	resp, err := b.chatter.Chat(ctx, &llm.ChatRequest{
+		Messages:  history,
+		Think:     b.opts.Think,
+		Sampler:   b.opts.Sampler,
+		MaxTokens: b.opts.MaxTokens,
+		Tools:     specs,
+	}, updates)
 	<-done
-	return resp, err
+	return resp, b.tools, err
 }
 
 // callTool runs a tool call, and returns its result as a message.
-func (c *Conversation) callTool(ctx context.Context, tc llm.ToolCall) llm.Message {
+func callTool(ctx context.Context, tools []Tool, tc llm.ToolCall) llm.Message {
 	result := llm.Message{
 		Role:       llm.Tool,
 		ToolCallID: tc.ID,
@@ -409,7 +565,7 @@ func (c *Conversation) callTool(ctx context.Context, tc llm.ToolCall) llm.Messag
 	}
 
 	var chosenTool Tool
-	for _, tool := range c.tools {
+	for _, tool := range tools {
 		if tool.Describe().Name == tc.Name {
 			chosenTool = tool
 			break

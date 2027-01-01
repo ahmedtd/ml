@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/ahmedtd/ml/models/llm"
 	"github.com/charmbracelet/x/ansi"
@@ -81,3 +82,149 @@ func TestImages(t *testing.T) {
 }
 
 var shapes, _ = filepath.Abs("../../models/gemma4/testdata/shapes.png")
+
+// tuiKeys gives m key presses: text, or the names of special keys.
+func tuiKeys(t *testing.T, m Model, keys ...string) Model {
+	t.Helper()
+	special := map[string]tea.KeyPressMsg{
+		"enter":  {Code: tea.KeyEnter},
+		"esc":    {Code: tea.KeyEscape},
+		"tab":    {Code: tea.KeyTab},
+		"up":     {Code: tea.KeyUp},
+		"down":   {Code: tea.KeyDown},
+		"pgup":   {Code: tea.KeyPgUp},
+		"pgdown": {Code: tea.KeyPgDown},
+		"ctrl+n": {Code: 'n', Mod: tea.ModCtrl},
+		"ctrl+o": {Code: 'o', Mod: tea.ModCtrl},
+	}
+	for _, k := range keys {
+		msgs := []tea.KeyPressMsg{special[k]}
+		if special[k].Code == 0 {
+			msgs = nil
+			for _, r := range k {
+				msgs = append(msgs, tea.KeyPressMsg{Code: r, Text: string(r)})
+			}
+		}
+		for _, msg := range msgs {
+			next, _ := m.Update(msg)
+			m = next.(Model)
+		}
+	}
+	return m
+}
+
+func TestTUIConversations(t *testing.T) {
+	chatter := &scriptedChatter{replies: []llm.Message{{Role: llm.Assistant, Content: "One."}, {Role: llm.Assistant, Content: "Two."}}}
+	s := testSessions(t, &fakeModels{chatter: chatter, tools: []Tool{echoTool{}}}, filepath.Join(t.TempDir(), "db"))
+	m := newModel(s, nil)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+	view := func() string {
+		t.Helper()
+		next, _ := m.Update(refreshMsg{})
+		m = next.(Model)
+		v := ansi.Strip(m.View().Content)
+		if lines := strings.Split(v, "\n"); len(lines) != 30 {
+			t.Errorf("%d lines, want 30:\n%s", len(lines), v)
+		}
+		for line := range strings.Lines(v) {
+			if w := lipgloss.Width(strings.TrimSuffix(line, "\n")); w > 100 {
+				t.Errorf("line is %d wide: %q", w, line)
+			}
+		}
+		return v
+	}
+	has := func(v string, wants ...string) {
+		t.Helper()
+		for _, want := range wants {
+			if !strings.Contains(v, want) {
+				t.Errorf("view doesn't have %q:\n%s", want, v)
+			}
+		}
+	}
+	has(view(), "Conversations", "▸New conversation", "system> You are Coxswain", "ctrl+o edits it", "tools> httprequest (if the model can call them)", "local org/default")
+
+	// Edit the system prompt, then send a message.
+	m = tuiKeys(t, m, "ctrl+o", "Also, rhyme.")
+	has(view(), "esc when done", "Also, rhyme.")
+	m = tuiKeys(t, m, "esc", "first message", "enter")
+	first := m.convo
+	waitIdle(t, first, 2)
+	has(view(), "▸first message", "user> first message", "assistant> One.", "ctrl+o shows it")
+	if got := chatter.requests[0].Messages[0].Content; !strings.HasSuffix(got, "Also, rhyme.") {
+		t.Errorf("system prompt %q", got)
+	}
+	// It can only be read now.
+	m = tuiKeys(t, m, "ctrl+o", "x")
+	v := view()
+	has(v, "ctrl+o hides it", "Make arbitrary HTTP requests.", "> x")
+	if strings.Contains(v, "One.") {
+		t.Errorf("the top isn't shown:\n%s", v)
+	}
+	// Scroll down to the end.
+	for range 10 {
+		v += view()
+		m = tuiKeys(t, m, "pgdown")
+	}
+	has(v, `"textBody"`)
+	has(view(), "assistant> One.")
+	m = tuiKeys(t, m, "pgup")
+	if v := view(); strings.Contains(v, "One.") {
+		t.Errorf("page up didn't scroll:\n%s", v)
+	}
+	m = tuiKeys(t, m, "ctrl+o")
+	has(view(), "tools> httprequest  ", "assistant> One.", "> x")
+
+	// Another conversation, and back to the first, with its draft.
+	m = tuiKeys(t, m, "ctrl+n")
+	if v := view(); strings.Contains(v, "One.") || strings.Contains(v, "> x") {
+		t.Errorf("the new conversation shows the first one's:\n%s", v)
+	}
+	m = tuiKeys(t, m, "second", "enter")
+	waitIdle(t, m.convo, 2)
+	has(view(), "▸second", " first message", "Two.")
+	m = tuiKeys(t, m, "tab", "down")
+	if m.convo != first {
+		t.Error("down in the list didn't go to the first conversation")
+	}
+	has(view(), "▸first message", "One.", "> x")
+	m = tuiKeys(t, m, "up", "up", "enter")
+	if m.convo == first || m.focus != focusInput {
+		t.Error("up in the list didn't go to the second conversation, or enter to the input")
+	}
+
+	// Narrow, the list takes the conversation's place.
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 50, Height: 30})
+	m = next.(Model)
+	if v := view(); strings.Contains(v, "Conversations") {
+		t.Errorf("narrow view has the list:\n%s", v)
+	}
+	m = tuiKeys(t, m, "tab")
+	has(view(), "Conversations", "▸second")
+}
+
+func TestTUIModel(t *testing.T) {
+	s := testSessions(t, &fakeModels{}, filepath.Join(t.TempDir(), "db"))
+	m := newModel(s, nil)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+	run := func(command string) string {
+		t.Helper()
+		if cmd := m.command(command); cmd != nil {
+			next, _ := m.Update(cmd())
+			m = next.(Model)
+		}
+		next, _ := m.Update(refreshMsg{})
+		m = next.(Model)
+		return ansi.Strip(m.View().Content)
+	}
+	if v := run("/model"); !strings.Contains(v, "local org/small") || !strings.Contains(v, "ollama big:70b") {
+		t.Errorf("/model shows\n%s", v)
+	}
+	if v := run("/model ollama big:70b"); !strings.Contains(v, "the model is now ollama big:70b") || m.convo.Snapshot().Model != (ModelRef{backendOllama, "big:70b"}) {
+		t.Errorf("/model ollama big:70b shows\n%s", v)
+	}
+	if v := run("/model local missing"); !strings.Contains(v, "no such model") || m.convo.Snapshot().Model.Model != "big:70b" {
+		t.Errorf("/model local missing shows\n%s", v)
+	}
+}

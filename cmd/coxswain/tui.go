@@ -1,7 +1,7 @@
 package main
 
-// A simple program demonstrating the text input component from the Bubbles
-// component library.
+// The terminal user interface: a side panel that lists the conversations, and
+// one of them, with a line to add to it.
 
 import (
 	"bytes"
@@ -10,21 +10,26 @@ import (
 	"flag"
 	"fmt"
 	"image"
+	"io"
 	"log"
+	"math"
 	"os"
+	"slices"
 	"strings"
 
+	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/ahmedtd/ml/models/llm"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/google/subcommands"
 	"github.com/muesli/reflow/wordwrap"
 	"github.com/muesli/reflow/wrap"
 )
 
 type TUICommand struct {
-	backend  backendFlags
+	sessions sessionFlags
 	graphics string
 }
 
@@ -39,11 +44,17 @@ func (*TUICommand) Synopsis() string {
 }
 
 func (*TUICommand) Usage() string {
-	return ``
+	return `Enter sends, and Esc stops a reply, or quits.  Tab goes to the list of
+conversations and back, and Ctrl+N starts a new one.  PgUp, PgDn and the
+mouse wheel scroll.  Ctrl+O opens the system
+prompt and the tools, to edit the prompt if the conversation hasn't started.  There are commands too:
+/model [local|ollama] <name>, /model, which lists them, /image <file>, and /clear.
+
+`
 }
 
 func (c *TUICommand) SetFlags(f *flag.FlagSet) {
-	c.backend.SetFlags(f)
+	c.sessions.SetFlags(f)
 	f.StringVar(&c.graphics, "graphics", "auto", `how to show images: "kitty", with the Kitty graphics protocol's Unicode placeholders; "off", as their names; or "auto", the first if the terminal looks like it has them`)
 }
 
@@ -56,24 +67,20 @@ func (c *TUICommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...interfac
 }
 
 func (c *TUICommand) do(ctx context.Context) error {
-	b, err := c.backend.open(ctx)
-	if err != nil {
-		return err
-	}
-	defer b.close()
-	convo := NewConversation(b.chatter, b.opts, b.tools)
 	g, err := detectGraphics(c.graphics)
 	if err != nil {
 		return err
 	}
-
-	mdl := &Model{
-		convo:    convo,
-		vision:   b.vision,
-		graphics: g,
+	sessions, err := c.sessions.open()
+	if err != nil {
+		return err
 	}
+	defer sessions.Close()
 
-	p := tea.NewProgram(mdl)
+	// The screen is the program's: errors that matter are shown in it.
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+	p := tea.NewProgram(newModel(sessions, g))
 	_, err = p.Run()
 	g.free(os.Stdout)
 	if err != nil {
@@ -83,131 +90,397 @@ func (c *TUICommand) do(ctx context.Context) error {
 	return nil
 }
 
-type (
-	errMsg error
+// focus is what keys go to.
+type focus int
+
+const (
+	focusInput focus = iota
+	focusList
+	focusSystem // the system prompt's editor
 )
 
 type Model struct {
 	ready         bool
 	width, height int
 
-	messagePane MessagePaneModel
-	textInput   textinput.Model
+	textInput textinput.Model
+	focus     focus
 
+	sessions *Sessions
+	// convo is the conversation that's shown, snap its state, and list all of
+	// them, as of the last refresh.
+	convo       *Conversation
+	snap        Snapshot
+	cards       []MessageCardModel
+	list        []Summary
+	listChanged <-chan struct{}
+	// switched is closed when convo changes, for the command that waits for
+	// changes to it.
+	switched chan struct{}
+
+	// scroll is how many lines the conversation is scrolled up from its end.
+	scroll int
+
+	// showSystem is whether the whole system prompt is shown, and
+	// systemEditor edits it while focus is focusSystem.
+	showSystem   bool
+	systemEditor textarea.Model
+
+	// err and notice are shown until the next thing the user does.
 	err      error
+	notice   string
 	quitting bool
 
-	convo *Conversation
-	// vision is whether the model can see images, and pending, the images
-	// to send with the next message.
-	vision  bool
+	// pending are the images to send with the next message, and drafts what
+	// was being written in the conversations that aren't shown, by ID.
 	pending []attachment
+	drafts  map[string]draft
 	// graphics shows images, if the terminal can.
 	graphics *graphics
 }
 
+type draft struct {
+	text    string
+	pending []attachment
+}
+
+func newModel(sessions *Sessions, g *graphics) Model {
+	m := Model{
+		sessions: sessions,
+		convo:    sessions.New(),
+		switched: make(chan struct{}),
+		drafts:   map[string]draft{},
+		graphics: g,
+	}
+	m.textInput = textinput.New()
+	m.textInput.Prompt = "> "
+	m.textInput.Placeholder = "Input"
+	m.textInput.SetVirtualCursor(true)
+	m.textInput.CharLimit = 1024
+	m.textInput.Focus()
+	m.systemEditor = textarea.New()
+	m.systemEditor.ShowLineNumbers = false
+	m.systemEditor.CharLimit = 0
+	m.refresh()
+	return m
+}
+
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(
-		textinput.Blink,
-		convoWaitForChangeCmd(m.convo),
-	)
+	return tea.Batch(textinput.Blink, m.waitCmd())
+}
+
+// refreshMsg says that the conversation, or the list, may have changed.
+type refreshMsg struct{}
+
+// waitCmd waits for a change to what the last refresh read.  One is always
+// running: each refreshMsg starts the next.
+func (m *Model) waitCmd() tea.Cmd {
+	changed, listChanged, switched := m.snap.Changed, m.listChanged, m.switched
+	return func() tea.Msg {
+		select {
+		case <-changed:
+		case <-listChanged:
+		case <-switched:
+		}
+		return refreshMsg{}
+	}
+}
+
+// refresh reads the conversation and the list.  Its command sends images that
+// haven't been to the terminal.
+func (m *Model) refresh() tea.Cmd {
+	// Before the list, so as not to miss changes after it.
+	m.listChanged = m.sessions.Changed()
+	m.list = m.sessions.List()
+	m.snap = m.convo.Snapshot()
+	var seqs strings.Builder
+	for _, msg := range m.snap.Messages {
+		for _, img := range msg.Images {
+			// One that can't be sent is shown as text.
+			seq, _ := m.graphics.send(img, m.paneWidth()-6)
+			seqs.WriteString(seq)
+		}
+	}
+	m.cards = append([]MessageCardModel{m.systemCard(), m.toolsCard()}, makeMessageCards(m.snap.Messages, m.graphics)...)
+	for _, c := range makeMessageCards(m.snap.Queued, m.graphics) {
+		c.Role += " (queued)"
+		m.cards = append(m.cards, c)
+	}
+	if seqs.Len() > 0 {
+		return tea.Raw(seqs.String())
+	}
+	return nil
+}
+
+// systemCard is the system prompt, as the first message: its start, unless
+// showSystem.
+func (m *Model) systemCard() MessageCardModel {
+	text := strings.TrimSpace(m.snap.System)
+	if text == "" {
+		text = "(none)"
+	}
+	hint := "ctrl+o shows it"
+	if !m.snap.Started {
+		hint = "ctrl+o edits it"
+	}
+	if !m.showSystem {
+		text = truncate(strings.Join(strings.Fields(text), " "), 40)
+	} else {
+		hint = "ctrl+o hides it"
+	}
+	return MessageCardModel{Role: string(llm.System), Thinking: text + " (" + hint + ")"}
+}
+
+// toolsCard is the tools that the model is given along with the system prompt:
+// their names, unless that's shown or being edited.
+func (m *Model) toolsCard() MessageCardModel {
+	tools, known := m.sessions.models.toolsFor(m.snap.Model)
+	specs, err := toolSpecs(tools)
+	if err != nil {
+		return MessageCardModel{Role: "tools", Thinking: "error: " + err.Error()}
+	}
+	var texts []string
+	for _, t := range specs {
+		if m.showSystem || m.focus == focusSystem {
+			texts = append(texts, t.Name+": "+strings.TrimSpace(t.Description)+"\n\nArguments:\n"+indentJSON(t.Parameters))
+		} else {
+			texts = append(texts, t.Name)
+		}
+	}
+	text := strings.Join(texts, "\n")
+	switch {
+	case len(specs) == 0:
+		text = "none: the model can't call them"
+	case !known:
+		text += " (if the model can call them)"
+	}
+	return MessageCardModel{Role: "tools", Thinking: text}
+}
+
+// show goes to another conversation.
+func (m *Model) show(c *Conversation) tea.Cmd {
+	if c == m.convo {
+		return nil
+	}
+	m.drafts[m.convo.id] = draft{m.textInput.Value(), m.pending}
+	d := m.drafts[c.id]
+	m.textInput.SetValue(d.text)
+	m.textInput.CursorEnd()
+	m.pending = d.pending
+	m.convo = c
+	m.showSystem = false
+	m.scroll = 0
+	m.err, m.notice = nil, ""
+	close(m.switched)
+	m.switched = make(chan struct{})
+	return m.refresh()
+}
+
+// move goes to the conversation n places down the list.
+func (m *Model) move(n int) tea.Cmd {
+	i := slices.IndexFunc(m.list, func(s Summary) bool { return s.ID == m.convo.id })
+	i = min(max(i+n, 0), len(m.list)-1)
+	c, err := m.sessions.Get(m.list[i].ID)
+	if err != nil {
+		m.err = err
+		return nil
+	}
+	return m.show(c)
+}
+
+// toggleSystem shows or hides the system prompt, in an editor if it can be
+// edited.  Hiding that changes it.
+func (m *Model) toggleSystem() tea.Cmd {
+	var cmd tea.Cmd
+	switch {
+	case m.focus == focusSystem:
+		m.err = m.convo.SetSystem(m.systemEditor.Value())
+		m.systemEditor.Blur()
+		m.focus = focusInput
+		cmd = m.textInput.Focus()
+	case !m.snap.Started:
+		m.showSystem = false
+		m.systemEditor.SetValue(m.snap.System)
+		m.textInput.Blur()
+		m.focus = focusSystem
+		cmd = m.systemEditor.Focus()
+	default:
+		m.showSystem = !m.showSystem
+	}
+	cmd = tea.Batch(cmd, m.refresh())
+	m.scroll = 0
+	if m.showSystem {
+		// They're at the top.
+		m.scrollBy(math.MaxInt / 2)
+	}
+	return cmd
+}
+
+// scrollBy scrolls the conversation up by n lines, or down if it's negative, as
+// far as it goes.
+func (m *Model) scrollBy(n int) {
+	pane, _ := m.pane()
+	m.scroll = min(max(m.scroll+n, 0), max(len(pane.lines())-pane.Height, 0))
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
 	var cmds []tea.Cmd
-
-	if m.ready {
-		m.textInput, cmd = m.textInput.Update(msg)
-		cmds = append(cmds, cmd)
-
-		m.messagePane, cmd = m.messagePane.Update(msg)
-		cmds = append(cmds, cmd)
-	}
-
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
-		switch msg.String() {
-		case "enter":
-			input := m.textInput.Value()
-			if strings.TrimSpace(input) == "" {
-				break
-			}
-			m.err = nil
-			if strings.HasPrefix(input, "/") {
-				m.textInput.Reset()
-				cmds = append(cmds, m.command(input))
-				break
-			}
-			var images []llm.Image
-			for _, a := range m.pending {
-				images = append(images, a.data)
-			}
-			m.convo.AddUserMessage(input, images...)
-			m.textInput.Reset()
-			m.pending = nil
-			cmds = append(cmds, pumpConvoCmd(m.convo))
-
-		case "esc":
-			// Stop the reply being generated, if there is one, or quit.
-			if m.convo.Pumping() {
-				m.convo.Cancel()
-				break
-			}
+		if msg.String() == "ctrl+c" {
 			m.quitting = true
-			cmds = append(cmds, tea.Quit)
-
-		case "ctrl+c":
-			m.convo.Cancel()
-			m.quitting = true
-			cmds = append(cmds, tea.Quit)
+			return m, tea.Quit
+		}
+		if !m.ready {
+			return m, nil
+		}
+		cmd, handled := m.key(msg.String())
+		if handled {
+			return m, cmd
 		}
 
 	case tea.WindowSizeMsg:
-		if !m.ready {
-			m.textInput = textinput.New()
-			m.textInput.Prompt = "> "
-			m.textInput.Placeholder = "Input"
-			m.textInput.SetVirtualCursor(true)
-			cmds = append(cmds, m.textInput.Focus())
-			m.textInput.CharLimit = 1024
-			m.textInput.SetWidth(20)
-
-			m.messagePane = MessagePaneModel{
-				Width:  msg.Width,
-				Height: msg.Height - 2,
-			}
-
-			m.ready = true
-		}
-
+		m.ready = true
 		m.width = msg.Width
 		m.height = msg.Height
+		m.textInput.SetWidth(m.paneWidth() - 3)
+		m.systemEditor.SetWidth(m.paneWidth())
+		m.systemEditor.SetHeight(max(3, m.height/3))
 
-		// Leave room for the status line and the input bar.
-		m.messagePane.Height = msg.Height - lipgloss.Height(m.textInput.View()) - 2
-		m.messagePane.Width = msg.Width
+	case tea.MouseWheelMsg:
+		switch msg.Button {
+		case tea.MouseWheelUp:
+			m.scrollBy(3)
+		case tea.MouseWheelDown:
+			m.scrollBy(-3)
+		}
 
-		m.textInput.SetWidth(m.width)
+	case refreshMsg:
+		cmds = append(cmds, m.refresh(), m.waitCmd())
 
-	case convoChangeEvt:
-		history := m.convo.MessageHistory()
-		m.messagePane.Cards = makeMessageCards(history, m.graphics)
-		cmds = append(cmds, convoWaitForChangeCmd(m.convo))
+	case setModelMsg:
+		m.err, m.notice = msg.err, ""
+		if msg.err == nil {
+			m.notice = "the model is now " + msg.ref.String()
+		}
 
-	case pumpFinishedMsg:
-		m.err = msg.err
+	case modelsMsg:
+		lines := []string{"models that are installed, for /model:"}
+		for _, ref := range msg.refs {
+			lines = append(lines, "  "+ref.String())
+		}
+		if len(msg.refs) == 0 {
+			lines = append(lines, "  none found")
+		}
+		m.notice = strings.Join(lines, "\n")
 	}
 
+	var cmd tea.Cmd
+	m.textInput, cmd = m.textInput.Update(msg)
+	cmds = append(cmds, cmd)
+	m.systemEditor, cmd = m.systemEditor.Update(msg)
+	cmds = append(cmds, cmd)
 	return m, tea.Batch(cmds...)
 }
+
+// key handles a key press, if it isn't for the text that has the focus.
+func (m *Model) key(key string) (cmd tea.Cmd, handled bool) {
+	switch {
+	case m.focus == focusSystem:
+		if key == "esc" || key == "ctrl+o" {
+			return m.toggleSystem(), true
+		}
+		return nil, false
+	case key == "pgup" || key == "pgdown":
+		pane, _ := m.pane()
+		n := max(pane.Height-1, 1)
+		if key == "pgdown" {
+			n = -n
+		}
+		m.scrollBy(n)
+		return nil, true
+	case key == "ctrl+n":
+		m.focusOn(focusInput)
+		return m.show(m.sessions.New()), true
+	case key == "ctrl+o":
+		m.focusOn(focusInput)
+		return m.toggleSystem(), true
+	case key == "tab":
+		if m.focus == focusInput {
+			m.focusOn(focusList)
+		} else {
+			m.focusOn(focusInput)
+		}
+		return nil, true
+	case m.focus == focusList:
+		switch key {
+		case "up", "k":
+			return m.move(-1), true
+		case "down", "j":
+			return m.move(1), true
+		case "enter", "esc":
+			m.focusOn(focusInput)
+		}
+		return nil, true
+	}
+
+	switch key {
+	case "enter":
+		input := m.textInput.Value()
+		if strings.TrimSpace(input) == "" {
+			return nil, true
+		}
+		m.err, m.notice = nil, ""
+		if strings.HasPrefix(input, "/") {
+			m.textInput.Reset()
+			return m.command(input), true
+		}
+		var images []llm.Image
+		for _, a := range m.pending {
+			images = append(images, a.data)
+		}
+		if m.err = m.sessions.Send(m.convo, input, images...); m.err != nil {
+			return nil, true
+		}
+		m.textInput.Reset()
+		m.pending = nil
+		m.scroll = 0
+		return nil, true
+
+	case "esc":
+		// Stop the reply being generated, if there is one, or quit.
+		if m.convo.Pumping() {
+			m.convo.Cancel()
+			return nil, true
+		}
+		m.quitting = true
+		return tea.Quit, true
+	}
+	return nil, false
+}
+
+func (m *Model) focusOn(f focus) {
+	m.focus = f
+	if f == focusInput {
+		m.textInput.Focus()
+	} else {
+		m.textInput.Blur()
+	}
+}
+
+type setModelMsg struct {
+	ref ModelRef
+	err error
+}
+
+type modelsMsg struct{ refs []ModelRef }
 
 // command runs a slash command.
 func (m *Model) command(input string) tea.Cmd {
 	name, arg, _ := strings.Cut(input, " ")
 	switch name {
 	case "/image":
-		if !m.vision {
+		if can, known := m.sessions.models.vision(m.snap.Model); known && !can {
 			m.err = errors.New("the model can't see images")
 			return nil
 		}
@@ -217,48 +490,25 @@ func (m *Model) command(input string) tea.Cmd {
 			return nil
 		}
 		m.pending = append(m.pending, a)
-		// The prefix is "user> ".
-		seq, err := m.graphics.send(a.data, m.width-6)
+	case "/clear":
+		m.pending = nil
+	case "/model":
+		sessions, convo := m.sessions, m.convo
+		if strings.TrimSpace(arg) == "" {
+			m.notice = "looking for models…"
+			return func() tea.Msg { return modelsMsg{sessions.models.available(context.Background())} }
+		}
+		ref, err := ParseModelRef(arg, m.snap.Model.Backend)
 		if err != nil {
 			m.err = err
 			return nil
 		}
-		if seq != "" {
-			return tea.Raw(seq)
-		}
-	case "/clear":
-		m.pending = nil
+		m.notice = "checking the model…"
+		return func() tea.Msg { return setModelMsg{ref, sessions.SetModel(context.Background(), convo, ref)} }
 	default:
-		m.err = fmt.Errorf("unknown command %s: there are /image <file>, which sends an image with the next message, and /clear, which unsends them", name)
+		m.err = fmt.Errorf("unknown command %s: there are /model [local|ollama] <name>, or /model to list them; /image <file>, which sends an image with the next message; and /clear, which unsends them", name)
 	}
 	return nil
-}
-
-type pumpFinishedMsg struct {
-	err error
-}
-
-func pumpConvoCmd(convo *Conversation) tea.Cmd {
-	return func() tea.Msg {
-		ctx := context.Background()
-		if err := convo.Pump(ctx); err != nil {
-			return pumpFinishedMsg{err: err}
-		}
-		return pumpFinishedMsg{}
-	}
-}
-
-type convoChangeEvt struct {
-}
-
-// subscribeConvoCmd waits for a single event to be read from chan, then reports
-// it back to the main update loop as a bubbletea msg.  The main loop then runs
-// subscribeConvoCmd again.
-func convoWaitForChangeCmd(convo *Conversation) tea.Cmd {
-	return func() tea.Msg {
-		convo.WaitForChange()
-		return convoChangeEvt{}
-	}
 }
 
 var (
@@ -268,10 +518,63 @@ var (
 	toolStyle     = lipgloss.NewStyle().Faint(true)
 	statusStyle   = lipgloss.NewStyle().Faint(true)
 	errorStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
+	panelStyle    = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), false, true, false, false).BorderForeground(lipgloss.Color("8"))
+	currentStyle  = lipgloss.NewStyle().Bold(true)
+	selectedStyle = lipgloss.NewStyle().Bold(true).Reverse(true)
 )
 
 // maxToolLines is the most lines of a tool's result that are shown.
 const maxToolLines = 8
+
+const (
+	// panelWidth is the width of the list of conversations, with its border.
+	panelWidth = 30
+	// minWidth is the least width of a terminal that has room for it beside
+	// a conversation.  In a narrower one, it's shown while it has the focus,
+	// instead.
+	minWidth = 72
+)
+
+// paneWidth is the width of the conversation.
+func (m Model) paneWidth() int {
+	if m.width < minWidth {
+		return m.width
+	}
+	return m.width - panelWidth
+}
+
+// panelView is the list of conversations, in the given width.
+func (m Model) panelView(width int) string {
+	inner := width - 1 // for the border
+	// Two lines each, after the heading.
+	const head = 2
+	fit := max((m.height-head)/2, 1)
+	current := max(slices.IndexFunc(m.list, func(s Summary) bool { return s.ID == m.convo.id }), 0)
+	first := max(0, min(current-fit/2, len(m.list)-fit))
+	lines := []string{roleStyle.Render("Conversations"), statusStyle.Render(truncate("tab: list  ctrl+n: new", inner))}
+	for i := first; i < min(first+fit, len(m.list)); i++ {
+		s := m.list[i]
+		title := ansi.Strip(s.Title)
+		if title == "" {
+			title = "New conversation"
+		}
+		title = truncate(" "+title, inner)
+		style := lipgloss.NewStyle()
+		if i == current {
+			style = currentStyle
+			title = truncate("▸"+strings.TrimPrefix(title, " "), inner)
+			if m.focus == focusList {
+				style = selectedStyle
+			}
+		}
+		detail := "   " + s.Model.Model
+		if s.Pumping {
+			detail = "   generating…"
+		}
+		lines = append(lines, style.Render(title), statusStyle.Render(truncate(detail, inner)))
+	}
+	return panelStyle.Width(width).Height(m.height).MaxHeight(m.height).Render(strings.Join(lines, "\n"))
+}
 
 func (m Model) View() tea.View {
 	var v tea.View
@@ -282,14 +585,35 @@ func (m Model) View() tea.View {
 		return v
 	}
 
-	v.SetContent(lipgloss.JoinVertical(
-		lipgloss.Left,
-		m.messagePane.View(),
-		m.statusView(),
-		m.textInput.View(),
-	))
-
+	if m.width < minWidth && m.focus == focusList {
+		v.SetContent(m.panelView(m.width))
+		return v
+	}
+	pane, bottom := m.pane()
+	content := lipgloss.JoinVertical(lipgloss.Left, strings.TrimSuffix(pane.View(), "\n"), bottom)
+	if m.width >= minWidth {
+		content = lipgloss.JoinHorizontal(lipgloss.Top, m.panelView(panelWidth), content)
+	}
+	v.SetContent(content)
 	return v
+}
+
+// pane is the conversation, and bottom what's below it.
+func (m Model) pane() (pane MessagePaneModel, bottom string) {
+	below := []string{m.statusView(), m.textInput.View()}
+	if m.focus == focusSystem {
+		below = []string{
+			statusStyle.Render(truncate("system prompt: esc when done", m.paneWidth())),
+			m.systemEditor.View(),
+		}
+	}
+	bottom = lipgloss.JoinVertical(lipgloss.Left, below...)
+	return MessagePaneModel{
+		Width:  m.paneWidth(),
+		Height: max(m.height-lipgloss.Height(bottom), 1),
+		Cards:  m.cards,
+		Scroll: m.scroll,
+	}, bottom
 }
 
 func makeMessageCards(msgs []llm.Message, g *graphics) []MessageCardModel {
@@ -326,24 +650,38 @@ func makeMessageCards(msgs []llm.Message, g *graphics) []MessageCardModel {
 	return cards
 }
 
-// statusView is a line that says whether a reply is being generated, or what
-// went wrong with the last one.
+// statusView says whether a reply is being generated, or what went wrong with
+// the last one.
 func (m Model) statusView() string {
+	width := m.paneWidth()
+	status := func(s string) string { return statusStyle.Render(truncate(s, width)) }
 	switch {
-	case m.convo.Pumping():
-		return statusStyle.Render("generating… (esc to stop)")
-	case errors.Is(m.err, context.Canceled):
-		return statusStyle.Render("stopped")
 	case m.err != nil:
-		return errorStyle.Render(truncate("error: "+m.err.Error(), m.width))
+		return errorStyle.Render(truncate("error: "+m.err.Error(), width))
+	case m.notice != "":
+		lines := strings.Split(m.notice, "\n")
+		for i := range lines {
+			lines[i] = status(lines[i])
+		}
+		return strings.Join(lines[:min(len(lines), max(m.height/2, 1))], "\n")
+	case m.snap.Loading:
+		return status("waiting for the model… (esc to stop)")
+	case m.snap.Pumping:
+		return status("generating… (esc to stop)")
+	case m.snap.SaveErr != nil:
+		return errorStyle.Render(truncate("this conversation isn't being saved: "+m.snap.SaveErr.Error(), width))
+	case errors.Is(m.snap.Err, context.Canceled):
+		return status("stopped")
+	case m.snap.Err != nil:
+		return errorStyle.Render(truncate("error: "+m.snap.Err.Error(), width))
 	case len(m.pending) > 0:
 		names := make([]string, len(m.pending))
 		for i, a := range m.pending {
 			names[i] = a.String()
 		}
-		return statusStyle.Render(truncate("with the next message: "+strings.Join(names, ", ")+" (/clear to unsend)", m.width))
+		return status("with the next message: " + strings.Join(names, ", ") + " (/clear to unsend)")
 	}
-	return ""
+	return status(m.snap.Model.String())
 }
 
 // truncate cuts s to its first line, and to at most width cells.
@@ -365,26 +703,26 @@ type MessagePaneModel struct {
 
 	Cards []MessageCardModel
 
-	// Scroll is anchored to the bottom of the pane.  The line index counts
-	// backwards from the bottom of the most recent message.
-	ScrollCoordCardIndex int
-	ScrollCoordLineIndex int
+	// Scroll is how many lines are hidden below the pane.
+	Scroll int
 }
 
-func (m MessagePaneModel) Update(msg tea.Msg) (MessagePaneModel, tea.Cmd) {
-	return m, tea.Batch()
+// lines are all the cards' lines.
+func (m MessagePaneModel) lines() []string {
+	var lines []string
+	for _, card := range m.Cards {
+		for line := range strings.Lines(card.View(m.Width)) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
 }
 
 func (m MessagePaneModel) View() string {
 	wantMessageLines := m.Height
-
-	var renderedLines []string
-
-	for _, card := range m.Cards {
-		text := card.View(m.Width)
-		for line := range strings.Lines(text) {
-			renderedLines = append(renderedLines, line)
-		}
+	renderedLines := m.lines()
+	if most := max(len(renderedLines)-wantMessageLines, 0); m.Scroll > 0 {
+		renderedLines = renderedLines[:len(renderedLines)-min(m.Scroll, most)]
 	}
 
 	if len(renderedLines) < wantMessageLines {
