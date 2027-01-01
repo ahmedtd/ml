@@ -79,6 +79,10 @@ type modelFlags struct {
 	maxContext int
 	accel      *string
 	fp32       bool
+	contexts   int
+	// contextIdle and modelIdle are how long local models' contexts, and the
+	// models, are kept without being used, or 0 for always.
+	contextIdle, modelIdle time.Duration
 }
 
 func (c *modelFlags) SetFlags(f *flag.FlagSet) {
@@ -86,7 +90,10 @@ func (c *modelFlags) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.model, "model", "", `new conversations' model: with -backend local, hf:<name> for one from Hugging Face, or ollama:<name> for one in Ollama's store (default "hf:Qwen/Qwen3-4B"); with -backend ollama, its name on the server (default "gemma4:12b")`)
 	f.BoolVar(&c.think, "think", true, "let models reason before they answer, if they can")
 	f.IntVar(&c.maxTokens, "max-tokens", 0, "the most tokens in a reply; 0 is as many as fit in the context")
-	f.IntVar(&c.maxContext, "context", 32768, "the most tokens in a chat, with local models")
+	f.IntVar(&c.maxContext, "context", 0, "the most tokens in a chat, with local models; 0 is as many as the model is made for")
+	f.IntVar(&c.contexts, "contexts", 3, "how many chats a local model keeps in memory, so that going on with one doesn't run it all again")
+	f.DurationVar(&c.contextIdle, "context-idle", 5*time.Minute, "free a local model's memory of a chat once it hasn't been used for this long; 0 is never")
+	f.DurationVar(&c.modelIdle, "model-idle", 15*time.Minute, "free a local model once it hasn't been used for this long; 0 is never")
 	c.accel = accel.Flag(f)
 	f.BoolVar(&c.fp32, "fp32", false, "with local models, run prompts in fp32 even if the GPU has fast bf16 hardware (slower)")
 }
@@ -136,7 +143,8 @@ type modelSource interface {
 // models is the modelSource for real models.
 //
 // It keeps at most one local model loaded, the last one used, since they
-// take much of the GPU's memory.
+// take much of the GPU's memory, and frees it and its contexts when they haven't
+// been used for a while.  They're loaded, or run, again when they're needed.
 type models struct {
 	flags *modelFlags
 	tools []Tool
@@ -148,10 +156,14 @@ type models struct {
 	closeAcc func()
 	local    *auto.Model // nil if none is loaded
 	localRef ModelRef
+	used     time.Time // when local was last used
+
+	// closing ends freeIdle's loop, which closes closed.
+	closing, closed chan struct{}
 
 	mu sync.Mutex
-	// used are what's known of the models that have been used.
-	used map[ModelRef]modelInfo
+	// infos are what's known of the models that have been used.
+	infos map[ModelRef]modelInfo
 }
 
 type modelInfo struct {
@@ -160,16 +172,62 @@ type modelInfo struct {
 }
 
 func newModels(flags *modelFlags) *models {
-	return &models{
+	m := &models{
 		flags: flags,
 		tools: []Tool{ReadFileTool{}, EditFileTool{}, BashTool{}, &HTTPTool{}},
 		turn:  make(chan struct{}, 1),
-		used:  map[ModelRef]modelInfo{},
+		infos: map[ModelRef]modelInfo{},
+
+		closing: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	go func() {
+		defer close(m.closed)
+		tick := time.NewTicker(idleInterval)
+		defer tick.Stop()
+		for {
+			select {
+			case now := <-tick.C:
+				m.freeIdle(now)
+			case <-m.closing:
+				return
+			}
+		}
+	}()
+	return m
+}
+
+// idleInterval is how often there's a check for what hasn't been used.
+const idleInterval = 15 * time.Second
+
+// freeIdle frees the local model, or its contexts, if they haven't been used
+// for long enough as of now.
+func (m *models) freeIdle(now time.Time) {
+	select {
+	case m.turn <- struct{}{}:
+	default:
+		return // it's in use
+	}
+	defer func() { <-m.turn }()
+	if m.local == nil {
+		return
+	}
+	if d := m.flags.modelIdle; d > 0 && now.Sub(m.used) >= d {
+		m.unload()
+		log.Printf("freed %s, which wasn't being used", m.localRef.Model)
+		return
+	}
+	if d := m.flags.contextIdle; d > 0 {
+		if n := m.local.FreeIdle(now.Add(-d)); n > 0 {
+			log.Printf("freed %d of %s's chats, which weren't being used", n, m.localRef.Model)
+		}
 	}
 }
 
 // close frees the local model.  No model may be in use.
 func (m *models) close() {
+	close(m.closing)
+	<-m.closed
 	m.turn <- struct{}{}
 	defer func() { <-m.turn }()
 	m.unload()
@@ -218,6 +276,12 @@ func (m *models) acquire(ctx context.Context, ref ModelRef) (*backend, func(), e
 			<-m.turn
 			return nil, nil, err
 		}
+		// A chat that gets longer needs more.
+		if acc, ok := m.acc.(interface{ AvailableMemory() (uint64, bool) }); ok {
+			if n, ok := acc.AvailableMemory(); ok && n < lowMemory {
+				m.local.Trim(1)
+			}
+		}
 		b.opts.Sampler = m.local.Sampler(b.opts.Think)
 		b.opts.Sampler.Rand = rand.New(rand.NewPCG(rand.Uint64(), 0))
 		if !m.local.CanCallTools() {
@@ -225,16 +289,23 @@ func (m *models) acquire(ctx context.Context, ref ModelRef) (*backend, func(), e
 		}
 		b.vision = m.local.CanSeeImages()
 		b.chatter = m.local
-		release = func() { <-m.turn }
+		release = func() {
+			m.used = time.Now()
+			<-m.turn
+		}
 
 	default:
 		return nil, nil, fmt.Errorf("unknown backend %q", ref.Backend)
 	}
 	m.mu.Lock()
-	m.used[ref] = modelInfo{b.vision, b.tools}
+	m.infos[ref] = modelInfo{b.vision, b.tools}
 	m.mu.Unlock()
 	return b, release, nil
 }
+
+// lowMemory is how little of the GPU's memory can be left, in bytes, for a local
+// model to keep more chats than the last.
+const lowMemory = 8 << 30
 
 // load makes ref the loaded local model.
 func (m *models) load(ref ModelRef) error {
@@ -255,11 +326,16 @@ func (m *models) load(ref ModelRef) error {
 	}
 	m.unload()
 	start := time.Now()
-	local, err := auto.Load(m.acc, ref.Model, auto.Options{MaxContext: m.flags.maxContext, FP32: m.flags.fp32})
+	maxContext := m.flags.maxContext
+	if maxContext <= 0 {
+		maxContext = auto.LongestContext
+	}
+	local, err := auto.Load(m.acc, ref.Model, auto.Options{MaxContext: maxContext, FP32: m.flags.fp32})
 	if err != nil {
 		return fmt.Errorf("while loading %s: %w", ref.Model, err)
 	}
-	log.Printf("loaded %s in %v", ref.Model, time.Since(start).Round(time.Millisecond))
+	log.Printf("loaded %s in %v, for chats of up to %d tokens", ref.Model, time.Since(start).Round(time.Millisecond), local.MaxContext())
+	local.SetMaxContexts(m.flags.contexts)
 	m.local, m.localRef = local, ref
 	return nil
 }
@@ -291,14 +367,14 @@ func (m *models) check(ctx context.Context, ref ModelRef) error {
 func (m *models) vision(ref ModelRef) (can, known bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	info, known := m.used[ref]
+	info, known := m.infos[ref]
 	return info.vision, known
 }
 
 func (m *models) toolsFor(ref ModelRef) (tools []Tool, known bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if info, ok := m.used[ref]; ok {
+	if info, ok := m.infos[ref]; ok {
 		return info.tools, true
 	}
 	return m.tools, false

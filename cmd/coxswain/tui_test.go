@@ -159,7 +159,7 @@ func TestTUIConversations(t *testing.T) {
 	// It can only be read now.
 	m = tuiKeys(t, m, "ctrl+o", "x")
 	v := view()
-	has(v, "The working directory is", "Make an HTTP request.", "> x")
+	has(v, "system> You are Coxswain", "> x")
 	if strings.Contains(v, "One.") {
 		t.Errorf("the top isn't shown:\n%s", v)
 	}
@@ -168,7 +168,7 @@ func TestTUIConversations(t *testing.T) {
 		v += view()
 		m = tuiKeys(t, m, "pgdown")
 	}
-	has(v, `"textBody"`)
+	has(v, "The working directory is", "Make an HTTP request.", `"textBody"`)
 	has(view(), "assistant> One.")
 	m = tuiKeys(t, m, "pgup")
 	if v := view(); strings.Contains(v, "One.") {

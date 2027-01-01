@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -31,7 +32,7 @@ const BashToolDescription = `Run a command with bash, in the working directory.
 
 Each call is a new shell, so variables and directory changes don't last.  It has no terminal or input.  Processes left in the background are stopped when it ends.
 
-The user may be asked to approve it, so do one thing at a time, and prefer commands whose effects are plain.  To change part of a file, use edit_file instead.  To run Go code, write it to a file in the scratch directory and use "go run".
+The user may be asked to approve it, so do one thing at a time, and prefer commands whose effects are plain.  To make or change files in the working directory, use edit_file instead: writing to one with > or cat would replace what's there.  To run Go code, write it to a file in the scratch directory and use "go run".
 
 The result is the exit status, and then the output and errors together.  If there's a lot, the middle is left out.
 `
@@ -63,7 +64,30 @@ func (t BashTool) Review(env ToolEnv, input []byte) (Action, error) {
 	if err != nil {
 		return Action{}, err
 	}
-	return Action{Detail: in.Command, Justification: in.Justification}, nil
+	return Action{Detail: in.Command, Justification: in.Justification, Facts: replacedFiles(env, in.Command)}, nil
+}
+
+// redirection matches where a command writes its output to a file, replacing
+// it: > file, but not >> file or >&2.
+var redirection = regexp.MustCompile(`(?:^|[^>])>\|?[ \t]*("[^"]*"|'[^']*'|[^\s;&|<>()"']+)`)
+
+// replacedFiles lists the files that are there, with something in them, that a
+// command's redirections would replace.  It doesn't find them all: names that
+// have variables in them, or after a cd, say, or what other commands replace.
+func replacedFiles(env ToolEnv, command string) []string {
+	var facts []string
+	seen := map[string]bool{}
+	for _, m := range redirection.FindAllStringSubmatch(command, -1) {
+		path, err := env.path(strings.Trim(m[1], `"'`))
+		if err != nil || seen[path] {
+			continue
+		}
+		seen[path] = true
+		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+			facts = append(facts, fmt.Sprintf("It would replace %s, which exists, and has %d bytes.", visible(path), st.Size()))
+		}
+	}
+	return facts
 }
 
 func (t BashTool) Call(ctx context.Context, env ToolEnv, input []byte) (ToolResult, error) {

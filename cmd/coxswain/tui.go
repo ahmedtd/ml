@@ -231,6 +231,9 @@ func approvalView(a *Approval) string {
 	if a.Justification != "" {
 		lines = append(lines, "the model says: "+a.Justification)
 	}
+	for _, f := range a.Facts {
+		lines = append(lines, "! "+f)
+	}
 	switch {
 	case a.Reviewing:
 		lines = append(lines, "review: …")

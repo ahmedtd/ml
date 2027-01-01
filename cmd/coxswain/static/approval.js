@@ -25,6 +25,8 @@ const Review = ({approval: {reviewing, verdict, reason}}) => {
 
 const Justification = ({text}) => text ? e('p', {}, e('span', {className: 'detail'}, 'The model says: '), text) : null;
 
+const Facts = ({facts}) => (facts || []).map((fact, i) => e('p', {key: i, className: 'fact'}, `⚠ ${fact}`));
+
 // PendingApproval asks the user about an action.
 export const PendingApproval = ({id, approval, onError}) => {
   const [sent, setSent] = useState(false);
@@ -41,6 +43,7 @@ export const PendingApproval = ({id, approval, onError}) => {
            e('h2', {id: 'approval-title'}, `Allow ${approval.tool}?`),
            e(Justification, {text: approval.justification}),
            e(Detail, {text: approval.detail}),
+           e(Facts, {facts: approval.facts}),
            e(Review, {approval}),
            e('div', {className: 'buttons'},
              e('button', {type: 'button', disabled: sent, onClick: () => answer(false)}, 'Deny'),
@@ -54,4 +57,5 @@ export const PastApproval = ({approval}) =>
       approval.verdict ? e(React.Fragment, {}, '. Review: ', e('strong', {className: approval.verdict.toLowerCase()}, approval.verdict)) : null),
     e(Justification, {text: approval.justification}),
     e(Detail, {text: approval.detail}),
+    e(Facts, {facts: approval.facts}),
     e(Review, {approval}));

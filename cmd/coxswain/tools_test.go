@@ -249,3 +249,30 @@ func TestVisible(t *testing.T) {
 		}
 	}
 }
+
+func TestReplacedFiles(t *testing.T) {
+	env := testEnv(t)
+	write(t, env, "full", "x")
+	write(t, env, "a b", "x")
+	write(t, env, "empty", "")
+	for command, want := range map[string]int{
+		"echo hi > full":                    1,
+		"cat <<'EOF' >full\nfull > x\nEOF":  1,
+		"make 2>full":                       1,
+		"echo >| full; echo > full":         1,
+		"echo > 'a b' && echo > \"./full\"": 2,
+		"echo > " + env.Dir + "/full":       1,
+		"echo >> full":                      0,
+		"echo > empty; echo > new":          0,
+		"make >&2; make &> /dev/null":       0,
+		"cat full":                          0,
+	} {
+		if got := replacedFiles(env, command); len(got) != want {
+			t.Errorf("%q: %q, want %d", command, got, want)
+		}
+	}
+	a, err := BashTool{}.Review(env, toolInput(t, BashToolInput{Command: "echo > full"}))
+	if err != nil || len(a.Facts) != 1 || !strings.Contains(a.Facts[0], "/full, which exists, and has 1 bytes") {
+		t.Errorf("facts %q, %v", a.Facts, err)
+	}
+}

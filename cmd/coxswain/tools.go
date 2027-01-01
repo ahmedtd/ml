@@ -54,6 +54,9 @@ type Action struct {
 	Detail string
 	// Justification is the model's explanation of why.
 	Justification string
+	// Facts are what the tool has found out that matters to whether it
+	// should be approved, and that Detail doesn't show.
+	Facts []string
 }
 
 type ToolDescription struct {
