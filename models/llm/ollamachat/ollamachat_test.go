@@ -32,6 +32,9 @@ func fakeServer(t *testing.T, chunks []string, params string, got *map[string]an
 	mux.HandleFunc("/api/show", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"parameters": params, "capabilities": []string{"completion", "tools"}})
 	})
+	mux.HandleFunc("/api/ps", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{{"name": "other:1", "context_length": 99}, {"name": "m:1", "context_length": 4096}}})
+	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	u, _ := url.Parse(srv.URL)
@@ -158,6 +161,9 @@ func TestInfo(t *testing.T) {
 	}
 	if info.Thinking || !info.Tools {
 		t.Errorf("thinking, tools: %v, %v; want false, true", info.Thinking, info.Tools)
+	}
+	if info.MaxContext != 4096 {
+		t.Errorf("max context %d, want 4096", info.MaxContext)
 	}
 	s := info.Sampler
 	want := llm.Sampler{Temperature: 1, TopK: 64, TopP: 0.9, RepeatPenalty: 1, RepeatLastN: 64}

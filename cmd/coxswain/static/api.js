@@ -48,6 +48,10 @@ export const stop = id => fetch(`${path(id)}/stop`, {method: 'POST'});
 // the one called approval.
 export const decide = (id, approval, allow) => change('POST', `${path(id)}/decision`, {id: approval, allow});
 
+// compact has the model replace the start of the conversation with a summary,
+// for itself, which focuses on something if focus isn't ''.
+export const compact = (id, focus) => change('POST', `${path(id)}/compact`, {focus});
+
 export const setSystem = (id, text) => change('PUT', `${path(id)}/system`, {text});
 export const setModel = (id, model) => change('PUT', `${path(id)}/model`, model);
 export const listModels = async () => (await fetch('api/models')).json();

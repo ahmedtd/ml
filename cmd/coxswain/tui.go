@@ -49,7 +49,9 @@ conversations and back, and Ctrl+N starts a new one.  PgUp, PgDn and the
 mouse wheel scroll.  Ctrl+O opens the system
 prompt and the tools, to edit the prompt if the conversation hasn't started.
 Ctrl+Y allows what the model wants to do, when it asks, and Ctrl+X denies it.  There are commands too:
-/model [local|ollama] <name>, /model, which lists them, /image <file>, and /clear.
+/model [local|ollama] <name>, /model, which lists them, /image <file>, /clear, and /compact [focus], which replaces the start of the
+conversation with a summary, for the model.  The bar shows how near it is to
+that being done by itself.
 
 `
 }
@@ -206,6 +208,19 @@ func (m *Model) refresh() tea.Cmd {
 	for i, a := range m.snap.Approvals {
 		// After the system prompt and the tools.
 		m.cards[2+i].Approval = approvalView(a)
+	}
+	// From the last one, so that the places of those before it don't change.
+	for i, k := range slices.Backward(m.snap.Compactions) {
+		text := fmt.Sprintf("about %s → %s tokens", shortCount(k.Before), shortCount(k.After))
+		if i == len(m.snap.Compactions)-1 {
+			text += "; of what's above, the model now has your messages, and this summary that it wrote"
+			if m.showSystem {
+				text += ":\n" + k.Summary
+			} else {
+				text += " (ctrl+o shows it)"
+			}
+		}
+		m.cards = slices.Insert(m.cards, 2+min(k.Until, len(m.snap.Messages)), MessageCardModel{Role: "compacted", Thinking: text})
 	}
 	if a := m.snap.Pending; a != nil {
 		m.cards = append(m.cards, MessageCardModel{
@@ -531,6 +546,8 @@ func (m *Model) command(input string) tea.Cmd {
 		m.pending = append(m.pending, a)
 	case "/clear":
 		m.pending = nil
+	case "/compact":
+		m.err = m.sessions.Compact(m.convo, arg)
 	case "/model":
 		sessions, convo := m.sessions, m.convo
 		if strings.TrimSpace(arg) == "" {
@@ -545,7 +562,7 @@ func (m *Model) command(input string) tea.Cmd {
 		m.notice = "checking the model…"
 		return func() tea.Msg { return setModelMsg{ref, sessions.SetModel(context.Background(), convo, ref)} }
 	default:
-		m.err = fmt.Errorf("unknown command %s: there are /model [local|ollama] <name>, or /model to list them; /image <file>, which sends an image with the next message; and /clear, which unsends them", name)
+		m.err = fmt.Errorf("unknown command %s: there are /model [local|ollama] <name>, or /model to list them; /image <file>, which sends an image with the next message; /clear, which unsends them; and /compact [focus], which replaces the start of the conversation with a summary, for the model", name)
 	}
 	return nil
 }
@@ -556,6 +573,7 @@ var (
 	toolCallStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
 	toolStyle     = lipgloss.NewStyle().Faint(true)
 	statusStyle   = lipgloss.NewStyle().Faint(true)
+	warningStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
 	errorStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
 	panelStyle    = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), false, true, false, false).BorderForeground(lipgloss.Color("8"))
 	currentStyle  = lipgloss.NewStyle().Bold(true)
@@ -641,7 +659,7 @@ func (m Model) View() tea.View {
 
 // pane is the conversation, and bottom what's below it.
 func (m Model) pane() (pane MessagePaneModel, bottom string) {
-	below := []string{m.statusView(), m.textInput.View()}
+	below := []string{m.statusLine(), m.textInput.View()}
 	if m.focus == focusSystem {
 		below = []string{
 			statusStyle.Render(truncate("system prompt: esc when done", m.paneWidth())),
@@ -691,10 +709,56 @@ func makeMessageCards(msgs []llm.Message, g *graphics) []MessageCardModel {
 	return cards
 }
 
-// statusView says whether a reply is being generated, or what went wrong with
-// the last one.
-func (m Model) statusView() string {
+// statusLine is statusView, with how full the context is at the right.
+func (m Model) statusLine() string {
 	width := m.paneWidth()
+	meter := contextMeter(m.snap.Context, width >= 60)
+	first, rest, more := strings.Cut(m.statusView(max(width-lipgloss.Width(meter)-2, 10)), "\n")
+	line := first + strings.Repeat(" ", max(width-lipgloss.Width(first)-lipgloss.Width(meter), 1)) + meter
+	if more {
+		line += "\n" + rest
+	}
+	return line
+}
+
+// contextMeter shows how full a context is, with a bar if there's room.
+func contextMeter(s ContextState, bar bool) string {
+	text := shortCount(s.Tokens)
+	if s.Estimated {
+		text = "~" + text
+	}
+	limit := s.Limit()
+	if limit == 0 {
+		return statusStyle.Render(text + " tokens")
+	}
+	text += "/" + shortCount(limit)
+	part := min(float64(s.Tokens)/float64(limit), 1)
+	style := statusStyle
+	if part >= 0.8 {
+		style = warningStyle
+	}
+	if bar {
+		const cells = 10
+		n := int(math.Round(part * cells))
+		text = strings.Repeat("█", n) + strings.Repeat("░", cells-n) + " " + text
+	}
+	return style.Render(text)
+}
+
+// shortCount writes a number in thousands, if it has any.
+func shortCount(n int) string {
+	switch {
+	case n < 1000:
+		return fmt.Sprint(n)
+	case n < 99950:
+		return fmt.Sprintf("%.1fK", float64(n)/1000)
+	}
+	return fmt.Sprintf("%.0fK", float64(n)/1000)
+}
+
+// statusView says whether a reply is being generated, or what went wrong with
+// the last one, in the given width.
+func (m Model) statusView(width int) string {
 	status := func(s string) string { return statusStyle.Render(truncate(s, width)) }
 	switch {
 	case m.err != nil:
@@ -707,6 +771,8 @@ func (m Model) statusView() string {
 		return strings.Join(lines[:min(len(lines), max(m.height/2, 1))], "\n")
 	case m.snap.Pending != nil:
 		return errorStyle.Render(truncate("allow "+m.snap.Pending.Tool+"?  ctrl+y allows it, ctrl+x denies it, esc stops", width))
+	case m.snap.Compacting:
+		return status("compacting the conversation… (esc to stop)")
 	case m.snap.Loading:
 		return status("waiting for the model… (esc to stop)")
 	case m.snap.Pumping:
@@ -717,6 +783,8 @@ func (m Model) statusView() string {
 		return status("stopped")
 	case m.snap.Err != nil:
 		return errorStyle.Render(truncate("error: "+m.snap.Err.Error(), width))
+	case m.snap.CompactErr != nil:
+		return status(m.snap.CompactErr.Error())
 	case len(m.pending) > 0:
 		names := make([]string, len(m.pending))
 		for i, a := range m.pending {

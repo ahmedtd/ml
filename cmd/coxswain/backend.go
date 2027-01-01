@@ -80,6 +80,7 @@ type modelFlags struct {
 	accel      *string
 	fp32       bool
 	contexts   int
+	compactAt  int
 	// contextIdle and modelIdle are how long local models' contexts, and the
 	// models, are kept without being used, or 0 for always.
 	contextIdle, modelIdle time.Duration
@@ -92,6 +93,7 @@ func (c *modelFlags) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&c.maxTokens, "max-tokens", 0, "the most tokens in a reply; 0 is as many as fit in the context")
 	f.IntVar(&c.maxContext, "context", 0, "the most tokens in a chat, with local models; 0 is as many as the model is made for")
 	f.IntVar(&c.contexts, "contexts", 3, "how many chats a local model keeps in memory, so that going on with one doesn't run it all again")
+	f.IntVar(&c.compactAt, "compact-at", 48000, "compact a chat, replacing its start with a summary for the model, once it has this many tokens, or 3/4 of what the model can take; 0 is never")
 	f.DurationVar(&c.contextIdle, "context-idle", 5*time.Minute, "free a local model's memory of a chat once it hasn't been used for this long; 0 is never")
 	f.DurationVar(&c.modelIdle, "model-idle", 15*time.Minute, "free a local model once it hasn't been used for this long; 0 is never")
 	c.accel = accel.Flag(f)
@@ -121,6 +123,8 @@ type backend struct {
 	tools []Tool
 	// vision is whether the model can see images.
 	vision bool
+	// maxContext is the most tokens in a chat, or 0 if that isn't known.
+	maxContext int
 }
 
 // modelSource gives Conversations their models.
@@ -136,6 +140,9 @@ type modelSource interface {
 	// toolsFor returns the tools that a model is given, and whether that's
 	// known.  If it isn't, they're those that it's given if it can call tools.
 	toolsFor(ref ModelRef) (tools []Tool, known bool)
+	// context returns the most tokens in a chat with a model, or 0 if that
+	// isn't known, and how many a chat is compacted at, or 0 for never.
+	context(ref ModelRef) (most, compactAt int)
 	// available lists models that there are.
 	available(ctx context.Context) []ModelRef
 }
@@ -167,8 +174,9 @@ type models struct {
 }
 
 type modelInfo struct {
-	vision bool
-	tools  []Tool
+	vision     bool
+	tools      []Tool
+	maxContext int
 }
 
 func newModels(flags *modelFlags) *models {
@@ -263,7 +271,7 @@ func (m *models) acquire(ctx context.Context, ref ModelRef) (*backend, func(), e
 		if !info.Tools {
 			b.tools = nil
 		}
-		b.vision = info.Vision
+		b.vision, b.maxContext = info.Vision, info.MaxContext
 		b.chatter = oc
 
 	case backendLocal:
@@ -287,7 +295,7 @@ func (m *models) acquire(ctx context.Context, ref ModelRef) (*backend, func(), e
 		if !m.local.CanCallTools() {
 			b.tools = nil
 		}
-		b.vision = m.local.CanSeeImages()
+		b.vision, b.maxContext = m.local.CanSeeImages(), m.local.MaxContext()
 		b.chatter = m.local
 		release = func() {
 			m.used = time.Now()
@@ -298,7 +306,7 @@ func (m *models) acquire(ctx context.Context, ref ModelRef) (*backend, func(), e
 		return nil, nil, fmt.Errorf("unknown backend %q", ref.Backend)
 	}
 	m.mu.Lock()
-	m.infos[ref] = modelInfo{b.vision, b.tools}
+	m.infos[ref] = modelInfo{b.vision, b.tools, b.maxContext}
 	m.mu.Unlock()
 	return b, release, nil
 }
@@ -378,6 +386,13 @@ func (m *models) toolsFor(ref ModelRef) (tools []Tool, known bool) {
 		return info.tools, true
 	}
 	return m.tools, false
+}
+
+func (m *models) context(ref ModelRef) (most, compactAt int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	most = m.infos[ref].maxContext
+	return most, compactLimit(m.flags.compactAt, most)
 }
 
 func (m *models) available(ctx context.Context) []ModelRef {

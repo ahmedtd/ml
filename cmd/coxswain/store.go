@@ -46,6 +46,9 @@ type storedConversation struct {
 	System  string    `json:"system"`
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`
+
+	Compactions []Compaction `json:"compactions,omitempty"`
+	Usage       contextUsage `json:"usage,omitzero"`
 }
 
 type storedMessage struct {

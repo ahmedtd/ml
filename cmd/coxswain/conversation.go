@@ -97,6 +97,21 @@ type Conversation struct {
 	saved   int
 	saveErr error
 
+	// compactions are those so far, of which the last is in use.  compacting
+	// is whether one is being made, compactAsk the user's request for one that
+	// hasn't been, compactErr why the last couldn't be, and compactRetry how
+	// many tokens there have to be to try again.  See compact.go.
+	compactions  []Compaction
+	compacting   bool
+	compactAsk   *compactAsk
+	compactErr   error
+	compactRetry int
+
+	// usage is how much of the context is used, as of the last reply, and
+	// lastReply about that.
+	usage     contextUsage
+	lastReply *ReplyStats
+
 	// partial is the reply that is being generated, if one is, and loading
 	// whether it's waiting for its model.
 	partial *llm.Message
@@ -132,6 +147,8 @@ func newConversation(models modelSource, c storedConversation, msgs []llm.Messag
 		updated:        c.Updated,
 		messageHistory: msgs,
 		saved:          len(msgs),
+		compactions:    c.Compactions,
+		usage:          c.Usage,
 		changeChan:     make(chan struct{}),
 	}
 }
@@ -256,6 +273,9 @@ func (c *Conversation) storedLocked() storedConversation {
 		System:  c.system,
 		Created: c.created,
 		Updated: c.updated,
+
+		Compactions: c.compactions,
+		Usage:       c.usage,
 	}
 }
 
@@ -286,6 +306,10 @@ func (c *Conversation) setModel(ref ModelRef) error {
 	defer c.lock.Unlock()
 	if c.pumping {
 		return errors.New("the model can't change while it's replying")
+	}
+	if ref != c.model {
+		// Its tokens are others.
+		c.usage, c.lastReply, c.compactRetry = contextUsage{}, nil, 0
 	}
 	c.model = ref
 	// What went wrong may have been the last model's fault.
@@ -331,6 +355,13 @@ type Snapshot struct {
 	// Loading is whether the reply is waiting for its model, to load or to
 	// finish others' replies.
 	Loading bool
+	// Context is how full the model's context is.  Compactions are those so
+	// far, Compacting whether one is being made, and CompactErr why the last
+	// one couldn't be.
+	Context     ContextState
+	Compactions []Compaction
+	Compacting  bool
+	CompactErr  error
 	// Err is what the last Pump returned, if none is running.
 	Err error
 	// SaveErr is why the conversation couldn't be saved, if it couldn't.
@@ -357,6 +388,11 @@ func (c *Conversation) Snapshot() Snapshot {
 		Pending:   c.pending,
 		Pumping:   c.pumping,
 		Changed:   c.changeChan,
+
+		Context:     c.contextLocked(),
+		Compactions: c.compactions,
+		Compacting:  c.compacting,
+		CompactErr:  c.compactErr,
 	}
 	if c.partial != nil {
 		s.Messages = append(s.Messages, *c.partial)
@@ -377,6 +413,7 @@ func (c *Conversation) AddUserMessage(content string, images ...llm.Image) {
 		Content: content,
 		Images:  images,
 	})
+	c.compactErr = nil
 	c.updated = time.Now()
 	if c.cancelTitle != nil {
 		c.cancelTitle()
@@ -405,9 +442,11 @@ func (c *Conversation) addResult(msg llm.Message, a *Approval) {
 // at once, and the running one submits the new messages once the model has
 // finished its current reply.  If there are no new messages, because a Pump
 // that was running took them, it returns at once too.
+//
+// It also compacts the conversation when that's due, or asked for.
 func (c *Conversation) Pump(ctx context.Context) (retErr error) {
 	c.lock.Lock()
-	if c.pumping || len(c.unsubmittedMessages) == 0 {
+	if c.pumping || len(c.unsubmittedMessages) == 0 && c.compactAsk == nil {
 		c.lock.Unlock()
 		return nil
 	}
@@ -434,38 +473,72 @@ func (c *Conversation) Pump(ctx context.Context) (retErr error) {
 		finishLocked(retErr)
 	}()
 
+	// needReply is whether the model has something to reply to, and refit
+	// whether the conversation was compacted since it didn't fit.
+	needReply, refit := false, false
 	for {
 		// Put all currently-unsubmitted messages into the message history,
 		// then take a snapshot of it for the inference call.
 		c.lock.Lock()
+		needReply = needReply || len(c.unsubmittedMessages) > 0
 		c.messageHistory = append(c.messageHistory, c.unsubmittedMessages...)
 		c.unsubmittedMessages = nil
 		c.saveLocked()
-		var history []llm.Message
-		if strings.TrimSpace(c.system) != "" {
-			history = append(history, llm.Message{Role: llm.System, Content: c.system})
+		c.lock.Unlock()
+
+		c.maybeCompact(ctx, false)
+		if err := ctx.Err(); err != nil && needReply {
+			return err
 		}
-		history = append(history, c.messageHistory...)
+
+		c.lock.Lock()
+		if !needReply {
+			// If the user hasn't added anything meanwhile, we're done.
+			// Finish under the same lock, so that a message added after this
+			// is pumped by its own Pump.  (Stopping the compaction isn't an
+			// error: the reply is finished.)
+			done := len(c.unsubmittedMessages) == 0 && c.compactAsk == nil
+			if done {
+				finishLocked(nil)
+			}
+			c.lock.Unlock()
+			if done {
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			continue
+		}
+		history := c.promptLocked(len(c.messageHistory))
 		model := c.model
 		c.partial = &llm.Message{Role: llm.Assistant}
 		c.loading = true
 		c.notifySummaryLocked()
 		c.lock.Unlock()
 
-		resp, b, err := c.generate(ctx, model, history)
+		resp, b, err := c.generate(ctx, model, history, 0)
 		c.lock.Lock()
 		c.partial = nil
 		c.loading = false
 		if resp != nil {
 			c.messageHistory = append(c.messageHistory, resp.Message)
+			c.countLocked(resp)
 			c.updated = time.Now()
 			c.saveLocked()
 		}
 		c.notifySummaryLocked()
 		c.lock.Unlock()
+		if errors.Is(err, llm.ErrContextFull) && !refit {
+			// There was more than it looked like.
+			if refit = c.maybeCompact(ctx, true); refit {
+				continue
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("while generating a reply: %w", err)
 		}
+		refit = false
 
 		for _, tc := range resp.Message.ToolCalls {
 			c.addResult(c.callTool(ctx, b, tc))
@@ -473,19 +546,7 @@ func (c *Conversation) Pump(ctx context.Context) (retErr error) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-
-		// If the model didn't emit any tool calls, and the user didn't add
-		// any messages meanwhile, we're done.  Finish under the same lock, so
-		// that a message added after this is pumped by its own Pump.
-		c.lock.Lock()
-		done := len(resp.Message.ToolCalls) == 0 && len(c.unsubmittedMessages) == 0
-		if done {
-			finishLocked(nil)
-		}
-		c.lock.Unlock()
-		if done {
-			return nil
-		}
+		needReply = len(resp.Message.ToolCalls) > 0
 	}
 }
 
@@ -507,9 +568,9 @@ func (c *Conversation) Cancel() {
 }
 
 // generate gets the model's reply to history, updating the partial reply as it
-// streams in.  It returns what it used, too, but for the model itself, which others
-// may be using.
-func (c *Conversation) generate(ctx context.Context, model ModelRef, history []llm.Message) (*llm.ChatResponse, *backend, error) {
+// streams in, if there is one.  It returns what it used, too, but for the model
+// itself, which others may be using.  maxTokens, if it isn't 0, bounds the reply.
+func (c *Conversation) generate(ctx context.Context, model ModelRef, history []llm.Message, maxTokens int) (*llm.ChatResponse, *backend, error) {
 	b, release, err := c.models.acquire(ctx, model)
 	if err != nil {
 		return nil, nil, err
@@ -534,9 +595,11 @@ func (c *Conversation) generate(ctx context.Context, model ModelRef, history []l
 		defer close(done)
 		for d := range updates {
 			c.lock.Lock()
-			c.partial.Thinking += d.Thinking
-			c.partial.Content += d.Content
-			c.notifySubscribersLocked()
+			if c.partial != nil {
+				c.partial.Thinking += d.Thinking
+				c.partial.Content += d.Content
+				c.notifySubscribersLocked()
+			}
 			c.lock.Unlock()
 		}
 	}()
@@ -544,7 +607,7 @@ func (c *Conversation) generate(ctx context.Context, model ModelRef, history []l
 		Messages:  history,
 		Think:     b.opts.Think,
 		Sampler:   b.opts.Sampler,
-		MaxTokens: b.opts.MaxTokens,
+		MaxTokens: cmp.Or(maxTokens, b.opts.MaxTokens),
 		Tools:     specs,
 	}, updates)
 	<-done

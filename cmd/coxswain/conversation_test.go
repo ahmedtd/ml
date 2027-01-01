@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -21,6 +22,13 @@ type scriptedChatter struct {
 	// Those requests are in titleRequests, and not in requests.
 	titles        []string
 	titleRequests []*llm.ChatRequest
+
+	// summaries are its replies to requests to compact, in turn, and those
+	// requests are in summaryRequests, and not in requests.
+	summaries       []llm.Message
+	summaryRequests []*llm.ChatRequest
+	// tokens, if set, is the size of a prompt that it reports.
+	tokens func(req *llm.ChatRequest) int
 
 	mu       sync.Mutex
 	requests []*llm.ChatRequest
@@ -39,6 +47,15 @@ func (s *scriptedChatter) Chat(ctx context.Context, req *llm.ChatRequest, update
 		}
 		return &llm.ChatResponse{Message: reply, DoneReason: llm.DoneStop}, nil
 	}
+	if strings.Contains(req.Messages[len(req.Messages)-1].Content, compactPrompt) {
+		defer s.mu.Unlock()
+		i := len(s.summaryRequests)
+		s.summaryRequests = append(s.summaryRequests, req)
+		if i >= len(s.summaries) {
+			return nil, errors.New("no summary")
+		}
+		return &llm.ChatResponse{Message: s.summaries[i], DoneReason: llm.DoneStop}, nil
+	}
 	i := len(s.requests)
 	s.requests = append(s.requests, req)
 	s.mu.Unlock()
@@ -49,7 +66,11 @@ func (s *scriptedChatter) Chat(ctx context.Context, req *llm.ChatRequest, update
 	for _, r := range reply.Content {
 		updates <- llm.Delta{Content: string(r)}
 	}
-	return &llm.ChatResponse{Message: reply, DoneReason: llm.DoneStop}, nil
+	resp := &llm.ChatResponse{Message: reply, DoneReason: llm.DoneStop}
+	if s.tokens != nil {
+		resp.PromptTokens, resp.ReplyTokens = s.tokens(req), 10
+	}
+	return resp, nil
 }
 
 // fakeModels is a modelSource whose models are all chatter, and records which
@@ -58,6 +79,8 @@ type fakeModels struct {
 	chatter llm.Chatter
 	tools   []Tool
 	blind   bool
+	// max and compactAt are what context returns.
+	max, compactAt int
 
 	mu   sync.Mutex
 	used []ModelRef
@@ -84,6 +107,8 @@ func (f *fakeModels) toolsFor(ref ModelRef) (tools []Tool, known bool) {
 	defer f.mu.Unlock()
 	return f.tools, slices.Contains(f.used, ref)
 }
+
+func (f *fakeModels) context(ref ModelRef) (most, compactAt int) { return f.max, f.compactAt }
 
 func (f *fakeModels) available(ctx context.Context) []ModelRef {
 	return []ModelRef{{backendLocal, "hf:org/small"}, {backendOllama, "big:70b"}}

@@ -140,6 +140,7 @@ func newWebUI(ctx context.Context, sessions *Sessions, files fs.FS) *webUI {
 	conversation("POST /messages", ui.serveSend)
 	conversation("POST /stop", ui.serveStop)
 	conversation("POST /decision", ui.serveDecide)
+	conversation("POST /compact", ui.serveCompact)
 	conversation("PUT /system", ui.serveSetSystem)
 	conversation("PUT /model", ui.serveSetModel)
 	// The model can make HTTP requests, so no other site that the browser
@@ -292,6 +293,13 @@ type webConversation struct {
 	// Queued are to be submitted after the reply being generated.
 	Queued []webMessage `json:"queued"`
 
+	Context ContextState `json:"context"`
+	// Compactions are those so far, Compacting whether one is being made, and
+	// CompactError why the last one couldn't be.
+	Compactions  []Compaction `json:"compactions"`
+	Compacting   bool         `json:"compacting"`
+	CompactError string       `json:"compactError"`
+
 	Generating bool `json:"generating"`
 	// Loading is whether the reply is waiting for its model.
 	Loading bool `json:"loading"`
@@ -374,6 +382,13 @@ func (ui *webUI) webConversation(c *Conversation, s Snapshot, start int) *webCon
 		Queued:     toWebMessages(s.Queued),
 		Generating: s.Pumping,
 		Loading:    s.Loading,
+
+		Context:     s.Context,
+		Compactions: s.Compactions,
+		Compacting:  s.Compacting,
+	}
+	if s.CompactErr != nil {
+		wc.CompactError = s.CompactErr.Error()
 	}
 	for i := range wc.Messages {
 		wc.Messages[i].Approval = s.Approvals[start+i]
@@ -508,6 +523,20 @@ func (ui *webUI) serveSend(w http.ResponseWriter, r *http.Request, c *Conversati
 	}
 	// Pages get the replies' errors from the conversation.
 	if err := ui.sessions.Send(c, req.Text, images...); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (ui *webUI) serveCompact(w http.ResponseWriter, r *http.Request, c *Conversation) {
+	var req struct {
+		Focus string `json:"focus"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := ui.sessions.Compact(c, req.Focus); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

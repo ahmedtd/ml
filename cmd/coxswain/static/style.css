@@ -28,6 +28,24 @@ header .scratch { color: var(--faint); font: 12px ui-monospace, Menlo, monospace
 small { color: var(--faint); font-size: 13px; }
 .error { color: var(--error); }
 
+.context { position: relative; flex: none; }
+.context > button { display: flex; align-items: center; gap: 8px; font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bar { width: 72px; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.bar > span { display: block; height: 100%; background: var(--accent); }
+.bar.high > span { background: var(--warning); }
+.bar.busy { animation: pulse 1.2s ease-in-out infinite alternate; }
+.context-details { position: absolute; top: calc(100% + 6px); left: 0; z-index: 2; width: min(380px, 100vw - 32px); padding: 14px 16px;
+                   border: 1px solid var(--line); border-radius: 12px; background: var(--page); box-shadow: 0 6px 24px #0003; font-size: 14px; }
+.context-details dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; }
+.context-details dt { color: var(--faint); }
+.context-details dd { margin: 0; }
+.context-details p { margin: 12px 0 8px; color: var(--faint); }
+.context-details form { display: flex; flex-wrap: wrap; gap: 8px; }
+.context-details input { flex: 1; min-width: 0; font: inherit; font-size: 16px; color: inherit; padding: 5px 10px; background: var(--page);
+                         border: 1px solid var(--line); border-radius: 8px; }
+.compacted { margin: 0 0 22px; padding: 8px 0; border-top: 1px dashed var(--accent); font-size: 14px; color: var(--faint); }
+.compacted p { margin: 8px 0; }
+
 /* Buttons, but for those with styles of their own. */
 header button, .sidebar button, dialog button { min-height: 36px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px;
                                                 background: var(--raised); cursor: pointer; }
@@ -50,6 +68,11 @@ header .menu { display: none; }
 @media (max-width: 760px) {
   header .menu { display: block; }
   header .scratch { display: none; }
+  header { flex-wrap: wrap; }
+  /* As wide as the header, wherever the button is in it. */
+  .context { position: static; }
+  header { position: relative; }
+  .context-details { top: calc(100% - 2px); left: 16px; right: 16px; width: auto; }
   .sidebar { display: none; position: fixed; inset: 52px 0 0 0; width: auto; z-index: 1; border: 0; }
   .sidebar.open { display: flex; }
 }
@@ -109,7 +132,7 @@ strong.escalate, .fact { color: var(--warning); }
 .text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .waiting { color: var(--faint); animation: pulse 1.2s ease-in-out infinite alternate; }
 @keyframes pulse { from { opacity: 0.3; } }
-@media (prefers-reduced-motion: reduce) { .waiting { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .waiting, .bar.busy { animation: none; } }
 
 summary { cursor: pointer; }
 .thinking { color: var(--faint); font-size: 14px; margin-bottom: 8px; }

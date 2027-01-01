@@ -45,6 +45,9 @@ type Info struct {
 	Tools bool
 	// Vision is whether the model can see images (see llm.Message.Images).
 	Vision bool
+	// MaxContext is the most tokens in a chat, as the server has loaded the
+	// model, or 0 if it hasn't.
+	MaxContext int
 }
 
 // Info asks the server about the model.
@@ -57,11 +60,21 @@ func (c *Chatter) Info(ctx context.Context) (*Info, error) {
 	if err != nil {
 		return nil, err
 	}
+	// An older server may not say.
+	maxContext := 0
+	if running, err := c.client.ListRunning(ctx); err == nil {
+		for _, m := range running.Models {
+			if m.Name == c.model || m.Name == c.model+":latest" {
+				maxContext = m.ContextLength
+			}
+		}
+	}
 	return &Info{
-		Sampler:  s,
-		Thinking: slices.Contains(resp.Capabilities, model.CapabilityThinking),
-		Tools:    slices.Contains(resp.Capabilities, model.CapabilityTools),
-		Vision:   slices.Contains(resp.Capabilities, model.CapabilityVision),
+		MaxContext: maxContext,
+		Sampler:    s,
+		Thinking:   slices.Contains(resp.Capabilities, model.CapabilityThinking),
+		Tools:      slices.Contains(resp.Capabilities, model.CapabilityTools),
+		Vision:     slices.Contains(resp.Capabilities, model.CapabilityVision),
 	}, nil
 }
 

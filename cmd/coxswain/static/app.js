@@ -2,6 +2,7 @@
 
 import {imageURL, newConversation, send, stop, useConversation} from './api.js';
 import {PastApproval, PendingApproval} from './approval.js';
+import {Compacted, ContextMeter} from './context.js';
 import {ModelButton, SystemPrompt, Tools} from './settings.js';
 import {Sidebar} from './sidebar.js';
 
@@ -82,7 +83,10 @@ const Conversation = ({state, subs, onError}) => {
            e(SubConversations, {subs}),
            count === 0 ? e('p', {className: 'hint'}, 'Send a message to start.') : null,
            state.messages.map((message, i) =>
-             e(MessageCard, {key: i, id: state.id, message, live: state.generating && i === state.messages.length - 1})),
+             e(React.Fragment, {key: i},
+               state.compactions.map((compaction, j) => compaction.until === i ?
+                 e(Compacted, {key: j, compaction, current: j === state.compactions.length - 1}) : null),
+               e(MessageCard, {id: state.id, message, live: state.generating && !state.compacting && i === state.messages.length - 1}))),
            state.pending ? e(PendingApproval, {key: state.pending.id, id: state.id, approval: state.pending, onError}) : null,
            state.queued.map((message, i) => e(MessageCard, {key: `queued-${i}`, id: state.id, message, queued: true})));
 };
@@ -113,7 +117,10 @@ const Status = ({state, connected, problem}) => {
   if (state.error) {
     return error(`Error: ${state.error}`);
   }
-  const text = state.pending ? 'Waiting for you to allow or deny this. (Esc to stop)' : state.loading ? 'Waiting for the model… (Esc to stop)' :
+  if (state.compactError && !state.generating) {
+    return e('p', {className: 'status', role: 'status'}, state.compactError);
+  }
+  const text = state.compacting ? 'Compacting the conversation… (Esc to stop)' : state.pending ? 'Waiting for you to allow or deny this. (Esc to stop)' : state.loading ? 'Waiting for the model… (Esc to stop)' :
     state.generating ? 'Generating… (Esc to stop)' : state.stopped ? 'Stopped' : '';
   return e('p', {className: 'status', role: 'status'}, text);
 };
@@ -273,6 +280,7 @@ const App = () => {
                e('button', {type: 'button', className: 'menu', 'aria-expanded': sidebarOpen,
                             onClick: () => setSidebarOpen(open => !open)}, 'Conversations'),
                state ? e(ModelButton, {key: id, id, model: state.model, disabled: state.generating || Boolean(state.parent)}) : null,
+               state ? e(ContextMeter, {key: `context-${id}`, id, context: state.context, compacting: state.compacting, readOnly: Boolean(state.parent), onError: setProblem}) : null,
                state ? e('span', {className: 'scratch', title: 'The current directory of its tools, for temporary files'}, state.scratchDir) : null),
              // Keyed by conversation, so that nothing of one is left in the next.
              state ? e(Conversation, {key: id, state, subs, onError: setProblem}) : e('main', {}),
