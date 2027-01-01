@@ -20,7 +20,8 @@ I have used Claude Code to extend it with the autograd functionality, and build 
 * Text-to-speech
   * Kokoro (external, in github.com/ahmedtd/ml-kokoro)
  
-It also contains a basic TUI harness (cmd/coxswain)
+It also contains a basic agent harness (cmd/coxswain), which runs in the terminal
+(`coxswain tui`) or a web browser (`coxswain webui`, at http://127.0.0.1:8080/).
 
 The API and repo are *not* (yet) stable:
 * I am still adding accelerator operations as I build out local models.

@@ -164,6 +164,9 @@ type Conversation struct {
 	pumping bool
 	cancel  context.CancelFunc
 
+	// err is what the last Pump to finish returned.
+	err error
+
 	changeChan chan struct{}
 }
 
@@ -188,6 +191,43 @@ func (c *Conversation) WaitForChange() {
 func (c *Conversation) notifySubscribersLocked() {
 	close(c.changeChan)
 	c.changeChan = make(chan struct{})
+}
+
+// Snapshot is the state of a Conversation at one moment.
+type Snapshot struct {
+	// Messages are the submitted messages, of which the first Settled won't
+	// change.  After those is the reply being generated, if there is one.
+	Messages []llm.Message
+	Settled  int
+	// Queued are the messages to submit once the current reply is finished.
+	Queued []llm.Message
+
+	Pumping bool
+	// Err is what the last Pump returned, if none is running.
+	Err error
+
+	// Changed is closed when the Conversation next changes.
+	Changed <-chan struct{}
+}
+
+// Snapshot returns the Conversation's state.
+func (c *Conversation) Snapshot() Snapshot {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	s := Snapshot{
+		Messages: slices.Clone(c.messageHistory),
+		Settled:  len(c.messageHistory),
+		Queued:   slices.Clone(c.unsubmittedMessages),
+		Pumping:  c.pumping,
+		Changed:  c.changeChan,
+	}
+	if c.partial != nil {
+		s.Messages = append(s.Messages, *c.partial)
+	}
+	if !c.pumping {
+		s.Err = c.err
+	}
+	return s
 }
 
 // MessageHistory returns a copy of the submitted messages, followed by the
@@ -237,24 +277,35 @@ func (c *Conversation) addMessage(msg llm.Message) {
 //
 // Only one Pump runs at a time: if one is already running, Pump returns
 // at once, and the running one submits the new messages once the model has
-// finished its current reply.
-func (c *Conversation) Pump(ctx context.Context) error {
+// finished its current reply.  If there are no new messages, because a Pump
+// that was running took them, it returns at once too.
+func (c *Conversation) Pump(ctx context.Context) (retErr error) {
 	c.lock.Lock()
-	if c.pumping {
+	if c.pumping || len(c.unsubmittedMessages) == 0 {
 		c.lock.Unlock()
 		return nil
 	}
 	c.pumping = true
 	ctx, c.cancel = context.WithCancel(ctx)
 	c.lock.Unlock()
-	defer func() {
-		c.lock.Lock()
+	// finishLocked ends this Pump, once: after it, another may start.
+	finished := false
+	finishLocked := func(err error) {
+		if finished {
+			return
+		}
+		finished = true
 		c.cancel()
 		c.pumping = false
 		c.cancel = nil
 		c.partial = nil
+		c.err = err
 		c.notifySubscribersLocked()
-		c.lock.Unlock()
+	}
+	defer func() {
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		finishLocked(retErr)
 	}()
 
 	toolSpecs, err := toolSpecs(c.tools)
@@ -286,7 +337,6 @@ func (c *Conversation) Pump(ctx context.Context) error {
 			c.messageHistory = append(c.messageHistory, resp.Message)
 		}
 		c.notifySubscribersLocked()
-		more := len(c.unsubmittedMessages) != 0
 		c.lock.Unlock()
 		if err != nil {
 			return fmt.Errorf("while generating a reply: %w", err)
@@ -300,8 +350,15 @@ func (c *Conversation) Pump(ctx context.Context) error {
 		}
 
 		// If the model didn't emit any tool calls, and the user didn't add
-		// any messages meanwhile, we're done.
-		if len(resp.Message.ToolCalls) == 0 && !more {
+		// any messages meanwhile, we're done.  Finish under the same lock, so
+		// that a message added after this is pumped by its own Pump.
+		c.lock.Lock()
+		done := len(resp.Message.ToolCalls) == 0 && len(c.unsubmittedMessages) == 0
+		if done {
+			finishLocked(nil)
+		}
+		c.lock.Unlock()
+		if done {
 			return nil
 		}
 	}

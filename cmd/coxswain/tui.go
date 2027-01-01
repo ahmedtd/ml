@@ -9,10 +9,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/ahmedtd/ml/toolbox/accel"
 	"image"
 	"log"
-	"math/rand/v2"
 	"os"
 	"strings"
 
@@ -20,23 +18,14 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/ahmedtd/ml/models/llm"
-	"github.com/ahmedtd/ml/models/llm/auto"
-	"github.com/ahmedtd/ml/models/llm/ollamachat"
 	"github.com/google/subcommands"
 	"github.com/muesli/reflow/wordwrap"
 	"github.com/muesli/reflow/wrap"
-	olapi "github.com/ollama/ollama/api"
 )
 
 type TUICommand struct {
-	backend    string
-	model      string
-	think      bool
-	maxTokens  int
-	maxContext int
-	graphics   string
-	accel      *string
-	fp32       bool
+	backend  backendFlags
+	graphics string
 }
 
 var _ subcommands.Command = (*TUICommand)(nil)
@@ -46,7 +35,7 @@ func (*TUICommand) Name() string {
 }
 
 func (*TUICommand) Synopsis() string {
-	return "Run agent loop"
+	return "Run the agent loop in the terminal"
 }
 
 func (*TUICommand) Usage() string {
@@ -54,13 +43,7 @@ func (*TUICommand) Usage() string {
 }
 
 func (c *TUICommand) SetFlags(f *flag.FlagSet) {
-	f.StringVar(&c.backend, "backend", "ollama", `where the model runs: "ollama", through an Ollama server's API, or "local", on the GPU with this repo's models`)
-	f.StringVar(&c.model, "model", "", `the model: its name in Ollama (default "gemma4:12b") with -backend ollama, or as cmd/chat's -model takes it (default "Qwen/Qwen3-4B") with -backend local`)
-	f.BoolVar(&c.think, "think", true, "let the model reason before it answers, if it can")
-	f.IntVar(&c.maxTokens, "max-tokens", 0, "the most tokens in a reply; 0 is as many as fit in the context")
-	f.IntVar(&c.maxContext, "context", 8192, "the most tokens in the chat, with -backend local")
-	c.accel = accel.Flag(f)
-	f.BoolVar(&c.fp32, "fp32", false, "with -backend local, run prompts in fp32 even if the GPU has fast bf16 hardware (slower)")
+	c.backend.SetFlags(f)
 	f.StringVar(&c.graphics, "graphics", "auto", `how to show images: "kitty", with the Kitty graphics protocol's Unicode placeholders; "off", as their names; or "auto", the first if the terminal looks like it has them`)
 }
 
@@ -73,68 +56,12 @@ func (c *TUICommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...interfac
 }
 
 func (c *TUICommand) do(ctx context.Context) error {
-	opts := ConversationOptions{
-		Think:     c.think,
-		MaxTokens: c.maxTokens,
+	b, err := c.backend.open(ctx)
+	if err != nil {
+		return err
 	}
-	tools := []Tool{
-		&HTTPTool{},
-	}
-
-	var chatter llm.Chatter
-	var vision bool
-	switch c.backend {
-	case "ollama":
-		if c.model == "" {
-			c.model = "gemma4:12b"
-		}
-		olClient, err := olapi.ClientFromEnvironment()
-		if err != nil {
-			return fmt.Errorf("while creating Ollama client: %w", err)
-		}
-		oc := ollamachat.New(olClient, c.model)
-		info, err := oc.Info(ctx)
-		if err != nil {
-			return fmt.Errorf("while getting the model's details: %w", err)
-		}
-		opts.Sampler = info.Sampler
-		if !info.Thinking {
-			opts.Think = false
-		}
-		if !info.Tools {
-			tools = nil
-		}
-		vision = info.Vision
-		chatter = oc
-
-	case "local":
-		if c.model == "" {
-			c.model = "Qwen/Qwen3-4B"
-		}
-		acc, closeAcc, desc, err := accel.Open(*c.accel, log.Printf)
-		if err != nil {
-			return err
-		}
-		defer closeAcc()
-		log.Printf("running on %s", desc)
-		m, err := auto.Load(acc, c.model, auto.Options{MaxContext: c.maxContext, FP32: c.fp32})
-		if err != nil {
-			return fmt.Errorf("while loading %s: %w", c.model, err)
-		}
-		defer m.Close()
-		opts.Sampler = m.Sampler(c.think)
-		opts.Sampler.Rand = rand.New(rand.NewPCG(rand.Uint64(), 0))
-		chatter = m
-		if !m.CanCallTools() {
-			tools = nil
-		}
-		vision = m.CanSeeImages()
-
-	default:
-		return fmt.Errorf("unknown -backend %q", c.backend)
-	}
-
-	convo := NewConversation(chatter, opts, tools)
+	defer b.close()
+	convo := NewConversation(b.chatter, b.opts, b.tools)
 	g, err := detectGraphics(c.graphics)
 	if err != nil {
 		return err
@@ -142,7 +69,7 @@ func (c *TUICommand) do(ctx context.Context) error {
 
 	mdl := &Model{
 		convo:    convo,
-		vision:   vision,
+		vision:   b.vision,
 		graphics: g,
 	}
 
