@@ -46,7 +46,14 @@ const Message = ({id, message, queued, live}) => {
 // needn't be rendered again for each token.
 const MessageCard = React.memo(Message);
 
-const Conversation = ({state, onError}) => {
+// SubConversations are those that the harness had with a model for this one.
+const SubConversations = ({subs}) => subs.length === 0 ? null :
+  e('details', {className: 'message system'},
+    e('summary', {}, 'Sub-conversations', e('span', {className: 'detail'}, ` (${subs.length})`)),
+    e('ul', {}, subs.map(({id, purpose, generating}) =>
+      e('li', {key: id}, e('a', {href: `#${id}`}, purpose), generating ? ' (running)' : null))));
+
+const Conversation = ({state, subs, onError}) => {
   const pane = useRef(null);
   // Follow the end of the conversation, unless the user has scrolled up.
   const follow = useRef(true);
@@ -68,8 +75,9 @@ const Conversation = ({state, onError}) => {
     }
   }, [state.messages, state.queued]);
   return e('main', {ref: pane, onScroll, tabIndex: 0, 'aria-label': 'Conversation'},
-           e(SystemPrompt, {id: state.id, text: state.system, editable: !state.started, onError}),
-           e(Tools, {tools: state.tools, known: state.toolsKnown}),
+           e(SystemPrompt, {id: state.id, text: state.system, editable: !state.started && !state.parent, onError}),
+           state.parent ? null : e(Tools, {tools: state.tools, known: state.toolsKnown}),
+           e(SubConversations, {subs}),
            count === 0 ? e('p', {className: 'hint'}, 'Send a message to start.') : null,
            state.messages.map((message, i) =>
              e(MessageCard, {key: i, id: state.id, message, live: state.generating && i === state.messages.length - 1})),
@@ -206,7 +214,7 @@ const App = () => {
       setProblem(`Couldn't start a conversation: ${err.message}`);
     }
   };
-  const {conversation: state, list, connected} = useConversation(id, () => startNew(true));
+  const {conversation: state, subs, list, connected} = useConversation(id, () => startNew(true));
   useEffect(() => {
     setProblem('');
     if (!id) {
@@ -256,18 +264,21 @@ const App = () => {
     }
   };
   return e('div', {className: 'app', onDrop, onDragOver},
-           e(Sidebar, {list, current: id, open: sidebarOpen, onNew: startNew, onClose: () => setSidebarOpen(false)}),
+           e(Sidebar, {list, current: (state && state.parent) || id, open: sidebarOpen, onNew: startNew, onClose: () => setSidebarOpen(false)}),
            e('div', {className: 'conversation'},
              e('header', {},
                e('button', {type: 'button', className: 'menu', 'aria-expanded': sidebarOpen,
                             onClick: () => setSidebarOpen(open => !open)}, 'Conversations'),
-               state ? e(ModelButton, {key: id, id, model: state.model, disabled: state.generating}) : null,
+               state ? e(ModelButton, {key: id, id, model: state.model, disabled: state.generating || Boolean(state.parent)}) : null,
                state ? e('span', {className: 'scratch', title: 'The conversation’s scratch directory'}, state.scratchDir) : null),
              // Keyed by conversation, so that nothing of one is left in the next.
-             state ? e(Conversation, {key: id, state, onError: setProblem}) : e('main', {}),
+             state ? e(Conversation, {key: id, state, subs, onError: setProblem}) : e('main', {}),
              e('footer', {},
                state || problem || !connected ? e(Status, {state: state || {}, connected: connected || !id, problem}) : null,
-               state ? e(Composer, {key: id, state, connected, draft: drafts[id] || NO_DRAFT, setDraft, addFiles, onError: setProblem}) : null)));
+               state && state.parent ?
+                 e('p', {className: 'sub-note'}, `This is a sub-conversation (${state.purpose}), which can only be read. `,
+                   e('a', {href: `#${state.parent}`}, 'Go back')) : null,
+               state && !state.parent ? e(Composer, {key: id, state, connected, draft: drafts[id] || NO_DRAFT, setDraft, addFiles, onError: setProblem}) : null)));
 };
 
 ReactDOM.createRoot(document.getElementById('root')).render(e(App));

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -176,6 +177,10 @@ type Conversation struct {
 	id      string
 	created time.Time
 	models  modelSource
+	// parent is the ID of the conversation that this is a sub-conversation
+	// of, or "", and purpose what it's for: see subSpec.  configure is too.
+	parent, purpose string
+	configure       func(b *backend)
 	// store is where it's saved, or nil if it isn't.
 	store *store
 	// onSummary, if set, is called when its summary changes, with lock held.
@@ -187,6 +192,12 @@ type Conversation struct {
 	model   ModelRef
 	system  string
 	updated time.Time
+
+	// title is from the model, or "" if it hasn't given one, in titleTries
+	// tries.  cancelTitle stops it, if it's being asked.
+	title       string
+	titleTries  int
+	cancelTitle context.CancelFunc
 
 	messageHistory      []llm.Message
 	unsubmittedMessages []llm.Message
@@ -214,8 +225,15 @@ type Conversation struct {
 // newConversation returns a conversation that was saved as c, with its
 // messages, or a new one.
 func newConversation(models modelSource, c storedConversation, msgs []llm.Message) *Conversation {
+	title := ""
+	if c.Titled {
+		title = c.Title
+	}
 	return &Conversation{
 		id:             c.ID,
+		parent:         c.Parent,
+		purpose:        c.Purpose,
+		title:          title,
 		created:        c.Created,
 		models:         models,
 		model:          c.Model,
@@ -228,8 +246,11 @@ func newConversation(models modelSource, c storedConversation, msgs []llm.Messag
 }
 
 // ScratchDir is a directory for the conversation's temporary files, which
-// exists once the user has sent a message.
-func (c *Conversation) ScratchDir() string { return filepath.Join("/tmp", "coxswain-"+c.id) }
+// exists once the user has sent a message.  A sub-conversation's is its
+// parent's.
+func (c *Conversation) ScratchDir() string {
+	return filepath.Join("/tmp", "coxswain-"+cmp.Or(c.parent, c.id))
+}
 
 // makeScratchDir makes ScratchDir, if it isn't there: the system may have
 // deleted it since the conversation was last used.
@@ -240,20 +261,52 @@ func (c *Conversation) makeScratchDir() error {
 	return nil
 }
 
-// titleLocked is the start of the first message from the user.
+// titleLocked is the title, or until the model gives one, the start of the
+// first message from the user.
 func (c *Conversation) titleLocked() string {
+	if c.title != "" {
+		return c.title
+	}
 	for _, msgs := range [][]llm.Message{c.messageHistory, c.unsubmittedMessages} {
 		for _, m := range msgs {
 			if m.Role == llm.User {
-				title := strings.Join(strings.Fields(m.Content), " ")
-				if r := []rune(title); len(r) > 60 {
-					title = strings.TrimSpace(string(r[:60])) + "…"
-				}
-				return title
+				return shorten(strings.Join(strings.Fields(m.Content), " "))
 			}
 		}
 	}
 	return ""
+}
+
+// startTitle reports whether to ask the model for a title now, and which try
+// that is, from 1.  If so, finishTitle has to be called.  ctx ends if the user
+// adds a message, whose reply the model is needed for.
+func (c *Conversation) startTitle(parent context.Context) (ctx context.Context, try int, ok bool) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	replied := slices.ContainsFunc(c.messageHistory, func(m llm.Message) bool { return m.Role == llm.Assistant && m.Content != "" })
+	if c.title != "" || c.titleTries == maxTitleTries || c.cancelTitle != nil || c.pumping || len(c.unsubmittedMessages) > 0 || !replied {
+		return nil, 0, false
+	}
+	c.titleTries++
+	ctx, c.cancelTitle = context.WithCancel(parent)
+	return ctx, c.titleTries, true
+}
+
+// finishTitle sets the title, if it isn't "".  If the try was cancelled, it
+// doesn't count.
+func (c *Conversation) finishTitle(title string, cancelled bool) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.cancelTitle()
+	c.cancelTitle = nil
+	if cancelled {
+		c.titleTries--
+	}
+	if title != "" {
+		c.title = title
+		c.saveLocked()
+		c.notifySummaryLocked()
+	}
 }
 
 func (c *Conversation) startedLocked() bool {
@@ -263,7 +316,15 @@ func (c *Conversation) startedLocked() bool {
 func (c *Conversation) summary() Summary {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	return Summary{ID: c.id, Title: c.titleLocked(), Model: c.model, Updated: c.updated, Pumping: c.pumping}
+	return Summary{
+		ID:      c.id,
+		Title:   c.titleLocked(),
+		Model:   c.model,
+		Updated: c.updated,
+		Pumping: c.pumping,
+		Parent:  c.parent,
+		Purpose: c.purpose,
+	}
 }
 
 // untouched reports whether it's as a new conversation with this model is.
@@ -278,17 +339,32 @@ func (c *Conversation) saveLocked() {
 	if c.store == nil || len(c.messageHistory) == 0 {
 		return
 	}
-	c.saveErr = c.store.save(storedConversation{
+	c.saveErr = c.store.save(c.storedLocked(), c.saved, c.messageHistory[c.saved:])
+	if c.saveErr == nil {
+		c.saved = len(c.messageHistory)
+	}
+}
+
+func (c *Conversation) storedLocked() storedConversation {
+	return storedConversation{
 		ID:      c.id,
 		Title:   c.titleLocked(),
+		Titled:  c.title != "",
+		Parent:  c.parent,
+		Purpose: c.purpose,
 		Model:   c.model,
 		System:  c.system,
 		Created: c.created,
 		Updated: c.updated,
-	}, c.saved, c.messageHistory[c.saved:])
-	if c.saveErr == nil {
-		c.saved = len(c.messageHistory)
 	}
+}
+
+// stored returns what's saved of the conversation but its messages, if it's
+// saved.
+func (c *Conversation) stored() (storedConversation, bool) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return c.storedLocked(), c.saved > 0
 }
 
 // SetSystem changes the system prompt.  It's an error once the conversation has
@@ -395,6 +471,9 @@ func (c *Conversation) AddUserMessage(content string, images ...llm.Image) {
 		Images:  images,
 	})
 	c.updated = time.Now()
+	if c.cancelTitle != nil {
+		c.cancelTitle()
+	}
 	c.notifySummaryLocked()
 }
 
@@ -524,6 +603,9 @@ func (c *Conversation) generate(ctx context.Context, model ModelRef, history []l
 	}
 	// Not while tools run, so that other conversations can have a turn.
 	defer release()
+	if c.configure != nil {
+		c.configure(b)
+	}
 	specs, err := toolSpecs(b.tools)
 	if err != nil {
 		return nil, nil, err

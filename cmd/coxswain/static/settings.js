@@ -50,8 +50,8 @@ const ModelForm = ({id, model, onDone}) => {
              e('label', {}, 'Identifier',
                e('input', {value: name, onChange: ev => setName(ev.target.value), spellCheck: false, autoCapitalize: 'off'}),
                e('small', {}, backend === 'local' ?
-                 'A Hugging Face model, such as Qwen/Qwen3-4B, or ollama: and a model in Ollama’s store.' :
-                 'The model’s name in Ollama, such as gemma4:12b.')),
+                 'hf: and a Hugging Face model, such as hf:Qwen/Qwen3-4B, or ollama: and one in Ollama’s store, such as ollama:gemma4:12b.' :
+                 'The model’s name on the server, such as gemma4:12b.')),
              error ? e('p', {className: 'error', role: 'alert'}, error) : null,
              e('div', {className: 'buttons'},
                e('button', {type: 'button', onClick: () => dialog.current.close()}, 'Cancel'),
@@ -62,7 +62,7 @@ export const ModelButton = ({id, model, disabled}) => {
   const [open, setOpen] = useState(false);
   return e(React.Fragment, {},
            e('button', {type: 'button', className: 'model', disabled,
-                        title: disabled ? 'The model can’t change while it’s replying' : 'Change the model',
+                        title: disabled ? 'The model can’t be changed now' : 'Change the model',
                         onClick: () => setOpen(true)},
              model.model, e('small', {}, model.backend === 'ollama' ? ' on Ollama' : ' local')),
            open ? e(ModelForm, {id, model, onDone: () => setOpen(false)}) : null);

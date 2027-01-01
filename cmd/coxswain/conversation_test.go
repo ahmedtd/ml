@@ -17,6 +17,10 @@ type scriptedChatter struct {
 	replies []llm.Message
 	// beforeReply, if set, is called before each reply is generated.
 	beforeReply func(i int)
+	// titles are its replies to requests for titles, in turn, and then "".
+	// Those requests are in titleRequests, and not in requests.
+	titles        []string
+	titleRequests []*llm.ChatRequest
 
 	mu       sync.Mutex
 	requests []*llm.ChatRequest
@@ -25,6 +29,16 @@ type scriptedChatter struct {
 func (s *scriptedChatter) Chat(ctx context.Context, req *llm.ChatRequest, updates chan<- llm.Delta) (*llm.ChatResponse, error) {
 	defer close(updates)
 	s.mu.Lock()
+	if req.Messages[0].Content == titleSystemPrompt {
+		defer s.mu.Unlock()
+		i := len(s.titleRequests)
+		s.titleRequests = append(s.titleRequests, req)
+		reply := llm.Message{Role: llm.Assistant}
+		if i < len(s.titles) {
+			reply.Content = s.titles[i]
+		}
+		return &llm.ChatResponse{Message: reply, DoneReason: llm.DoneStop}, nil
+	}
 	i := len(s.requests)
 	s.requests = append(s.requests, req)
 	s.mu.Unlock()
@@ -57,7 +71,7 @@ func (f *fakeModels) acquire(ctx context.Context, ref ModelRef) (*backend, func(
 }
 
 func (f *fakeModels) check(ctx context.Context, ref ModelRef) error {
-	if ref.Model == "missing" {
+	if ref.Model == "hf:missing" {
 		return errors.New("no such model")
 	}
 	return nil
@@ -72,7 +86,7 @@ func (f *fakeModels) toolsFor(ref ModelRef) (tools []Tool, known bool) {
 }
 
 func (f *fakeModels) available(ctx context.Context) []ModelRef {
-	return []ModelRef{{backendLocal, "org/small"}, {backendOllama, "big:70b"}}
+	return []ModelRef{{backendLocal, "hf:org/small"}, {backendOllama, "big:70b"}}
 }
 
 // testConversation returns a conversation with chatter that isn't saved, and

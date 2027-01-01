@@ -142,7 +142,7 @@ func TestTUIConversations(t *testing.T) {
 			}
 		}
 	}
-	has(view(), "Conversations", "▸New conversation", "system> You are Coxswain", "ctrl+o edits it", "tools> httprequest (if the model can call them)", "local org/default")
+	has(view(), "Conversations", "▸New conversation", "system> You are Coxswain", "ctrl+o edits it", "tools> httprequest (if the model can call them)", "local hf:org/default")
 
 	// Edit the system prompt, then send a message.
 	m = tuiKeys(t, m, "ctrl+o", "Also, rhyme.")
@@ -218,7 +218,7 @@ func TestTUIModel(t *testing.T) {
 		m = next.(Model)
 		return ansi.Strip(m.View().Content)
 	}
-	if v := run("/model"); !strings.Contains(v, "local org/small") || !strings.Contains(v, "ollama big:70b") {
+	if v := run("/model"); !strings.Contains(v, "local hf:org/small") || !strings.Contains(v, "ollama big:70b") {
 		t.Errorf("/model shows\n%s", v)
 	}
 	if v := run("/model ollama big:70b"); !strings.Contains(v, "the model is now ollama big:70b") || m.convo.Snapshot().Model != (ModelRef{backendOllama, "big:70b"}) {

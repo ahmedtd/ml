@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -27,23 +28,44 @@ const (
 // ModelRef names a model, and the backend that it runs on.
 type ModelRef struct {
 	Backend string `json:"backend"`
-	// Model is the model's name in Ollama, or with backendLocal, a name as
-	// auto.Load takes it: a Hugging Face model's, or "ollama:" and one in
-	// Ollama's store.
+	// Model is the model's name on the Ollama server, or with backendLocal,
+	// a name as auto.Load takes it: "hf:" and a Hugging Face model's, or
+	// "ollama:" and one in Ollama's store, or a model's directory.
 	Model string `json:"model"`
+}
+
+// hasStore reports whether a local model's name says where it's from.
+func hasStore(name string) bool {
+	return strings.HasPrefix(name, "hf:") || strings.HasPrefix(name, "ollama:")
+}
+
+// canonical returns r with the "hf:" prefix that auto.Load lets a Hugging Face
+// model's name go without, so that each model has one name.
+func (r ModelRef) canonical() ModelRef {
+	if r.Backend != backendLocal || r.Model == "" || hasStore(r.Model) {
+		return r
+	}
+	if st, err := os.Stat(r.Model); err == nil && st.IsDir() {
+		return r
+	}
+	r.Model = "hf:" + r.Model
+	return r
 }
 
 func (r ModelRef) String() string { return r.Backend + " " + r.Model }
 
 // ParseModelRef parses a ModelRef as String writes it.  The backend may be
-// left out, if it's defaultBackend.
+// left out, if it's defaultBackend, or if the name can only be a local model's.
 func ParseModelRef(s, defaultBackend string) (ModelRef, error) {
 	f := strings.Fields(s)
 	switch {
 	case len(f) == 1 && f[0] != backendOllama && f[0] != backendLocal:
-		return ModelRef{defaultBackend, f[0]}, nil
+		if hasStore(f[0]) {
+			defaultBackend = backendLocal
+		}
+		return ModelRef{defaultBackend, f[0]}.canonical(), nil
 	case len(f) == 2 && (f[0] == backendOllama || f[0] == backendLocal):
-		return ModelRef{f[0], f[1]}, nil
+		return ModelRef{f[0], f[1]}.canonical(), nil
 	}
 	return ModelRef{}, fmt.Errorf("a model is written [%s|%s] <name>, not %q", backendLocal, backendOllama, s)
 }
@@ -60,8 +82,8 @@ type modelFlags struct {
 }
 
 func (c *modelFlags) SetFlags(f *flag.FlagSet) {
-	f.StringVar(&c.backend, "backend", backendOllama, `where new conversations' model runs: "ollama", through an Ollama server's API, or "local", on the GPU with this repo's models`)
-	f.StringVar(&c.model, "model", "", `new conversations' model: its name in Ollama (default "gemma4:12b") with -backend ollama, or as cmd/chat's -model takes it (default "Qwen/Qwen3-4B") with -backend local`)
+	f.StringVar(&c.backend, "backend", backendLocal, `where new conversations' model runs: "local", on the GPU with this repo's models, or "ollama", through an Ollama server's API`)
+	f.StringVar(&c.model, "model", "", `new conversations' model: with -backend local, hf:<name> for one from Hugging Face, or ollama:<name> for one in Ollama's store (default "hf:Qwen/Qwen3-4B"); with -backend ollama, its name on the server (default "gemma4:12b")`)
 	f.BoolVar(&c.think, "think", true, "let models reason before they answer, if they can")
 	f.IntVar(&c.maxTokens, "max-tokens", 0, "the most tokens in a reply; 0 is as many as fit in the context")
 	f.IntVar(&c.maxContext, "context", 8192, "the most tokens in a chat, with local models")
@@ -79,9 +101,9 @@ func (c *modelFlags) ref() (ModelRef, error) {
 	case r.Backend == backendOllama:
 		r.Model = "gemma4:12b"
 	default:
-		r.Model = "Qwen/Qwen3-4B"
+		r.Model = "hf:Qwen/Qwen3-4B"
 	}
-	return r, nil
+	return r.canonical(), nil
 }
 
 // backend is a model that's ready to chat.

@@ -33,8 +33,15 @@ var (
 )
 
 type storedConversation struct {
-	ID      string    `json:"id"`
-	Title   string    `json:"title"`
+	ID string `json:"id"`
+	// Title is for lists.  It's the model's, if Titled, and otherwise the
+	// start of the first message.
+	Title  string `json:"title"`
+	Titled bool   `json:"titled,omitzero"`
+	// Parent is the conversation that this is a sub-conversation of, if it
+	// is, and Purpose what it's for.
+	Parent  string    `json:"parent,omitzero"`
+	Purpose string    `json:"purpose,omitzero"`
 	Model   ModelRef  `json:"model"`
 	System  string    `json:"system"`
 	Created time.Time `json:"created"`

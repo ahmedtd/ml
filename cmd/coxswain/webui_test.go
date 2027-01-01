@@ -325,7 +325,7 @@ func TestWebUIConversations(t *testing.T) {
 	if code, text := request(t, "PUT", second+"/model", other); code != 204 {
 		t.Errorf("model: %d %s", code, text)
 	}
-	if code, text := request(t, "PUT", second+"/model", ModelRef{backendLocal, "missing"}); code != 400 || !strings.Contains(text, "no such model") {
+	if code, text := request(t, "PUT", second+"/model", ModelRef{backendLocal, "hf:missing"}); code != 400 || !strings.Contains(text, "no such model") {
 		t.Errorf("missing model: %d %s", code, text)
 	}
 	post(t, second+"/messages", sendRequest{Text: "second"})
@@ -341,7 +341,7 @@ func TestWebUIConversations(t *testing.T) {
 	if p.list[1].Title != "first message" || len(p.messages) != 2 {
 		t.Errorf("list %+v, %d messages", p.list, len(p.messages))
 	}
-	if want := []ModelRef{testModel, other}; !slices.Equal(models.used, want) {
+	if want := []ModelRef{testModel, other}; !slices.Equal(slices.Compact(slices.Clone(models.used)), want) {
 		t.Errorf("used %v, want %v", models.used, want)
 	}
 	if code, text := request(t, "GET", s.URL+"/api/models", nil); code != 200 || !strings.Contains(text, `{"backend":"ollama","model":"big:70b"}`) {

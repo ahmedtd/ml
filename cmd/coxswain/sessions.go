@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 	"sync"
@@ -128,14 +129,25 @@ type Summary struct {
 	Updated time.Time
 	// Pumping is whether a reply is being generated.
 	Pumping bool
+	// Parent and Purpose are a sub-conversation's: see subSpec.
+	Parent, Purpose string
 }
 
-// List returns every conversation, the last one used first.
+// List returns the user's conversations, the last one used first.
 func (s *Sessions) List() []Summary {
+	list := slices.DeleteFunc(s.all(), func(s Summary) bool { return s.Parent != "" })
+	slices.SortFunc(list, func(a, b Summary) int {
+		return cmp.Or(b.Updated.Compare(a.Updated), strings.Compare(a.ID, b.ID))
+	})
+	return list
+}
+
+// all returns every conversation, and sub-conversation, in no order.
+func (s *Sessions) all() []Summary {
 	s.mu.Lock()
 	var out []Summary
 	for _, c := range s.saved {
-		out = append(out, Summary{ID: c.ID, Title: c.Title, Model: c.Model, Updated: c.Updated})
+		out = append(out, Summary{ID: c.ID, Title: c.Title, Model: c.Model, Updated: c.Updated, Parent: c.Parent, Purpose: c.Purpose})
 	}
 	var opened []*Conversation
 	for _, c := range s.opened {
@@ -145,9 +157,6 @@ func (s *Sessions) List() []Summary {
 	for _, c := range opened {
 		out = append(out, c.summary())
 	}
-	slices.SortFunc(out, func(a, b Summary) int {
-		return cmp.Or(b.Updated.Compare(a.Updated), strings.Compare(a.ID, b.ID))
-	})
 	return out
 }
 
@@ -192,6 +201,9 @@ func (s *Sessions) add(c *Conversation) {
 // errNoConversation is returned for an ID that isn't a conversation's.
 var errNoConversation = errors.New("there's no such conversation")
 
+// errReadOnly is returned for changes to a sub-conversation by the user.
+var errReadOnly = errors.New("sub-conversations can only be read")
+
 // Get returns a conversation by its ID.
 func (s *Sessions) Get(id string) (*Conversation, error) {
 	s.mu.Lock()
@@ -222,6 +234,9 @@ func (s *Sessions) Send(c *Conversation, text string, images ...llm.Image) error
 	if s.ctx.Err() != nil {
 		return errors.New("shutting down")
 	}
+	if c.parent != "" {
+		return errReadOnly
+	}
 	if len(images) > 0 {
 		if can, known := s.models.vision(c.Snapshot().Model); known && !can {
 			return errors.New("the model can't see images")
@@ -233,13 +248,24 @@ func (s *Sessions) Send(c *Conversation, text string, images ...llm.Image) error
 	c.AddUserMessage(text, images...)
 	// If a reply is being generated, its Pump submits the message, and this
 	// one returns at once.
-	s.pumps.Go(func() { c.Pump(s.ctx) })
+	s.pumps.Go(func() {
+		if c.Pump(s.ctx) != nil {
+			return
+		}
+		if err := s.suggestTitle(c); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("while getting a title for conversation %s: %v", c.id, err)
+		}
+	})
 	return nil
 }
 
 // SetModel changes the model that c's next replies are from, if there is one
 // called that.
 func (s *Sessions) SetModel(ctx context.Context, c *Conversation, ref ModelRef) error {
+	if c.parent != "" {
+		return errReadOnly
+	}
+	ref = ref.canonical()
 	if err := s.models.check(ctx, ref); err != nil {
 		return err
 	}

@@ -19,13 +19,14 @@ var (
 
 // Available returns the names, as Load takes them, of the models in the
 // Hugging Face cache and in Ollama's store whose architectures it supports.
+// Each has its "hf:" or "ollama:" prefix.
 func Available() []string {
 	var names []string
 	// A store that can't be read has no models to offer.
 	repos, _ := hfhub.List()
 	for _, repo := range repos {
-		if Check(repo) == nil {
-			names = append(names, repo)
+		if name := "hf:" + repo; Check(name) == nil {
+			names = append(names, name)
 		}
 	}
 	oms, _ := ollama.List()

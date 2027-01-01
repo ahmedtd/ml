@@ -50,11 +50,12 @@ export const listModels = async () => (await fetch('api/models')).json();
 export const imageURL = (id, image) => `${path(id)}/images/${image}`;
 
 // useConversation returns the state of conversation id, or null until it's
-// known, the list of conversations, and whether the server is connected, all
+// known, its sub-conversations, the list of conversations, and whether the server is connected, all
 // kept up to date.  It calls onMissing if there's no such conversation.
 export const useConversation = (id, onMissing) => {
   const [conversation, setConversation] = React.useState(null);
   const [list, setList] = React.useState([]);
+  const [subs, setSubs] = React.useState({of: '', list: []});
   const [connected, setConnected] = React.useState(false);
   React.useEffect(() => {
     if (!id) {
@@ -63,7 +64,7 @@ export const useConversation = (id, onMissing) => {
     // It reconnects by itself, and then starts with the whole conversation.
     const source = new EventSource(`${path(id)}/events`);
     source.onmessage = ev => {
-      const {conversation, list} = JSON.parse(ev.data);
+      const {conversation, list, subs} = JSON.parse(ev.data);
       if (conversation) {
         setConversation(old => {
           const before = old && old.id === id ? old.messages.slice(0, conversation.start) : [];
@@ -72,6 +73,9 @@ export const useConversation = (id, onMissing) => {
       }
       if (list) {
         setList(list);
+      }
+      if (subs) {
+        setSubs({of: id, list: subs});
       }
       setConnected(true);
     };
@@ -84,5 +88,8 @@ export const useConversation = (id, onMissing) => {
     };
     return () => source.close();
   }, [id]);
-  return {conversation: conversation && conversation.id === id ? conversation : null, list, connected};
+  return {
+    conversation: conversation && conversation.id === id ? conversation : null,
+    subs: subs.of === id ? subs.list : [], list, connected,
+  };
 };

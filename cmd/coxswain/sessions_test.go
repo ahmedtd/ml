@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"flag"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,7 +17,7 @@ import (
 	"go.etcd.io/bbolt"
 )
 
-var testModel = ModelRef{backendLocal, "org/default"}
+var testModel = ModelRef{backendLocal, "hf:org/default"}
 
 // testSessions opens the Sessions saved at path, until the test ends, or
 // Close.
@@ -181,18 +182,42 @@ func TestEmptySystemPrompt(t *testing.T) {
 }
 
 func TestParseModelRef(t *testing.T) {
+	dir := t.TempDir()
 	for s, want := range map[string]ModelRef{
-		"Qwen/Qwen3-4B":           {backendLocal, "Qwen/Qwen3-4B"},
+		"hf:Qwen/Qwen3-4B":        {backendLocal, "hf:Qwen/Qwen3-4B"},
 		"ollama:gemma4:12b":       {backendLocal, "ollama:gemma4:12b"},
-		" ollama  gemma4:12b ":    {backendOllama, "gemma4:12b"},
+		" gemma4:12b ":            {backendOllama, "gemma4:12b"},
+		"ollama gemma4:12b":       {backendOllama, "gemma4:12b"},
+		"local Qwen/Qwen3-4B":     {backendLocal, "hf:Qwen/Qwen3-4B"},
 		"local ollama:gemma4:12b": {backendLocal, "ollama:gemma4:12b"},
+		"local " + dir:            {backendLocal, dir},
 		"ollama":                  {},
 		"a b":                     {},
 		"":                        {},
 	} {
-		got, err := ParseModelRef(s, backendLocal)
+		got, err := ParseModelRef(s, backendOllama)
 		if got != want || (err == nil) != (want != ModelRef{}) {
 			t.Errorf("ParseModelRef(%q) = %+v, %v", s, got, err)
+		}
+	}
+}
+
+func TestDefaultModel(t *testing.T) {
+	for args, want := range map[string]ModelRef{
+		"":                                  {backendLocal, "hf:Qwen/Qwen3-4B"},
+		"-model Qwen/Qwen3-8B":              {backendLocal, "hf:Qwen/Qwen3-8B"},
+		"-model ollama:gemma4:12b":          {backendLocal, "ollama:gemma4:12b"},
+		"-backend ollama":                   {backendOllama, "gemma4:12b"},
+		"-backend ollama -model qwen3:0.6b": {backendOllama, "qwen3:0.6b"},
+	} {
+		var c modelFlags
+		f := flag.NewFlagSet("", flag.ContinueOnError)
+		c.SetFlags(f)
+		if err := f.Parse(strings.Fields(args)); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := c.ref(); got != want || err != nil {
+			t.Errorf("%q: %v, %v, want %v", args, got, err, want)
 		}
 	}
 }

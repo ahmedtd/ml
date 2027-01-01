@@ -251,6 +251,8 @@ func staticHandler(files fs.FS) http.Handler {
 type webEvent struct {
 	Conversation *webConversation `json:"conversation,omitzero"`
 	List         []webSummary     `json:"list,omitzero"`
+	// Subs are the conversation's sub-conversations.  They come with List.
+	Subs []webSummary `json:"subs,omitzero"`
 }
 
 type webSummary struct {
@@ -259,11 +261,15 @@ type webSummary struct {
 	Model      string    `json:"model"`
 	Updated    time.Time `json:"updated"`
 	Generating bool      `json:"generating"`
+	Purpose    string    `json:"purpose,omitzero"` // of a sub-conversation
 }
 
 type webConversation struct {
-	ID    string   `json:"id"`
-	Model ModelRef `json:"model"`
+	ID string `json:"id"`
+	// Parent and Purpose are a sub-conversation's.
+	Parent  string   `json:"parent"`
+	Purpose string   `json:"purpose"`
+	Model   ModelRef `json:"model"`
 	// BlindModel is whether the model is known not to see images.
 	BlindModel bool   `json:"blindModel"`
 	ScratchDir string `json:"scratchDir"`
@@ -341,9 +347,15 @@ const eventInterval = 40 * time.Millisecond
 func (ui *webUI) webConversation(c *Conversation, s Snapshot, start int) *webConversation {
 	can, known := ui.sessions.models.vision(s.Model)
 	tools, toolsKnown := ui.sessions.models.toolsFor(s.Model)
+	if c.parent != "" {
+		// They may have others: see subSpec.configure.
+		tools, toolsKnown = nil, false
+	}
 	wc := &webConversation{
 		ToolsKnown: toolsKnown,
 		ID:         c.id,
+		Parent:     c.parent,
+		Purpose:    c.purpose,
 		Model:      s.Model,
 		BlindModel: known && !can,
 		ScratchDir: c.ScratchDir(),
@@ -374,10 +386,10 @@ func (ui *webUI) webConversation(c *Conversation, s Snapshot, start int) *webCon
 	return wc
 }
 
-func (ui *webUI) webList() []webSummary {
+func toWebSummaries(sums []Summary) []webSummary {
 	list := []webSummary{}
-	for _, s := range ui.sessions.List() {
-		list = append(list, webSummary{ID: s.ID, Title: s.Title, Model: s.Model.Model, Updated: s.Updated, Generating: s.Pumping})
+	for _, s := range sums {
+		list = append(list, webSummary{ID: s.ID, Title: s.Title, Model: s.Model.Model, Updated: s.Updated, Generating: s.Pumping, Purpose: s.Purpose})
 	}
 	return list
 }
@@ -411,7 +423,8 @@ func (ui *webUI) serveEvents(w http.ResponseWriter, r *http.Request, c *Conversa
 		if isNew(listChanged) {
 			// Before the list, so as not to miss changes after it.
 			listChanged = ui.sessions.Changed()
-			ev.List = ui.webList()
+			ev.List = toWebSummaries(ui.sessions.List())
+			ev.Subs = toWebSummaries(ui.sessions.Subs(c.id))
 		}
 		data, err := json.Marshal(&ev)
 		if err != nil {
