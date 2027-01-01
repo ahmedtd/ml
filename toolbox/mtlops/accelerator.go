@@ -130,6 +130,8 @@ type Accelerator struct {
 	matmulSmall          *kernel
 	matmulRows           *kernel
 	matmulRowsTransB     *kernel
+	matmulBlocks         *kernel
+	matmulBlocksTransB   *kernel
 	permute              *kernel
 	softmax              *kernel
 	softmaxBackprop      *kernel
@@ -302,6 +304,8 @@ func (acc *Accelerator) assignKernels() error {
 		{&acc.matmulSmall, "matmul_small"},
 		{&acc.matmulRows, "matmul_rows"},
 		{&acc.matmulRowsTransB, "matmul_rows_transb"},
+		{&acc.matmulBlocks, "matmul_blocks"},
+		{&acc.matmulBlocksTransB, "matmul_blocks_transb"},
 		{&acc.permute, "permute"},
 		{&acc.softmax, "softmax"},
 		{&acc.softmaxBackprop, "softmax_backprop"},

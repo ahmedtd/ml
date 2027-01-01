@@ -513,10 +513,11 @@ type kvCache struct {
 
 func (c *kvCache) values() []*autograd.Value { return append(slices.Clone(c.k), c.v...) }
 
-// slidingSize is the number of positions that the sliding layers' caches
-// hold: the window, and room for a chunk of new tokens.  When they're full,
+// slidingSize is the most positions that the sliding layers' caches hold: the
+// window, and room for a chunk of new tokens.  When they're full,
 // the oldest chunk is dropped (see shift), which is then outside the window
-// of the tokens to come.
+// of the tokens to come.  Until then, they grow with the global layers', since
+// attention reads the whole cache.
 func (m *Model) slidingSize() int { return m.Config.Window + m.span() }
 
 // span is the most tokens that run through the model at once: a chunk, or
@@ -884,13 +885,13 @@ func (m *Model) AppendImages(tokens []int, images []llm.PreparedImage) ([]float3
 			// The sliding caches have room for n more tokens, but
 			// for the image ending the chunk, if any, only after
 			// shift, and for others, at least one.
-			free := m.cache.slidingSize - (m.pos - m.base)
+			free := m.slidingSize() - (m.pos - m.base)
 			whole := m.imageAt(m.pos+n-1) >= 0
 			if free == 0 || free < n && whole {
 				if err := m.shift(); err != nil {
 					return nil, err
 				}
-				free = m.cache.slidingSize - (m.pos - m.base)
+				free = m.slidingSize() - (m.pos - m.base)
 			}
 			if free < n && whole {
 				return nil, fmt.Errorf("gemma4: an image of %d tokens doesn't fit in the sliding caches", n)
@@ -1124,8 +1125,8 @@ func (m *Model) clearAfter(pos int) error {
 	return nil
 }
 
-// reserve makes the global caches hold at least n tokens, keeping their
-// contents, and allocates the sliding caches.
+// reserve makes the global caches hold at least n tokens, and the sliding
+// caches too, up to slidingSize, keeping their contents.
 func (m *Model) reserve(n int) error {
 	if m.cache != nil && m.cache.size >= n {
 		return nil
@@ -1136,10 +1137,10 @@ func (m *Model) reserve(n int) error {
 	}
 	size = min(size, m.opts.MaxContext)
 	cfg := m.Config
-	c := &kvCache{size: size, slidingSize: m.slidingSize()}
+	c := &kvCache{size: size, slidingSize: min(size, m.slidingSize())}
 	var fresh []*autograd.Value
 	for i, l := range m.layers {
-		if !l.global && m.cache != nil {
+		if !l.global && m.cache != nil && m.cache.slidingSize == c.slidingSize {
 			c.k, c.v = append(c.k, m.cache.k[i]), append(c.v, m.cache.v[i])
 			continue
 		}
@@ -1156,8 +1157,8 @@ func (m *Model) reserve(n int) error {
 		return fmt.Errorf("while allocating the key/value cache for %d tokens: %w", size, err)
 	}
 	if old := m.cache; old != nil {
-		for i, l := range m.layers {
-			if !l.global {
+		for i := range m.layers {
+			if c.k[i] == old.k[i] {
 				continue
 			}
 			if m.pos > 0 {

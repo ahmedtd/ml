@@ -127,11 +127,16 @@ func (acc *Accelerator) MatMul(a, b, y tensor.Tensor, p matmul.Params) error {
 	}
 	k, tile := acc.matmulKernel(g.M, g.N, g.Batch)
 	wgX, wgY := ceilDiv(g.N, tile), ceilDiv(g.M, tile)
-	if g.M <= matmulRowsMax && !p.TransA && !p.Accumulate {
-		if p.TransB {
+	if !p.TransA && !p.Accumulate {
+		switch {
+		case g.M <= matmulRowsMax && p.TransB:
 			k, wgX, wgY = acc.matmulRowsTransB, ceilDiv(g.N, matmulRowsTransBCols), 1
-		} else {
+		case g.M <= matmulRowsMax:
 			k, wgX, wgY = acc.matmulRows, ceilDiv(g.N, matmulRowsCols), 1
+		case g.M <= matmulBlocksMax && g.M%8 == 0 && g.N%8 == 0 && g.K%8 == 0 && p.TransB:
+			k, wgX, wgY = acc.matmulBlocksTransB, ceilDiv(g.N, matmulBlocksCols*256/simdWidth), 1
+		case g.M <= matmulBlocksMax && g.M%8 == 0 && g.N%8 == 0 && g.K%8 == 0:
+			k, wgX, wgY = acc.matmulBlocks, ceilDiv(g.N, matmulBlocksCols), 1
 		}
 	}
 	if err := acc.checkTiles("matmul", wgX, wgY, g.Batch); err != nil {

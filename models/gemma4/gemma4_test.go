@@ -188,6 +188,55 @@ func TestCacheMatchesRecomputing(t *testing.T) {
 	}
 }
 
+// TestSlidingCacheGrows checks tokens appended one at a time as the sliding
+// caches grow, with the global ones, to their full size, which is past 256
+// tokens with the usual chunks, and then shift.
+func TestSlidingCacheGrows(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	tokens := make([]int, 540)
+	for i := range tokens {
+		tokens[i] = r.IntN(96)
+	}
+	for name, acc := range golden.Accelerators(t) {
+		t.Run(name, func(t *testing.T) {
+			var ms [2]*Model
+			for i := range ms {
+				m, err := Load(acc, tiny, Options{MaxContext: 600, FP32: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer m.Close()
+				ms[i] = m
+			}
+			m, whole := ms[0], ms[1]
+			if _, err := m.Append(tokens[:250]); err != nil {
+				t.Fatal(err)
+			}
+			if got := m.cache.slidingSize; got != 256 {
+				t.Errorf("after 250 tokens, the sliding caches hold %d, want 256", got)
+			}
+			for i := 250; i < len(tokens); i++ {
+				got, err := m.Append(tokens[i : i+1])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i%40 != 0 && (i < 254 || i > 264) && (i < 510 || i > 520) {
+					continue
+				}
+				whole.Truncate(0)
+				want, err := whole.Append(tokens[:i+1])
+				if err != nil {
+					t.Fatal(err)
+				}
+				compareLogits(t, fmt.Sprintf("after %d tokens", i+1), got, want, 2e-5)
+			}
+			if got, want := m.cache.slidingSize, m.slidingSize(); got != want {
+				t.Errorf("the sliding caches hold %d, want %d", got, want)
+			}
+		})
+	}
+}
+
 // TestReplays checks that the context is run again only after going back
 // further than the sliding caches hold.
 func TestReplays(t *testing.T) {

@@ -331,6 +331,99 @@ inline void matmulStore(device float* y, constant MatMulParams& p, uint batch, u
 	}
 }
 
+// The blocks kernels are for products with 8 or 16 rows of a, and N and K that
+// are multiples of 8: too many rows for the rows kernels, and too few for the
+// big tiles, most of whose rows would be empty.  (Gemma 4's global layers have
+// 16 for each token.)  They use Metal's 8 x 8 matrices, loaded straight from
+// the operands.  Each SIMD-group computes MATMUL_BLOCKS_COLS columns of y.
+
+#define MATMUL_BLOCKS (MATMUL_BLOCKS_COLS / 8)
+
+// RowBlocks is 2 blocks of 8 rows of y, for MATMUL_BLOCKS_COLS columns.
+struct RowBlocks { simdgroup_float8x8 m[2][MATMUL_BLOCKS]; };
+
+// blocksRun sums over k from k0, in steps of kStep, for columns from j0.  b is
+// stored as (N, K) if TransB and (K, N) if not.
+template <bool TransB>
+inline void blocksRun(thread RowBlocks& acc, device const float* A, device const float* B, constant MatMulParams& p,
+		uint rows, uint cols, uint j0, uint k0, uint kStep) {
+	#pragma unroll
+	for (uint i = 0; i < 2; i++) {
+		#pragma unroll
+		for (uint j = 0; j < MATMUL_BLOCKS; j++) acc.m[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+	}
+	for (uint k = k0; k < p.K; k += kStep) {
+		simdgroup_float8x8 a[2];
+		#pragma unroll
+		for (uint i = 0; i < 2; i++) {
+			if (i < rows) simdgroup_load(a[i], A + 8 * i * p.K + k, p.K);
+		}
+		#pragma unroll
+		for (uint j = 0; j < MATMUL_BLOCKS; j++) {
+			if (j >= cols) continue;
+			simdgroup_float8x8 b;
+			if (TransB) {
+				simdgroup_load(b, B + (j0 + 8 * j) * p.K + k, p.K, ulong2(0, 0), true);
+			} else {
+				simdgroup_load(b, B + k * p.N + j0 + 8 * j, p.N);
+			}
+			#pragma unroll
+			for (uint i = 0; i < 2; i++) {
+				if (i < rows) simdgroup_multiply_accumulate(acc.m[i][j], a[i], b, acc.m[i][j]);
+			}
+		}
+	}
+}
+
+// matmul_blocks_transb is for a transposed b, where K is small: each SIMD-group
+// computes its own columns.
+[[host_name("matmul_blocks_transb")]] kernel void matmulBlocksTransB(device const float* a [[buffer(0)]],
+		device const float* b [[buffer(1)]], device float* y [[buffer(2)]],
+		constant MatMulParams& p [[buffer(3)]],
+		uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+		uint sgs [[simdgroups_per_threadgroup]]) {
+	const uint j0 = (tg.x * sgs + sg) * MATMUL_BLOCKS_COLS;
+	if (j0 >= p.N) return;
+	const uint rows = p.M / 8, cols = min((p.N - j0) / 8, uint(MATMUL_BLOCKS));
+	RowBlocks acc;
+	blocksRun<true>(acc, a + p.aStart + tg.z * p.aBatch, b + tg.z * p.N * p.K, p, rows, cols, j0, 0, 8);
+	device float* Y = y + p.yStart + tg.z * p.yBatch + j0;
+	const simdgroup_float8x8 scale(p.scale); // along the diagonal
+	for (uint i = 0; i < rows; i++) {
+		for (uint j = 0; j < cols; j++) simdgroup_store(acc.m[i][j] * scale, Y + 8 * i * p.N + 8 * j, p.N);
+	}
+}
+
+// matmul_blocks is for b as it is, where K is large and N small: the
+// threadgroup's SIMD-groups all compute the same columns, each for some of k,
+// and then add up their parts.
+[[host_name("matmul_blocks")]] kernel void matmulBlocks(device const float* a [[buffer(0)]],
+		device const float* b [[buffer(1)]], device float* y [[buffer(2)]],
+		constant MatMulParams& p [[buffer(3)]],
+		uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+		uint sgs [[simdgroups_per_threadgroup]], uint li [[thread_index_in_threadgroup]]) {
+	// parts[s] is SIMD-group s's part, by rows.
+	threadgroup float parts[8][16 * MATMUL_BLOCKS_COLS];
+	const uint j0 = tg.x * MATMUL_BLOCKS_COLS;
+	const uint rows = p.M / 8, cols = min((p.N - j0) / 8, uint(MATMUL_BLOCKS));
+	RowBlocks acc;
+	blocksRun<false>(acc, a + p.aStart + tg.z * p.aBatch, b + tg.z * p.N * p.K, p, rows, cols, j0, 8 * sg, 8 * sgs);
+	for (uint i = 0; i < rows; i++) {
+		for (uint j = 0; j < cols; j++) {
+			simdgroup_store(acc.m[i][j], parts[sg] + 8 * i * MATMUL_BLOCKS_COLS + 8 * j, MATMUL_BLOCKS_COLS);
+		}
+	}
+	barrier();
+	device float* Y = y + p.yStart + tg.z * p.yBatch + j0;
+	for (uint e = li; e < 8 * rows * MATMUL_BLOCKS_COLS; e += 256) {
+		const uint i = e / MATMUL_BLOCKS_COLS, j = e % MATMUL_BLOCKS_COLS;
+		if (j >= 8 * cols) continue;
+		float s = 0;
+		for (uint g = 0; g < sgs; g++) s += parts[g][e];
+		Y[i * p.N + j] = p.scale * s;
+	}
+}
+
 // Convolutions, as "implicit GEMM": products with a virtual matrix whose
 // elements are computed from the tensor as the tiles are loaded, so nothing
 // larger than the tensors is allocated.

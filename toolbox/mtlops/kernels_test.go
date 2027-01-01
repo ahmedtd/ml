@@ -13,15 +13,15 @@ import (
 	"github.com/ahmedtd/ml/toolbox/tensor"
 )
 
-// TestMatMulRows checks products with few rows of a, on both sides of
-// matmulRowsMax, against SIMD's.
+// TestMatMulRows checks products with few rows of a, which use the
+// matmul_rows and matmul_blocks kernels, or just miss, against SIMD's.
 func TestMatMulRows(t *testing.T) {
 	acc := newTestAccelerator(t)
 	var simd simdops.Accelerator
 	r := rand.New(rand.NewSource(1))
 	for _, c := range []struct{ batch, m, k, n int }{
 		{1, 1, 1, 1}, {8, 2, 256, 1281}, {8, 2, 1281, 256}, {3, 1, 7, 35}, {3, 3, 35, 7},
-		{2, 4, 65, 66}, {2, 4, 31, 129}, {2, 5, 33, 130}, {1, 16, 512, 1025}, {1, 16, 1025, 512}, {2, 17, 33, 130},
+		{2, 4, 65, 66}, {2, 4, 31, 129}, {2, 5, 33, 130}, {1, 16, 512, 1024}, {1, 16, 1024, 512}, {3, 8, 40, 296}, {3, 8, 296, 40}, {2, 16, 8, 8}, {1, 16, 512, 1025}, {1, 16, 1025, 512}, {2, 17, 33, 130},
 	} {
 		for _, transB := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%+v transB=%v", c, transB), func(t *testing.T) {
@@ -227,4 +227,19 @@ func TestNormalizeMul(t *testing.T) {
 			}
 		}
 	}
+}
+
+// BenchmarkGlobalAttention times the products of one token's attention in a
+// global layer of Gemma 4 12B, with 4096 keys.
+func BenchmarkGlobalAttention(b *testing.B) {
+	const G, T, D = 16, 4096, 512
+	acc := newTestAccelerator(b)
+	q, kv := upload(b, acc, array.MakeAF32(1, G, D)), upload(b, acc, array.MakeAF32(1, T, D))
+	s, y := upload(b, acc, array.MakeAF32(1, G, T)), upload(b, acc, array.MakeAF32(1, G, D))
+	b.Run("qk", func(b *testing.B) {
+		benchmarkProduct(b, acc, 2*G*T*D, func() error { return acc.MatMul(q, kv, s, matmul.Params{TransB: true}) })
+	})
+	b.Run("sv", func(b *testing.B) {
+		benchmarkProduct(b, acc, 2*G*T*D, func() error { return acc.MatMul(s, kv, y, matmul.Params{}) })
+	})
 }

@@ -11,6 +11,14 @@
 	for (uint r = g_; r < p.rows; r += groups_)
 #define EACH(i, n) for (uint i = lid; i < (n); i += threads)
 
+// EACH4 and EACH_REST loop over a row 4 elements at a time, from element i, and
+// then over the rest of it.
+#define EACH4(i, n) for (uint i = 4 * lid; i + 4 <= (n); i += 4 * threads)
+#define EACH_REST(i, n) for (uint i = ((n) & ~3u) + lid; i < (n); i += threads)
+
+inline float4 load4(device const float* x, uint i) { return float4(*(device const packed_float4*)(x + i)); }
+inline void store4(device float* y, uint i, float4 v) { *(device packed_float4*)(y + i) = v; }
+
 // Group combines values of each of the threadgroup's threads, which must all
 // call its methods.  red has room for a value for each SIMD-group.
 struct Group {
@@ -101,11 +109,16 @@ inline Stats rowStats(Group group, device const float* x, constant Params& p, ui
 	float mean = 0;
 	if (p.center) {
 		float s = 0;
-		EACH(i, p.n) s += x[i];
+		EACH4(i, p.n) s += dot(load4(x, i), float4(1));
+		EACH_REST(i, p.n) s += x[i];
 		mean = group.sum(s) / float(p.n);
 	}
 	float sq = 0;
-	EACH(i, p.n) sq += (x[i] - mean) * (x[i] - mean);
+	EACH4(i, p.n) {
+		const float4 v = load4(x, i) - mean;
+		sq += dot(v, v);
+	}
+	EACH_REST(i, p.n) sq += (x[i] - mean) * (x[i] - mean);
 	return {mean, rsqrt(group.sum(sq) / float(p.n) + p.eps)};
 }
 
@@ -115,7 +128,8 @@ inline Stats rowStats(Group group, device const float* x, constant Params& p, ui
 		device const float* x = X + r * p.n;
 		device float* y = Y + r * p.n;
 		const Stats st = rowStats(group, x, p, lid, threads);
-		EACH(i, p.n) y[i] = (x[i] - st.mean) * st.rstd;
+		EACH4(i, p.n) store4(y, i, (load4(x, i) - st.mean) * st.rstd);
+		EACH_REST(i, p.n) y[i] = (x[i] - st.mean) * st.rstd;
 	}
 }
 
@@ -127,7 +141,8 @@ inline Stats rowStats(Group group, device const float* x, constant Params& p, ui
 		device const float* x = X + r * p.n;
 		device float* y = Y + r * p.n;
 		const Stats st = rowStats(group, x, p, lid, threads);
-		EACH(i, p.n) y[i] = (x[i] - st.mean) * st.rstd * w[i];
+		EACH4(i, p.n) store4(y, i, (load4(x, i) - st.mean) * st.rstd * load4(w, i));
+		EACH_REST(i, p.n) y[i] = (x[i] - st.mean) * st.rstd * w[i];
 	}
 }
 

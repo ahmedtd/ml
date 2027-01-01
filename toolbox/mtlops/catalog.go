@@ -44,6 +44,12 @@ const (
 	matmulRowsTransBCols = 64
 	matmulRowsCols       = 32
 
+	// matmulBlocksMax is the most rows of a that the matmul_blocks kernels
+	// take, and matmulBlocksCols how many columns of y each SIMD-group
+	// computes.
+	matmulBlocksMax  = 16
+	matmulBlocksCols = 32
+
 	// deltaRuleColumns is how many value features a threadgroup of the gated
 	// delta rule computes, one per thread, and deltaRuleMaxDk the most key
 	// features it takes: the size of each thread's column of the state.
@@ -77,6 +83,7 @@ var kernelDefines = func() string {
 		{"MATMUL_ROWS_MAX", matmulRowsMax},
 		{"MATMUL_ROWS_TRANSB_COLS", matmulRowsTransBCols},
 		{"MATMUL_ROWS_COLS", matmulRowsCols},
+		{"MATMUL_BLOCKS_COLS", matmulBlocksCols},
 		{"DELTA_RULE_COLUMNS", deltaRuleColumns},
 		{"DELTA_RULE_MAX_DK", deltaRuleMaxDk},
 		{"LSTM_MAX_HIDDEN", tensor.MaxLSTMHidden},
@@ -190,6 +197,8 @@ func libraries() []library {
 				"matmul_small":            "rrw",
 				"matmul_rows":             "rrw",
 				"matmul_rows_transb":      "rrw",
+				"matmul_blocks":           "rrw",
+				"matmul_blocks_transb":    "rrw",
 				"conv2d":                  "rrrw",
 				"conv2d_djdw":             "rrw",
 				"conv2d_djdx":             "rrw",
