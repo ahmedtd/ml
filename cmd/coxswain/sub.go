@@ -44,6 +44,7 @@ func (s *Sessions) runSub(ctx context.Context, parent *Conversation, spec subSpe
 		Purpose: spec.purpose,
 		Model:   parent.Snapshot().Model,
 		System:  spec.system,
+		Dir:     parent.dir,
 		Created: now,
 		Updated: now,
 	}, nil)
@@ -94,6 +95,18 @@ const unclear = "UNCLEAR"
 // suggestTitle asks the model for c's title, in a sub-conversation, if it
 // needs one.  It's given up if the user adds to c meanwhile.
 func (s *Sessions) suggestTitle(c *Conversation) error {
+	for {
+		err := s.tryTitle(c)
+		if !errors.Is(err, context.Canceled) || s.ctx.Err() != nil {
+			return err
+		}
+		// The reply to what the user added may have finished already, and
+		// not have asked for a title because this was.
+	}
+}
+
+// tryTitle is a try of suggestTitle's.
+func (s *Sessions) tryTitle(c *Conversation) error {
 	ctx, try, ok := c.startTitle(s.ctx)
 	if !ok {
 		return nil
@@ -139,7 +152,7 @@ func titlePrompt(msgs []llm.Message, mayBeUnclear bool) string {
 		if len(m.Images) > 0 {
 			text = "[image] " + text
 		}
-		fmt.Fprintf(&b, "%s: %s\n\n", m.Role, text)
+		fmt.Fprintf(&b, "%s: %s\n\n", m.Role, noSpecials(text))
 		if n++; n == titleMessages {
 			break
 		}

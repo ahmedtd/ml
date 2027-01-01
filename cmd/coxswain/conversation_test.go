@@ -101,8 +101,8 @@ func (echoTool) Describe() *ToolDescription {
 	return (&HTTPTool{}).Describe()
 }
 
-func (echoTool) Call(ctx context.Context, in []byte) ([]byte, error) {
-	return append([]byte("echo "), in...), nil
+func (echoTool) Call(ctx context.Context, env ToolEnv, in []byte) (ToolResult, error) {
+	return ToolResult{Text: "echo " + string(in)}, nil
 }
 
 func TestPumpToolLoop(t *testing.T) {

@@ -96,6 +96,8 @@ func tuiKeys(t *testing.T, m Model, keys ...string) Model {
 		"pgdown": {Code: tea.KeyPgDown},
 		"ctrl+n": {Code: 'n', Mod: tea.ModCtrl},
 		"ctrl+o": {Code: 'o', Mod: tea.ModCtrl},
+		"ctrl+y": {Code: 'y', Mod: tea.ModCtrl},
+		"ctrl+x": {Code: 'x', Mod: tea.ModCtrl},
 	}
 	for _, k := range keys {
 		msgs := []tea.KeyPressMsg{special[k]}
@@ -157,7 +159,7 @@ func TestTUIConversations(t *testing.T) {
 	// It can only be read now.
 	m = tuiKeys(t, m, "ctrl+o", "x")
 	v := view()
-	has(v, "ctrl+o hides it", "Make arbitrary HTTP requests.", "> x")
+	has(v, "The working directory is", "Make an HTTP request.", "> x")
 	if strings.Contains(v, "One.") {
 		t.Errorf("the top isn't shown:\n%s", v)
 	}

@@ -160,11 +160,11 @@ func TestWebUIConversation(t *testing.T) {
 	}}})
 	p := openPage(t, api)
 	p.until("the first event", idleWith(0))
-	if p.last.Model != testModel || !p.last.BlindModel || p.last.Started || p.last.System != defaultSystemPrompt {
+	if p.last.Model != testModel || !p.last.BlindModel || p.last.Started || !strings.HasPrefix(p.last.System, defaultSystemPrompt) {
 		t.Errorf("first event %+v", p.last)
 	}
 	if got := p.last.Tools; len(got) != 1 || got[0].Name != "httprequest" || p.last.ToolsKnown ||
-		!strings.HasPrefix(got[0].Description, "Make arbitrary HTTP requests.") || !strings.Contains(got[0].Parameters, "\n\t") || !strings.Contains(got[0].Parameters, `"textBody"`) {
+		!strings.HasPrefix(got[0].Description, "Make an HTTP request.") || !strings.Contains(got[0].Parameters, "\n\t") || !strings.Contains(got[0].Parameters, `"textBody"`) {
 		t.Errorf("tools %+v, known: %v", got, p.last.ToolsKnown)
 	}
 	if code, text := post(t, api+"/messages", sendRequest{Text: "go"}); code != http.StatusNoContent {

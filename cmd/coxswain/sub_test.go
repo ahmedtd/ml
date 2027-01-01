@@ -70,7 +70,7 @@ func TestSuggestTitle(t *testing.T) {
 		t.Errorf("request for a title %+v", req)
 	}
 	// The conversation's own requests have nothing of them.
-	if got := chatter.requests[2].Messages; len(got) != 6 || got[0].Content != defaultSystemPrompt {
+	if got := chatter.requests[2].Messages; len(got) != 6 || !strings.HasPrefix(got[0].Content, defaultSystemPrompt) {
 		t.Errorf("the third request %+v", got)
 	}
 
@@ -156,7 +156,11 @@ func TestTitleYields(t *testing.T) {
 		}
 		waitIdle(t, c, 2*(i+1))
 		// Until it's asking.
+		start := time.Now()
 		for len(chatter.asked) < min(i+1, cancelled) {
+			if time.Since(start) > 10*time.Second {
+				t.Fatalf("no title was asked for after message %d", i+1)
+			}
 			time.Sleep(time.Millisecond)
 		}
 	}

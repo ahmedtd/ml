@@ -27,7 +27,7 @@ func testSessions(t *testing.T, models *fakeModels, path string) *Sessions {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := newSessions(models, st, testModel)
+	s, err := newSessions(models, st, testModel, filepath.Dir(path))
 	if err != nil {
 		t.Fatal(err)
 	}

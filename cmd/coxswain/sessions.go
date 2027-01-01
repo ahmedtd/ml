@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -20,11 +22,13 @@ import (
 type sessionFlags struct {
 	models modelFlags
 	db     string
+	dir    string
 }
 
 func (c *sessionFlags) SetFlags(f *flag.FlagSet) {
 	c.models.SetFlags(f)
 	f.StringVar(&c.db, "db", defaultDBPath(), "the BoltDB file that conversations are saved in")
+	f.StringVar(&c.dir, "dir", ".", "new conversations' working directory, where their tools work")
 }
 
 // open returns the Sessions that the flags describe.  They must be closed.
@@ -33,12 +37,21 @@ func (c *sessionFlags) open() (*Sessions, error) {
 	if err != nil {
 		return nil, err
 	}
+	dir, err := filepath.Abs(c.dir)
+	if err != nil {
+		return nil, err
+	}
+	if st, err := os.Stat(dir); err != nil {
+		return nil, err
+	} else if !st.IsDir() {
+		return nil, fmt.Errorf("-dir %s isn't a directory", dir)
+	}
 	st, err := openStore(c.db)
 	if err != nil {
 		return nil, err
 	}
 	m := newModels(&c.models)
-	s, err := newSessions(m, st, ref)
+	s, err := newSessions(m, st, ref, dir)
 	if err != nil {
 		st.close()
 		return nil, err
@@ -56,6 +69,7 @@ type Sessions struct {
 	models       modelSource
 	store        *store
 	defaultModel ModelRef
+	dir          string // of new conversations
 	// cleanup releases what open made, after everything has stopped.
 	cleanup func()
 
@@ -78,7 +92,7 @@ type Sessions struct {
 	changed   chan struct{}
 }
 
-func newSessions(models modelSource, st *store, defaultModel ModelRef) (*Sessions, error) {
+func newSessions(models modelSource, st *store, defaultModel ModelRef, dir string) (*Sessions, error) {
 	list, err := st.list()
 	if err != nil {
 		return nil, fmt.Errorf("while reading the saved conversations: %w", err)
@@ -87,6 +101,7 @@ func newSessions(models modelSource, st *store, defaultModel ModelRef) (*Session
 		models:       models,
 		store:        st,
 		defaultModel: defaultModel,
+		dir:          dir,
 		cleanup:      func() {},
 		saved:        map[string]storedConversation{},
 		opened:       map[string]*Conversation{},
@@ -129,6 +144,9 @@ type Summary struct {
 	Updated time.Time
 	// Pumping is whether a reply is being generated.
 	Pumping bool
+	// NeedsApproval is whether it's waiting for the user to approve
+	// something.
+	NeedsApproval bool
 	// Parent and Purpose are a sub-conversation's: see subSpec.
 	Parent, Purpose string
 }
@@ -171,7 +189,7 @@ func (s *Sessions) New() *Conversation {
 	}
 	s.mu.Unlock()
 	for _, c := range opened {
-		if c.untouched(s.defaultModel) {
+		if c.parent == "" && c.untouched() {
 			return c
 		}
 	}
@@ -179,19 +197,27 @@ func (s *Sessions) New() *Conversation {
 	c := newConversation(s.models, storedConversation{
 		ID:      uuid.New().String(),
 		Model:   s.defaultModel,
-		System:  defaultSystemPrompt,
+		Dir:     s.dir,
 		Created: now,
 		Updated: now,
 	}, nil)
+	c.system = newSystemPrompt(c.env(false))
+	c.initialModel, c.initialSystem = c.model, c.system
 	s.add(c)
 	s.notify()
 	return c
 }
 
-// add starts keeping c.
-func (s *Sessions) add(c *Conversation) {
+// attach gives c what it needs of s.
+func (s *Sessions) attach(c *Conversation) {
 	c.store = s.store
 	c.onSummary = s.notify
+	c.review = s.reviewAction
+}
+
+// add starts keeping c.
+func (s *Sessions) add(c *Conversation) {
+	s.attach(c)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.opened[c.id] = c
@@ -215,13 +241,13 @@ func (s *Sessions) Get(id string) (*Conversation, error) {
 	if !ok {
 		return nil, errNoConversation
 	}
-	msgs, err := s.store.messages(id)
+	msgs, approvals, err := s.store.messages(id)
 	if err != nil {
 		return nil, err
 	}
 	c := newConversation(s.models, meta, msgs)
-	c.store = s.store
-	c.onSummary = s.notify
+	c.approvals = approvals
+	s.attach(c)
 	s.opened[id] = c
 	delete(s.saved, id)
 	return c, nil

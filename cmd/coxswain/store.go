@@ -44,6 +44,7 @@ type storedConversation struct {
 	Purpose string    `json:"purpose,omitzero"`
 	Model   ModelRef  `json:"model"`
 	System  string    `json:"system"`
+	Dir     string    `json:"dir"` // the working directory
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`
 }
@@ -56,6 +57,9 @@ type storedMessage struct {
 	ToolCalls  []storedToolCall `json:"toolCalls,omitempty"`
 	ToolCallID string           `json:"toolCallId,omitzero"`
 	ToolName   string           `json:"toolName,omitzero"`
+	// Approval is that of the call that this is the result of, if it needed
+	// one.
+	Approval *Approval `json:"approval,omitempty"`
 }
 
 type storedToolCall struct {
@@ -144,8 +148,9 @@ func (s *store) close() error { return s.db.Close() }
 func messageKey(i int) []byte { return binary.BigEndian.AppendUint64(nil, uint64(i)) }
 
 // save writes a conversation, and its messages from the one at index first
-// on.  Those before it must have been saved already.
-func (s *store) save(c storedConversation, first int, msgs []llm.Message) error {
+// on.  Those before it must have been saved already.  approvals are those of
+// messages, by their indices.
+func (s *store) save(c storedConversation, first int, msgs []llm.Message, approvals map[int]*Approval) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		v, err := json.Marshal(c)
 		if err != nil {
@@ -159,7 +164,9 @@ func (s *store) save(c storedConversation, first int, msgs []llm.Message) error 
 			return err
 		}
 		for i, m := range msgs {
-			v, err := json.Marshal(toStored(m))
+			sm := toStored(m)
+			sm.Approval = approvals[first+i]
+			v, err := json.Marshal(sm)
 			if err != nil {
 				return err
 			}
@@ -187,9 +194,10 @@ func (s *store) list() ([]storedConversation, error) {
 	return out, err
 }
 
-// messages returns a conversation's messages.
-func (s *store) messages(id string) ([]llm.Message, error) {
+// messages returns a conversation's messages, and their approvals.
+func (s *store) messages(id string) ([]llm.Message, map[int]*Approval, error) {
 	var out []llm.Message
+	approvals := map[int]*Approval{}
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(messagesBucket).Bucket([]byte(id))
 		if b == nil {
@@ -200,9 +208,12 @@ func (s *store) messages(id string) ([]llm.Message, error) {
 			if err := json.Unmarshal(v, &m); err != nil {
 				return fmt.Errorf("conversation %s, message %x: %w", id, k, err)
 			}
+			if m.Approval != nil {
+				approvals[len(out)] = m.Approval
+			}
 			out = append(out, m.message())
 			return nil
 		})
 	})
-	return out, err
+	return out, approvals, err
 }

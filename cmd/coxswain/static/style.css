@@ -6,6 +6,9 @@
   --line: light-dark(#d5dbdc, #3a4244);
   --hover: light-dark(#e6ebeb, #2a3235);
   --selected: light-dark(#d9e7e8, #24444a);
+  --warning: light-dark(#8a5300, #f0b45a);
+  --added: light-dark(#d8f3dc, #17402a);
+  --removed: light-dark(#fbdcda, #4d2321);
   --raised: light-dark(#f2f5f5, #20272a);
   --error: light-dark(#b3261e, #ff8a80);
   --page: light-dark(#fff, #161b1d);
@@ -41,7 +44,7 @@ header .menu { display: none; }
 .sidebar a:hover { background: var(--hover); }
 .sidebar a[aria-current] { background: var(--selected); }
 .sidebar a:focus-visible { outline: 2px solid var(--accent); }
-.sidebar span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar a > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar .title { font-size: 15px; }
 .detail { color: var(--faint); font-size: 13px; font-weight: normal; }
 @media (max-width: 760px) {
@@ -86,6 +89,22 @@ main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .message.system ul { margin: 6px 0; padding-left: 22px; font-size: 14px; }
 .message a, .sub-note a { color: var(--accent); }
 .sub-note { margin: 0; color: var(--faint); font-size: 14px; }
+.approval { border: 2px solid var(--accent); border-radius: 10px; padding: 14px 16px; margin-bottom: 22px; }
+.approval h2 { margin: 0; font-size: 16px; }
+.approval p, .past-approval p { margin: 8px 0; font-size: 15px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval .buttons { display: flex; gap: 8px; margin-top: 12px; }
+.approval button { min-height: 40px; padding: 0 18px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); cursor: pointer; }
+.approval button.primary { background: var(--accent); border-color: var(--accent); }
+.approval button:disabled { opacity: 0.5; cursor: default; }
+.action { max-height: 50vh; overflow-y: auto; padding: 10px 12px; border-radius: 8px; background: var(--raised); tab-size: 4; }
+.action .file, .action .hunk { color: var(--faint); }
+.action .added { background: var(--added); }
+.action .removed { background: var(--removed); }
+.past-approval { margin-bottom: 8px; color: var(--faint); }
+.past-approval summary { font-size: 14px; }
+strong.approved { color: var(--accent); }
+strong.denied { color: var(--error); }
+strong.escalate { color: var(--warning); }
 .message.queued { opacity: 0.65; }
 .text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .waiting { color: var(--faint); animation: pulse 1.2s ease-in-out infinite alternate; }

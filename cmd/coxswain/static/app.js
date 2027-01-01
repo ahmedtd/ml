@@ -1,6 +1,7 @@
 // The page: a list of conversations, and one of them, with a box to add to it.
 
 import {imageURL, newConversation, send, stop, useConversation} from './api.js';
+import {PastApproval, PendingApproval} from './approval.js';
 import {ModelButton, SystemPrompt, Tools} from './settings.js';
 import {Sidebar} from './sidebar.js';
 
@@ -25,10 +26,11 @@ const ToolResult = ({content}) => {
 };
 
 const Message = ({id, message, queued, live}) => {
-  const {role, thinking, content, images, toolCalls, toolName} = message;
+  const {role, thinking, content, images, toolCalls, toolName, approval} = message;
   const empty = !thinking && !content && toolCalls.length === 0 && images.length === 0;
   return e('article', {className: `message ${role}${queued ? ' queued' : ''}`},
            e('h2', {}, toolName ? `${role}: ${toolName}` : role, queued ? ' (waiting for the reply)' : null),
+           approval ? e(PastApproval, {approval}) : null,
            images.length === 0 ? null :
              e('div', {className: 'images'}, images.map((image, i) =>
                e('a', {key: i, href: imageURL(id, image), target: '_blank', rel: 'noreferrer'},
@@ -73,7 +75,7 @@ const Conversation = ({state, subs, onError}) => {
     if (follow.current) {
       pane.current.scrollTop = pane.current.scrollHeight;
     }
-  }, [state.messages, state.queued]);
+  }, [state.messages, state.queued, state.pending]);
   return e('main', {ref: pane, onScroll, tabIndex: 0, 'aria-label': 'Conversation'},
            e(SystemPrompt, {id: state.id, text: state.system, editable: !state.started && !state.parent, onError}),
            state.parent ? null : e(Tools, {tools: state.tools, known: state.toolsKnown}),
@@ -81,6 +83,7 @@ const Conversation = ({state, subs, onError}) => {
            count === 0 ? e('p', {className: 'hint'}, 'Send a message to start.') : null,
            state.messages.map((message, i) =>
              e(MessageCard, {key: i, id: state.id, message, live: state.generating && i === state.messages.length - 1})),
+           state.pending ? e(PendingApproval, {key: state.pending.id, id: state.id, approval: state.pending, onError}) : null,
            state.queued.map((message, i) => e(MessageCard, {key: `queued-${i}`, id: state.id, message, queued: true})));
 };
 
@@ -110,7 +113,7 @@ const Status = ({state, connected, problem}) => {
   if (state.error) {
     return error(`Error: ${state.error}`);
   }
-  const text = state.loading ? 'Waiting for the model… (Esc to stop)' :
+  const text = state.pending ? 'Waiting for you to allow or deny this. (Esc to stop)' : state.loading ? 'Waiting for the model… (Esc to stop)' :
     state.generating ? 'Generating… (Esc to stop)' : state.stopped ? 'Stopped' : '';
   return e('p', {className: 'status', role: 'status'}, text);
 };
@@ -270,7 +273,7 @@ const App = () => {
                e('button', {type: 'button', className: 'menu', 'aria-expanded': sidebarOpen,
                             onClick: () => setSidebarOpen(open => !open)}, 'Conversations'),
                state ? e(ModelButton, {key: id, id, model: state.model, disabled: state.generating || Boolean(state.parent)}) : null,
-               state ? e('span', {className: 'scratch', title: 'The conversation’s scratch directory'}, state.scratchDir) : null),
+               state ? e('span', {className: 'scratch', title: `Working directory: ${state.dir}\nScratch directory: ${state.scratchDir}`}, state.dir) : null),
              // Keyed by conversation, so that nothing of one is left in the next.
              state ? e(Conversation, {key: id, state, subs, onError: setProblem}) : e('main', {}),
              e('footer', {},

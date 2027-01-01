@@ -78,8 +78,8 @@ func ChatFormat(tok *bpe.GemmaTokenizer) (llm.Format, error) {
 // RenderChat writes a chat as Gemma 4's chat template does, with the tools
 // that the model may call, and the start of the model's reply.  If think is
 // false, the reply starts with an empty thought, which keeps the model from
-// thinking.  A user's images are written before their message, each as
-// <|image|>, in place of the image's tokens (see llm.Format.ImageToken).
+// thinking.  A user's images are written before their message, and a tool's
+// after its result, each as <|image|>, in place of the image's tokens (see llm.Format.ImageToken).
 //
 // The results of an assistant's tool calls, the messages with Role
 // llm.Tool that follow it, are written in its turn, which goes on after
@@ -160,13 +160,16 @@ func RenderChat(msgs []llm.Message, tools []llm.ToolSpec, think bool) (string, e
 					}
 				}
 				writeToolResponse(&b, name, result.Content)
+				for range result.Images {
+					b.WriteString("<|image|>")
+				}
 				responded = true
 				prevType = "tool_response"
 			}
 		}
 
 		if len(msg.Images) > 0 && msg.Role != llm.User {
-			return "", fmt.Errorf("gemma4: images are only supported in the user's messages")
+			return "", fmt.Errorf("gemma4: images are only supported in messages from the user and tools")
 		}
 		for range msg.Images {
 			b.WriteString("<|image|>")

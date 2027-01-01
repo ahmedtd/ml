@@ -44,6 +44,10 @@ export const send = async (id, text, files) =>
 // other changes.
 export const stop = id => fetch(`${path(id)}/stop`, {method: 'POST'});
 
+// decide allows or denies the action that's waiting for approval, if it's still
+// the one called approval.
+export const decide = (id, approval, allow) => change('POST', `${path(id)}/decision`, {id: approval, allow});
+
 export const setSystem = (id, text) => change('PUT', `${path(id)}/system`, {text});
 export const setModel = (id, model) => change('PUT', `${path(id)}/model`, model);
 export const listModels = async () => (await fetch('api/models')).json();

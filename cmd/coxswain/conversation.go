@@ -1,16 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"net/http"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,142 +15,7 @@ import (
 	"time"
 
 	"github.com/ahmedtd/ml/models/llm"
-	"github.com/google/jsonschema-go/jsonschema"
 )
-
-type Tool interface {
-	Describe() *ToolDescription
-	Call(context.Context, []byte) ([]byte, error)
-}
-
-type ToolDescription struct {
-	Name         string
-	Description  string
-	InputSchema  *jsonschema.Schema
-	OutputSchema *jsonschema.Schema
-}
-
-type HTTPToolInput struct {
-	Method   string `json:"method,omitempty"`
-	URL      string `json:"url,omitempty"`
-	TextBody string `json:"textBody,omitempty"`
-}
-
-type HTTPToolOutput struct {
-	Status   string `json:"status,omitempty"`
-	MIMEType string
-	TextBody string `json:"textBody,omitempty"`
-}
-
-type HTTPTool struct {
-}
-
-var _ Tool = (*HTTPTool)(nil)
-
-const HTTPToolDescription = `Make arbitrary HTTP requests.
-
-Using this tool may have consequences in the external world.  If you are making
-an HTTP request that isn't directly in response to the user explicitly prompting
-you to make a request, please take a moment and evaluate the level of risk.  Read
-requests (GET, HEAD) are generally less risky than write requests (POST, PUT, etc).
-If you feel that the request is risky, please confirm with the user before
-proceeding.
-
-Input fields:
-* method: The HTTP method.  GET, QUERY, and HEAD are read requests.  POST, PUT,
-  and DELETE are write requests.
-* url: The URL to make the request to.
-* textBody: A JSON string with the request body to send 
-
-Output may be an error string, if some form of system-level failure occurs
-while making the request.  Otherwise, the response will be a JSON object
-with the following fields:
-* status: The HTTP status code from the server.
-* mimeType: The HTTP mime-type returned from the server.
-* textBody: A string containing the response body from the server.  If the
-  response was not textual, this may be mangled.
-`
-
-func (t *HTTPTool) Describe() *ToolDescription {
-	inSchema, err := jsonschema.For[HTTPToolInput](&jsonschema.ForOptions{})
-	if err != nil {
-		panic("error getting schema: " + err.Error())
-	}
-
-	outSchema, err := jsonschema.For[HTTPToolOutput](&jsonschema.ForOptions{})
-	if err != nil {
-		panic("error getting schema: " + err.Error())
-	}
-
-	return &ToolDescription{
-		Name:         "httprequest",
-		Description:  HTTPToolDescription,
-		InputSchema:  inSchema,
-		OutputSchema: outSchema,
-	}
-}
-
-func (t *HTTPTool) Call(ctx context.Context, inputBytes []byte) ([]byte, error) {
-	input := &HTTPToolInput{}
-	if err := json.Unmarshal(inputBytes, &input); err != nil {
-		return nil, fmt.Errorf("while unmarshaling tool input: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, input.Method, input.URL, bytes.NewBufferString(input.TextBody))
-	if err != nil {
-		return nil, fmt.Errorf("while creating net/http.Request: %w", err)
-	}
-	req.Header.Set("User-Agent", "CoxswainBot/0.0 (https://row-major.net/)")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("while making request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("while reading response body: %w", err)
-	}
-
-	output := &HTTPToolOutput{
-		Status:   resp.Status,
-		MIMEType: resp.Header.Get("Content-Type"),
-		TextBody: string(bodyBytes),
-	}
-	outputBytes, err := json.Marshal(output)
-	if err != nil {
-		return nil, fmt.Errorf("while marshaling tool output: %w", err)
-	}
-
-	return outputBytes, nil
-}
-
-func toolSpecs(tools []Tool) ([]llm.ToolSpec, error) {
-	var specs []llm.ToolSpec
-	for _, tool := range tools {
-		info := tool.Describe()
-		params, err := json.Marshal(info.InputSchema)
-		if err != nil {
-			return nil, fmt.Errorf("while marshaling input schema of tool %s: %w", info.Name, err)
-		}
-		specs = append(specs, llm.ToolSpec{
-			Name:        info.Name,
-			Description: info.Description,
-			Parameters:  params,
-		})
-	}
-	return specs, nil
-}
-
-// indentJSON returns v with indentation, for people.
-func indentJSON(v jsontext.Value) string {
-	v = v.Clone()
-	if err := v.Indent(); err != nil {
-		return string(v)
-	}
-	return string(v)
-}
 
 // ConversationOptions are the settings of each request a Conversation makes.
 type ConversationOptions struct {
@@ -163,11 +24,15 @@ type ConversationOptions struct {
 	MaxTokens int
 }
 
-// defaultSystemPrompt is the system prompt of new conversations, until the user
-// edits it.
-const defaultSystemPrompt = `You are Coxswain, a helpful assistant.  Answer directly and concisely, and say so when you aren't sure of something.
+// defaultSystemPrompt is the start of the system prompt of new conversations,
+// until the user edits it: see newSystemPrompt.
+const defaultSystemPrompt = `You are Coxswain, an assistant that works on the user's computer.  Answer directly and concisely, and say so when you aren't sure of something.
 
-If you have tools, use them when they would help, and base your answer on what they return.`
+Use your tools to do what the user asks, rather than telling them how, and base your answers on what the tools return.  When you change code, read it first, make the smallest change that does the job, and check it by building it or running its tests.  If a call is denied, don't try to do the same thing another way: explain what you need, and ask.`
+
+func newSystemPrompt(env ToolEnv) string {
+	return defaultSystemPrompt + fmt.Sprintf("\n\nThe working directory is %s.  For temporary files, use the scratch directory, %s.", env.Dir, env.Scratch)
+}
 
 // Conversation is a chat between the user and a model, which may call tools.
 //
@@ -181,6 +46,12 @@ type Conversation struct {
 	// of, or "", and purpose what it's for: see subSpec.  configure is too.
 	parent, purpose string
 	configure       func(b *backend)
+	dir             string // the working directory
+	// review, if set, gives a model's opinion of an action.
+	review func(ctx context.Context, c *Conversation, a Approval) (Verdict, string, error)
+	// initialModel and initialSystem are what a new one started with.
+	initialModel  ModelRef
+	initialSystem string
 	// store is where it's saved, or nil if it isn't.
 	store *store
 	// onSummary, if set, is called when its summary changes, with lock held.
@@ -201,6 +72,14 @@ type Conversation struct {
 
 	messageHistory      []llm.Message
 	unsubmittedMessages []llm.Message
+
+	// approvals are those of the calls that messages are the results of, by
+	// the messages' indices in messageHistory.  pending is the action that's
+	// waiting for approval, if there is one, and decided gets the user's
+	// decision.  What they point to doesn't change.
+	approvals map[int]*Approval
+	pending   *Approval
+	decided   chan<- Decision
 
 	// saved is how many messages of messageHistory are in the store, and
 	// saveErr the error of the last save.
@@ -234,6 +113,8 @@ func newConversation(models modelSource, c storedConversation, msgs []llm.Messag
 		parent:         c.Parent,
 		purpose:        c.Purpose,
 		title:          title,
+		dir:            c.Dir,
+		approvals:      map[int]*Approval{},
 		created:        c.Created,
 		models:         models,
 		model:          c.Model,
@@ -250,6 +131,11 @@ func newConversation(models modelSource, c storedConversation, msgs []llm.Messag
 // parent's.
 func (c *Conversation) ScratchDir() string {
 	return filepath.Join("/tmp", "coxswain-"+cmp.Or(c.parent, c.id))
+}
+
+// env is what its tools work with.
+func (c *Conversation) env(vision bool) ToolEnv {
+	return ToolEnv{Dir: c.dir, Scratch: c.ScratchDir(), Vision: vision}
 }
 
 // makeScratchDir makes ScratchDir, if it isn't there: the system may have
@@ -324,14 +210,16 @@ func (c *Conversation) summary() Summary {
 		Pumping: c.pumping,
 		Parent:  c.parent,
 		Purpose: c.purpose,
+
+		NeedsApproval: c.pending != nil,
 	}
 }
 
-// untouched reports whether it's as a new conversation with this model is.
-func (c *Conversation) untouched(model ModelRef) bool {
+// untouched reports whether it's as Sessions.New made it.
+func (c *Conversation) untouched() bool {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	return !c.startedLocked() && c.system == defaultSystemPrompt && c.model == model
+	return !c.startedLocked() && c.initialSystem != "" && c.system == c.initialSystem && c.model == c.initialModel
 }
 
 // saveLocked saves what has changed, if the conversation has messages.
@@ -339,7 +227,7 @@ func (c *Conversation) saveLocked() {
 	if c.store == nil || len(c.messageHistory) == 0 {
 		return
 	}
-	c.saveErr = c.store.save(c.storedLocked(), c.saved, c.messageHistory[c.saved:])
+	c.saveErr = c.store.save(c.storedLocked(), c.saved, c.messageHistory[c.saved:], c.approvals)
 	if c.saveErr == nil {
 		c.saved = len(c.messageHistory)
 	}
@@ -354,6 +242,7 @@ func (c *Conversation) storedLocked() storedConversation {
 		Purpose: c.purpose,
 		Model:   c.model,
 		System:  c.system,
+		Dir:     c.dir,
 		Created: c.created,
 		Updated: c.updated,
 	}
@@ -419,6 +308,11 @@ type Snapshot struct {
 	// change.  After those is the reply being generated, if there is one.
 	Messages []llm.Message
 	Settled  int
+	// Approvals are those of the calls that Messages are the results of, by
+	// their indices, and Pending is the action that's waiting for one, if
+	// there is one.
+	Approvals map[int]*Approval
+	Pending   *Approval
 	// Queued are the messages to submit once the current reply is finished.
 	Queued []llm.Message
 
@@ -440,16 +334,18 @@ func (c *Conversation) Snapshot() Snapshot {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	s := Snapshot{
-		Model:    c.model,
-		System:   c.system,
-		Started:  c.startedLocked(),
-		Loading:  c.loading,
-		SaveErr:  c.saveErr,
-		Messages: slices.Clone(c.messageHistory),
-		Settled:  len(c.messageHistory),
-		Queued:   slices.Clone(c.unsubmittedMessages),
-		Pumping:  c.pumping,
-		Changed:  c.changeChan,
+		Model:     c.model,
+		System:    c.system,
+		Started:   c.startedLocked(),
+		Loading:   c.loading,
+		SaveErr:   c.saveErr,
+		Messages:  slices.Clone(c.messageHistory),
+		Settled:   len(c.messageHistory),
+		Queued:    slices.Clone(c.unsubmittedMessages),
+		Approvals: maps.Clone(c.approvals),
+		Pending:   c.pending,
+		Pumping:   c.pumping,
+		Changed:   c.changeChan,
 	}
 	if c.partial != nil {
 		s.Messages = append(s.Messages, *c.partial)
@@ -477,9 +373,14 @@ func (c *Conversation) AddUserMessage(content string, images ...llm.Image) {
 	c.notifySummaryLocked()
 }
 
-func (c *Conversation) addMessage(msg llm.Message) {
+// addResult adds a tool's result, and the approval of its call, if it needed
+// one.
+func (c *Conversation) addResult(msg llm.Message, a *Approval) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
+	if a != nil {
+		c.approvals[len(c.messageHistory)] = a
+	}
 	c.messageHistory = append(c.messageHistory, msg)
 	c.updated = time.Now()
 	c.saveLocked()
@@ -540,7 +441,7 @@ func (c *Conversation) Pump(ctx context.Context) (retErr error) {
 		c.notifySummaryLocked()
 		c.lock.Unlock()
 
-		resp, tools, err := c.generate(ctx, model, history)
+		resp, b, err := c.generate(ctx, model, history)
 		c.lock.Lock()
 		c.partial = nil
 		c.loading = false
@@ -556,7 +457,7 @@ func (c *Conversation) Pump(ctx context.Context) (retErr error) {
 		}
 
 		for _, tc := range resp.Message.ToolCalls {
-			c.addMessage(callTool(ctx, tools, tc))
+			c.addResult(c.callTool(ctx, b, tc))
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -595,8 +496,9 @@ func (c *Conversation) Cancel() {
 }
 
 // generate gets the model's reply to history, updating the partial reply as it
-// streams in.  It returns the tools that the model might have called, too.
-func (c *Conversation) generate(ctx context.Context, model ModelRef, history []llm.Message) (*llm.ChatResponse, []Tool, error) {
+// streams in.  It returns what it used, too, but for the model itself, which others
+// may be using.
+func (c *Conversation) generate(ctx context.Context, model ModelRef, history []llm.Message) (*llm.ChatResponse, *backend, error) {
 	b, release, err := c.models.acquire(ctx, model)
 	if err != nil {
 		return nil, nil, err
@@ -635,34 +537,48 @@ func (c *Conversation) generate(ctx context.Context, model ModelRef, history []l
 		Tools:     specs,
 	}, updates)
 	<-done
-	return resp, b.tools, err
+	return resp, b, err
 }
 
-// callTool runs a tool call, and returns its result as a message.
-func callTool(ctx context.Context, tools []Tool, tc llm.ToolCall) llm.Message {
+// callTool runs a tool call, once it's approved, if it has to be, and returns
+// its result as a message, and the approval.
+func (c *Conversation) callTool(ctx context.Context, b *backend, tc llm.ToolCall) (llm.Message, *Approval) {
 	result := llm.Message{
 		Role:       llm.Tool,
 		ToolCallID: tc.ID,
 		ToolName:   tc.Name,
 	}
+	i := slices.IndexFunc(b.tools, func(t Tool) bool { return t.Describe().Name == tc.Name })
+	if i < 0 {
+		result.Content = "Error: unknown tool"
+		return result, nil
+	}
+	tool, env := b.tools[i], c.env(b.vision)
 
-	var chosenTool Tool
-	for _, tool := range tools {
-		if tool.Describe().Name == tc.Name {
-			chosenTool = tool
-			break
+	var approval *Approval
+	if rt, ok := tool.(ReviewedTool); ok {
+		action, err := rt.Review(env, tc.Arguments)
+		if err != nil {
+			result.Content = "Error: " + err.Error()
+			return result, nil
+		}
+		if ctx.Err() == nil {
+			approval = c.approve(ctx, tc.Name, action)
+		}
+		switch {
+		case ctx.Err() != nil:
+			result.Content = "Error: the user stopped this before it was done."
+			return result, approval
+		case approval.Decision != decisionAllowed:
+			result.Content = "Error: the user denied this, so it wasn't done."
+			return result, approval
 		}
 	}
-	if chosenTool == nil {
-		result.Content = "Error: unknown tool"
-		return result
-	}
-
-	outputBytes, err := chosenTool.Call(ctx, tc.Arguments)
+	out, err := tool.Call(ctx, env, tc.Arguments)
 	if err != nil {
-		result.Content = "Error while calling tool " + tc.Name + ": " + err.Error()
-		return result
+		result.Content = "Error: " + err.Error()
+		return result, approval
 	}
-	result.Content = string(outputBytes)
-	return result
+	result.Content, result.Images = out.Text, out.Images
+	return result, approval
 }

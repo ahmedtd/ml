@@ -47,7 +47,8 @@ func (*TUICommand) Usage() string {
 	return `Enter sends, and Esc stops a reply, or quits.  Tab goes to the list of
 conversations and back, and Ctrl+N starts a new one.  PgUp, PgDn and the
 mouse wheel scroll.  Ctrl+O opens the system
-prompt and the tools, to edit the prompt if the conversation hasn't started.  There are commands too:
+prompt and the tools, to edit the prompt if the conversation hasn't started.
+Ctrl+Y allows what the model wants to do, when it asks, and Ctrl+X denies it.  There are commands too:
 /model [local|ollama] <name>, /model, which lists them, /image <file>, and /clear.
 
 `
@@ -202,6 +203,17 @@ func (m *Model) refresh() tea.Cmd {
 		}
 	}
 	m.cards = append([]MessageCardModel{m.systemCard(), m.toolsCard()}, makeMessageCards(m.snap.Messages, m.graphics)...)
+	for i, a := range m.snap.Approvals {
+		// After the system prompt and the tools.
+		m.cards[2+i].Approval = approvalView(a)
+	}
+	if a := m.snap.Pending; a != nil {
+		m.cards = append(m.cards, MessageCardModel{
+			Role:     "allow " + a.Tool + "?",
+			Approval: approvalView(a),
+			Content:  a.Detail,
+		})
+	}
 	for _, c := range makeMessageCards(m.snap.Queued, m.graphics) {
 		c.Role += " (queued)"
 		m.cards = append(m.cards, c)
@@ -210,6 +222,25 @@ func (m *Model) refresh() tea.Cmd {
 		return tea.Raw(seqs.String())
 	}
 	return nil
+}
+
+// approvalView is how the approval of an action is going, or went, and the
+// model's justification of it.
+func approvalView(a *Approval) string {
+	var lines []string
+	if a.Justification != "" {
+		lines = append(lines, "the model says: "+a.Justification)
+	}
+	switch {
+	case a.Reviewing:
+		lines = append(lines, "review: …")
+	case a.Verdict != "":
+		lines = append(lines, "review: "+string(a.Verdict)+" – "+a.Reason)
+	}
+	if a.Decision != "" {
+		lines = append(lines, "you "+string(a.Decision)+" this")
+	}
+	return strings.Join(lines, "\n")
 }
 
 // systemCard is the system prompt, as the first message: its start, unless
@@ -391,6 +422,11 @@ func (m *Model) key(key string) (cmd tea.Cmd, handled bool) {
 			return m.toggleSystem(), true
 		}
 		return nil, false
+	case key == "ctrl+y" || key == "ctrl+x":
+		if a := m.snap.Pending; a != nil {
+			m.err = m.convo.Decide(a.ID, key == "ctrl+y")
+		}
+		return nil, true
 	case key == "pgup" || key == "pgdown":
 		pane, _ := m.pane()
 		n := max(pane.Height-1, 1)
@@ -568,7 +604,9 @@ func (m Model) panelView(width int) string {
 			}
 		}
 		detail := "   " + s.Model.Model
-		if s.Pumping {
+		if s.NeedsApproval {
+			detail = "   needs approval"
+		} else if s.Pumping {
 			detail = "   generating…"
 		}
 		lines = append(lines, style.Render(title), statusStyle.Render(truncate(detail, inner)))
@@ -664,6 +702,8 @@ func (m Model) statusView() string {
 			lines[i] = status(lines[i])
 		}
 		return strings.Join(lines[:min(len(lines), max(m.height/2, 1))], "\n")
+	case m.snap.Pending != nil:
+		return errorStyle.Render(truncate("allow "+m.snap.Pending.Tool+"?  ctrl+y allows it, ctrl+x denies it, esc stops", width))
 	case m.snap.Loading:
 		return status("waiting for the model… (esc to stop)")
 	case m.snap.Pumping:
@@ -742,6 +782,8 @@ type MessageCardModel struct {
 	Role string
 
 	Thinking string
+	// Approval is about the approval of an action, if there was one.
+	Approval string
 	Content  string
 	// Images are the message's images, shown as text.
 	Images []string
@@ -766,6 +808,9 @@ func (m MessageCardModel) View(width int) string {
 	sections = append(sections, m.Images...)
 	if m.Thinking != "" {
 		sections = append(sections, thinkingStyle.Render(fill(m.Thinking)))
+	}
+	if m.Approval != "" {
+		sections = append(sections, statusStyle.Render(fill(m.Approval)))
 	}
 	if m.Content != "" {
 		content := fill(m.Content)

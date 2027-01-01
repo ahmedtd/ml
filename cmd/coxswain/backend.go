@@ -86,7 +86,7 @@ func (c *modelFlags) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.model, "model", "", `new conversations' model: with -backend local, hf:<name> for one from Hugging Face, or ollama:<name> for one in Ollama's store (default "hf:Qwen/Qwen3-4B"); with -backend ollama, its name on the server (default "gemma4:12b")`)
 	f.BoolVar(&c.think, "think", true, "let models reason before they answer, if they can")
 	f.IntVar(&c.maxTokens, "max-tokens", 0, "the most tokens in a reply; 0 is as many as fit in the context")
-	f.IntVar(&c.maxContext, "context", 8192, "the most tokens in a chat, with local models")
+	f.IntVar(&c.maxContext, "context", 32768, "the most tokens in a chat, with local models")
 	c.accel = accel.Flag(f)
 	f.BoolVar(&c.fp32, "fp32", false, "with local models, run prompts in fp32 even if the GPU has fast bf16 hardware (slower)")
 }
@@ -162,7 +162,7 @@ type modelInfo struct {
 func newModels(flags *modelFlags) *models {
 	return &models{
 		flags: flags,
-		tools: []Tool{&HTTPTool{}},
+		tools: []Tool{ReadFileTool{}, EditFileTool{}, BashTool{}, &HTTPTool{}},
 		turn:  make(chan struct{}, 1),
 		used:  map[ModelRef]modelInfo{},
 	}

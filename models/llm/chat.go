@@ -24,7 +24,8 @@ type Message struct {
 	Role    Role
 	Content string
 	// Images are pictures in a message from the user, which the model
-	// sees before its Content. A Chatter whose model can't see them
+	// sees before its Content, or in a tool's result, which it sees after
+	// it. A Chatter whose model can't see them
 	// returns ErrImagesUnsupported.
 	Images []Image
 	// Thinking is an assistant's reasoning before its Content. As the

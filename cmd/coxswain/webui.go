@@ -139,6 +139,7 @@ func newWebUI(ctx context.Context, sessions *Sessions, files fs.FS) *webUI {
 	conversation("GET /images/{image}", ui.serveImage)
 	conversation("POST /messages", ui.serveSend)
 	conversation("POST /stop", ui.serveStop)
+	conversation("POST /decision", ui.serveDecide)
 	conversation("PUT /system", ui.serveSetSystem)
 	conversation("PUT /model", ui.serveSetModel)
 	// The model can make HTTP requests, so no other site that the browser
@@ -261,7 +262,9 @@ type webSummary struct {
 	Model      string    `json:"model"`
 	Updated    time.Time `json:"updated"`
 	Generating bool      `json:"generating"`
-	Purpose    string    `json:"purpose,omitzero"` // of a sub-conversation
+	// NeedsApproval is whether it's waiting for the user's approval.
+	NeedsApproval bool   `json:"needsApproval"`
+	Purpose       string `json:"purpose,omitzero"` // of a sub-conversation
 }
 
 type webConversation struct {
@@ -272,6 +275,7 @@ type webConversation struct {
 	Model   ModelRef `json:"model"`
 	// BlindModel is whether the model is known not to see images.
 	BlindModel bool   `json:"blindModel"`
+	Dir        string `json:"dir"`
 	ScratchDir string `json:"scratchDir"`
 	System     string `json:"system"`
 	// Tools are those that the model is given, along with System, and
@@ -284,6 +288,8 @@ type webConversation struct {
 	// Messages replace the page's from index Start on.
 	Start    int          `json:"start"`
 	Messages []webMessage `json:"messages"`
+	// Pending is the action that's waiting for approval, if there is one.
+	Pending *Approval `json:"pending"`
 	// Queued are to be submitted after the reply being generated.
 	Queued []webMessage `json:"queued"`
 
@@ -312,6 +318,8 @@ type webMessage struct {
 	ToolCalls []webToolCall `json:"toolCalls"`
 	// ToolName is the tool that a tool's message is the result of.
 	ToolName string `json:"toolName"`
+	// Approval is that of the call it's the result of, if it needed one.
+	Approval *Approval `json:"approval,omitempty"`
 }
 
 type webToolCall struct {
@@ -358,7 +366,9 @@ func (ui *webUI) webConversation(c *Conversation, s Snapshot, start int) *webCon
 		Purpose:    c.purpose,
 		Model:      s.Model,
 		BlindModel: known && !can,
+		Dir:        c.dir,
 		ScratchDir: c.ScratchDir(),
+		Pending:    s.Pending,
 		System:     s.System,
 		Started:    s.Started,
 		Start:      start,
@@ -366,6 +376,9 @@ func (ui *webUI) webConversation(c *Conversation, s Snapshot, start int) *webCon
 		Queued:     toWebMessages(s.Queued),
 		Generating: s.Pumping,
 		Loading:    s.Loading,
+	}
+	for i := range wc.Messages {
+		wc.Messages[i].Approval = s.Approvals[start+i]
 	}
 	specs, err := toolSpecs(tools)
 	if err != nil {
@@ -389,7 +402,7 @@ func (ui *webUI) webConversation(c *Conversation, s Snapshot, start int) *webCon
 func toWebSummaries(sums []Summary) []webSummary {
 	list := []webSummary{}
 	for _, s := range sums {
-		list = append(list, webSummary{ID: s.ID, Title: s.Title, Model: s.Model.Model, Updated: s.Updated, Generating: s.Pumping, Purpose: s.Purpose})
+		list = append(list, webSummary{ID: s.ID, Title: s.Title, Model: s.Model.Model, Updated: s.Updated, Generating: s.Pumping, NeedsApproval: s.NeedsApproval, Purpose: s.Purpose})
 	}
 	return list
 }
@@ -505,6 +518,21 @@ func (ui *webUI) serveSend(w http.ResponseWriter, r *http.Request, c *Conversati
 
 func (ui *webUI) serveStop(w http.ResponseWriter, r *http.Request, c *Conversation) {
 	c.Cancel()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (ui *webUI) serveDecide(w http.ResponseWriter, r *http.Request, c *Conversation) {
+	var req struct {
+		ID    string `json:"id"` // of the Approval
+		Allow bool   `json:"allow"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := c.Decide(req.ID, req.Allow); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
