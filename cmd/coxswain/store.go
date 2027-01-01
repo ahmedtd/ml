@@ -44,7 +44,6 @@ type storedConversation struct {
 	Purpose string    `json:"purpose,omitzero"`
 	Model   ModelRef  `json:"model"`
 	System  string    `json:"system"`
-	Dir     string    `json:"dir"` // the working directory
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`
 }

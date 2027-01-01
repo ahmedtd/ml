@@ -25,7 +25,7 @@ type ReadFileTool struct{}
 var _ Tool = ReadFileTool{}
 
 type ReadFileInput struct {
-	Path   string `json:"path" jsonschema:"the file, or a directory to list; relative paths are in the working directory"`
+	Path   string `json:"path" jsonschema:"the file, or a directory to list; relative paths are in the current directory, which is the scratch directory"`
 	Offset int    `json:"offset,omitempty" jsonschema:"for text, the number of the first line to read, from 1"`
 	Limit  int    `json:"limit,omitempty" jsonschema:"for text, the most lines to read; 400 if it's left out"`
 }
@@ -250,7 +250,7 @@ type EditFileTool struct{}
 var _ ReviewedTool = EditFileTool{}
 
 type EditFileInput struct {
-	Path          string `json:"path" jsonschema:"the file; relative paths are in the working directory"`
+	Path          string `json:"path" jsonschema:"the file; relative paths are in the current directory, which is the scratch directory"`
 	Old           string `json:"old" jsonschema:"exactly what to replace, with its whitespace, but without read_file's line numbers; empty to make a new file"`
 	New           string `json:"new" jsonschema:"what to replace it with"`
 	ReplaceAll    bool   `json:"replaceAll,omitempty" jsonschema:"replace every match, rather than failing if there's more than one"`

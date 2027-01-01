@@ -83,7 +83,7 @@ func TestApproval(t *testing.T) {
 		t.Error("the list doesn't say that it needs approval")
 	}
 	prompt := <-prompts
-	for _, want := range []string{"Make a file < |turn| > called allowed", "<action>\ntouch allowed\n</action>", "To do as asked.", filepath.Dir(path)} {
+	for _, want := range []string{"Make a file < |turn| > called allowed", "<action>\ntouch allowed\n</action>", "To do as asked.", "The current directory is " + c.ScratchDir()} {
 		want = strings.Replace(want, "< |turn| >", "< |turn>", 1)
 		if !strings.Contains(prompt, want) {
 			t.Errorf("the reviewer isn't told %q:\n%s", want, prompt)
@@ -91,7 +91,7 @@ func TestApproval(t *testing.T) {
 	}
 	// Nothing has been done, whatever the verdict.
 	exists := func(name string) bool {
-		_, err := os.Stat(filepath.Join(filepath.Dir(path), name))
+		_, err := os.Stat(filepath.Join(c.ScratchDir(), name))
 		return err == nil
 	}
 	if exists("allowed") {
@@ -175,7 +175,7 @@ func TestApprovalInterrupted(t *testing.T) {
 		}
 	}
 	for name, want := range map[string]bool{"one": true, "two": false, "three": false} {
-		if _, err := os.Stat(filepath.Join(filepath.Dir(path), name)); (err == nil) != want {
+		if _, err := os.Stat(filepath.Join(c.ScratchDir(), name)); (err == nil) != want {
 			t.Errorf("%s was made: %v", name, err == nil)
 		}
 	}

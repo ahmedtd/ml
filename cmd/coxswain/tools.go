@@ -33,10 +33,9 @@ type ReviewedTool interface {
 
 // ToolEnv is what a conversation's tools work with.
 type ToolEnv struct {
-	// Dir is the directory that relative paths are in, and commands run in.
+	// Dir is the conversation's current directory, which relative paths are
+	// in, and commands start in.  It's for temporary files.
 	Dir string
-	// Scratch is a directory for temporary files.
-	Scratch string
 	// Vision is whether the model can see images.
 	Vision bool
 }
@@ -115,7 +114,7 @@ func (env ToolEnv) path(name string) (string, error) {
 	if name == "" {
 		return "", errors.New("the path is empty")
 	}
-	if rest, ok := strings.CutPrefix(name, "~/"); ok {
+	if rest, ok := strings.CutPrefix(name, "~"); ok && (rest == "" || rest[0] == '/') {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err

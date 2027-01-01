@@ -7,8 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -22,13 +20,11 @@ import (
 type sessionFlags struct {
 	models modelFlags
 	db     string
-	dir    string
 }
 
 func (c *sessionFlags) SetFlags(f *flag.FlagSet) {
 	c.models.SetFlags(f)
 	f.StringVar(&c.db, "db", defaultDBPath(), "the BoltDB file that conversations are saved in")
-	f.StringVar(&c.dir, "dir", ".", "new conversations' working directory, where their tools work")
 }
 
 // open returns the Sessions that the flags describe.  They must be closed.
@@ -37,21 +33,12 @@ func (c *sessionFlags) open() (*Sessions, error) {
 	if err != nil {
 		return nil, err
 	}
-	dir, err := filepath.Abs(c.dir)
-	if err != nil {
-		return nil, err
-	}
-	if st, err := os.Stat(dir); err != nil {
-		return nil, err
-	} else if !st.IsDir() {
-		return nil, fmt.Errorf("-dir %s isn't a directory", dir)
-	}
 	st, err := openStore(c.db)
 	if err != nil {
 		return nil, err
 	}
 	m := newModels(&c.models)
-	s, err := newSessions(m, st, ref, dir)
+	s, err := newSessions(m, st, ref)
 	if err != nil {
 		st.close()
 		return nil, err
@@ -69,7 +56,6 @@ type Sessions struct {
 	models       modelSource
 	store        *store
 	defaultModel ModelRef
-	dir          string // of new conversations
 	// cleanup releases what open made, after everything has stopped.
 	cleanup func()
 
@@ -92,7 +78,7 @@ type Sessions struct {
 	changed   chan struct{}
 }
 
-func newSessions(models modelSource, st *store, defaultModel ModelRef, dir string) (*Sessions, error) {
+func newSessions(models modelSource, st *store, defaultModel ModelRef) (*Sessions, error) {
 	list, err := st.list()
 	if err != nil {
 		return nil, fmt.Errorf("while reading the saved conversations: %w", err)
@@ -101,7 +87,6 @@ func newSessions(models modelSource, st *store, defaultModel ModelRef, dir strin
 		models:       models,
 		store:        st,
 		defaultModel: defaultModel,
-		dir:          dir,
 		cleanup:      func() {},
 		saved:        map[string]storedConversation{},
 		opened:       map[string]*Conversation{},
@@ -197,7 +182,6 @@ func (s *Sessions) New() *Conversation {
 	c := newConversation(s.models, storedConversation{
 		ID:      uuid.New().String(),
 		Model:   s.defaultModel,
-		Dir:     s.dir,
 		Created: now,
 		Updated: now,
 	}, nil)

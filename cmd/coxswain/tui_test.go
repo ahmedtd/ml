@@ -168,7 +168,7 @@ func TestTUIConversations(t *testing.T) {
 		v += view()
 		m = tuiKeys(t, m, "pgdown")
 	}
-	has(v, "The working directory is", "Make an HTTP request.", `"textBody"`)
+	has(v, "The current directory is", "Make an HTTP request.", `"textBody"`)
 	has(view(), "assistant> One.")
 	m = tuiKeys(t, m, "pgup")
 	if v := view(); strings.Contains(v, "One.") {

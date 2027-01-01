@@ -27,7 +27,7 @@ func testSessions(t *testing.T, models *fakeModels, path string) *Sessions {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := newSessions(models, st, testModel, filepath.Dir(path))
+	s, err := newSessions(models, st, testModel)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func testSessions(t *testing.T, models *fakeModels, path string) *Sessions {
 	t.Cleanup(func() {
 		s.Close()
 		for _, sum := range s.List() {
-			os.Remove((&Conversation{id: sum.ID}).ScratchDir())
+			os.RemoveAll((&Conversation{id: sum.ID}).ScratchDir())
 		}
 	})
 	return s

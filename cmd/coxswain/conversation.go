@@ -34,14 +34,16 @@ Be resourceful.  When a question needs counting, calculating or searching, write
 
 Don't assume: check.  Read the code before describing it.  Run the tests before and after a change.  Measure before saying that something is faster.  If you couldn't check something, say so.
 
-Stay in bounds.  Change files in the working directory only as the user's request needs.  Put everything else, such as helper programs, test data and notes, in the scratch directory.  Don't touch anything elsewhere unless the user asks.
+Stay in bounds.  Your current directory is a scratch directory, made for this conversation: put helper programs, test data and notes there.  The user's own files, such as their projects, are elsewhere, so use absolute paths for them, and start commands that work on a project with cd and its path.  Change them only as the user's request needs.  If the user hasn't said where their project is, ask, rather than searching for it.
 
 If a call is denied, don't try to get the same effect another way.  Say what you need and why, and ask.
+
+When writing code for the user's project, follow the existing conventions of the project.  Follow standard software engineering best practices: keep code structured for future extensibility (within reason), write and run tests (idiomatic for the language or framework of the project you are working on) to verify your changes.
 
 When you're done, say briefly what you did, what you checked, and what's left.`
 
 func newSystemPrompt(env ToolEnv) string {
-	return defaultSystemPrompt + fmt.Sprintf("\n\nThe working directory is %s.  The scratch directory is %s.", env.Dir, env.Scratch)
+	return defaultSystemPrompt + fmt.Sprintf("\n\nThe current directory is %s.", env.Dir)
 }
 
 // Conversation is a chat between the user and a model, which may call tools.
@@ -56,7 +58,6 @@ type Conversation struct {
 	// of, or "", and purpose what it's for: see subSpec.  configure is too.
 	parent, purpose string
 	configure       func(b *backend)
-	dir             string // the working directory
 	// review, if set, gives a model's opinion of an action.
 	review func(ctx context.Context, c *Conversation, a Approval) (Verdict, string, error)
 	// initialModel and initialSystem are what a new one started with.
@@ -123,7 +124,6 @@ func newConversation(models modelSource, c storedConversation, msgs []llm.Messag
 		parent:         c.Parent,
 		purpose:        c.Purpose,
 		title:          title,
-		dir:            c.Dir,
 		approvals:      map[int]*Approval{},
 		created:        c.Created,
 		models:         models,
@@ -136,8 +136,10 @@ func newConversation(models modelSource, c storedConversation, msgs []llm.Messag
 	}
 }
 
-// ScratchDir is a directory for the conversation's temporary files, which
-// exists once the user has sent a message.  A sub-conversation's is its
+// ScratchDir is the conversation's current directory, which its tools work in,
+// and which is for its temporary files.  It exists once the user has sent a
+// message.  It has nothing to do with this process's current directory, since
+// conversations can be about different projects.  A sub-conversation's is its
 // parent's.
 func (c *Conversation) ScratchDir() string {
 	return filepath.Join("/tmp", "coxswain-"+cmp.Or(c.parent, c.id))
@@ -145,7 +147,7 @@ func (c *Conversation) ScratchDir() string {
 
 // env is what its tools work with.
 func (c *Conversation) env(vision bool) ToolEnv {
-	return ToolEnv{Dir: c.dir, Scratch: c.ScratchDir(), Vision: vision}
+	return ToolEnv{Dir: c.ScratchDir(), Vision: vision}
 }
 
 // makeScratchDir makes ScratchDir, if it isn't there: the system may have
@@ -252,7 +254,6 @@ func (c *Conversation) storedLocked() storedConversation {
 		Purpose: c.purpose,
 		Model:   c.model,
 		System:  c.system,
-		Dir:     c.dir,
 		Created: c.created,
 		Updated: c.updated,
 	}

@@ -275,7 +275,6 @@ type webConversation struct {
 	Model   ModelRef `json:"model"`
 	// BlindModel is whether the model is known not to see images.
 	BlindModel bool   `json:"blindModel"`
-	Dir        string `json:"dir"`
 	ScratchDir string `json:"scratchDir"`
 	System     string `json:"system"`
 	// Tools are those that the model is given, along with System, and
@@ -366,7 +365,6 @@ func (ui *webUI) webConversation(c *Conversation, s Snapshot, start int) *webCon
 		Purpose:    c.purpose,
 		Model:      s.Model,
 		BlindModel: known && !can,
-		Dir:        c.dir,
 		ScratchDir: c.ScratchDir(),
 		Pending:    s.Pending,
 		System:     s.System,

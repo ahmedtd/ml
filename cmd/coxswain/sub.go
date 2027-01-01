@@ -44,7 +44,6 @@ func (s *Sessions) runSub(ctx context.Context, parent *Conversation, spec subSpe
 		Purpose: spec.purpose,
 		Model:   parent.Snapshot().Model,
 		System:  spec.system,
-		Dir:     parent.dir,
 		Created: now,
 		Updated: now,
 	}, nil)

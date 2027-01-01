@@ -17,7 +17,7 @@ func testEnv(t *testing.T) ToolEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ToolEnv{Dir: dir, Scratch: dir, Vision: true}
+	return ToolEnv{Dir: dir, Vision: true}
 }
 
 func write(t *testing.T, env ToolEnv, name, content string) string {
@@ -188,6 +188,7 @@ func TestEditFile(t *testing.T) {
 }
 
 func TestBash(t *testing.T) {
+	t.Setenv("OLDPWD", "/")
 	env := testEnv(t)
 	run := func(ctx context.Context, in BashToolInput) string {
 		t.Helper()
@@ -202,7 +203,7 @@ func TestBash(t *testing.T) {
 		"pwd; echo oops >&2":              "exit status 0\n" + env.Dir + "\noops",
 		"echo hi\nexit 3":                 "exit status 3\nhi",
 		"true":                            "exit status 0\n(no output)",
-		`echo "$COXSWAIN_SCRATCH"`:        "exit status 0\n" + env.Scratch,
+		`echo "[$OLDPWD]"`:                "exit status 0\n[]",
 		"cat":                             "exit status 0\n(no output)", // no input
 		"(echo x > /dev/tty) 2>/dev/null": "exit status 1\n(no output)", // or terminal
 		" ":                               "error: the command is empty",
@@ -255,6 +256,11 @@ func TestReplacedFiles(t *testing.T) {
 	write(t, env, "full", "x")
 	write(t, env, "a b", "x")
 	write(t, env, "empty", "")
+	if err := os.Mkdir(env.Dir+"/sub", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, env, "sub/inner", "x")
+	t.Setenv("HOME", env.Dir)
 	for command, want := range map[string]int{
 		"echo hi > full":                    1,
 		"cat <<'EOF' >full\nfull > x\nEOF":  1,
@@ -266,6 +272,17 @@ func TestReplacedFiles(t *testing.T) {
 		"echo > empty; echo > new":          0,
 		"make >&2; make &> /dev/null":       0,
 		"cat full":                          0,
+		"cd sub && echo > inner":            1,
+		"cd sub && echo > full":             0,
+		"cd sub\ncd ..\necho > full":        1,
+		"cd " + env.Dir + "/sub; > inner":   1,
+		"cd 'sub' && echo > ../full":        1,
+		"cd ~/sub && echo > inner":          1,
+		"cd \"$HOME/sub\" && echo > inner":  1,
+		"cd ~ && echo > full":               1,
+		"cd $X && echo > full":              0,
+		"echo > full && cd sub":             1,
+		"echo abcd sub > full":              1,
 	} {
 		if got := replacedFiles(env, command); len(got) != want {
 			t.Errorf("%q: %q, want %d", command, got, want)

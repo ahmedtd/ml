@@ -273,7 +273,7 @@ const App = () => {
                e('button', {type: 'button', className: 'menu', 'aria-expanded': sidebarOpen,
                             onClick: () => setSidebarOpen(open => !open)}, 'Conversations'),
                state ? e(ModelButton, {key: id, id, model: state.model, disabled: state.generating || Boolean(state.parent)}) : null,
-               state ? e('span', {className: 'scratch', title: `Working directory: ${state.dir}\nScratch directory: ${state.scratchDir}`}, state.dir) : null),
+               state ? e('span', {className: 'scratch', title: 'The current directory of its tools, for temporary files'}, state.scratchDir) : null),
              // Keyed by conversation, so that nothing of one is left in the next.
              state ? e(Conversation, {key: id, state, subs, onError: setProblem}) : e('main', {}),
              e('footer', {},

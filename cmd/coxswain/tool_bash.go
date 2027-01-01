@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -28,11 +29,11 @@ const (
 	maxBashTimeout = 600 * time.Second
 )
 
-const BashToolDescription = `Run a command with bash, in the working directory.
+const BashToolDescription = `Run a command with bash.
 
-Each call is a new shell, so variables and directory changes don't last.  It has no terminal or input.  Processes left in the background are stopped when it ends.
+It starts in the current directory, which is the scratch directory.  To work on a project elsewhere, start the command with cd and the project's absolute path.  Each call is a new shell, so variables and directory changes don't last.  It has no terminal or input.  Processes left in the background are stopped when it ends.
 
-The user may be asked to approve it, so do one thing at a time, and prefer commands whose effects are plain.  To make or change files in the working directory, use edit_file instead: writing to one with > or cat would replace what's there.  To run Go code, write it to a file in the scratch directory and use "go run".
+The user may be asked to approve it, so do one thing at a time, and prefer commands whose effects are plain.  To make or change files in a project, use edit_file instead: writing to one with > or cat would replace what's there.  To run Go code, write it to a file in the scratch directory and use "go run".
 
 The result is the exit status, and then the output and errors together.  If there's a lot, the middle is left out.
 `
@@ -68,18 +69,32 @@ func (t BashTool) Review(env ToolEnv, input []byte) (Action, error) {
 }
 
 // redirection matches where a command writes its output to a file, replacing
-// it: > file, but not >> file or >&2.
-var redirection = regexp.MustCompile(`(?:^|[^>])>\|?[ \t]*("[^"]*"|'[^']*'|[^\s;&|<>()"']+)`)
+// it, with the file in group 1: > file, but not >> file or >&2.  It also
+// matches where a command changes directory, with the directory in group 2.
+var redirection = regexp.MustCompile(`(?:^|[^>])>\|?[ \t]*("[^"]*"|'[^']*'|[^\s;&|<>()"']+)` +
+	`|(?:^|[\n;&|({])[ \t]*cd[ \t]+(?:--[ \t]+)?("[^"]*"|'[^']*'|[^\s;&|<>()"']+)`)
 
 // replacedFiles lists the files that are there, with something in them, that a
-// command's redirections would replace.  It doesn't find them all: names that
-// have variables in them, or after a cd, say, or what other commands replace.
+// command's redirections would replace.  It follows cd, but it isn't a shell: it
+// doesn't find names that have variables in them, say, or know that a cd in
+// parentheses ends with them, or find what other commands replace.
 func replacedFiles(env ToolEnv, command string) []string {
 	var facts []string
 	seen := map[string]bool{}
 	for _, m := range redirection.FindAllStringSubmatch(command, -1) {
-		path, err := env.path(strings.Trim(m[1], `"'`))
-		if err != nil || seen[path] {
+		name := strings.Trim(cmp.Or(m[1], m[2]), `"'`)
+		if rest, ok := strings.CutPrefix(name, "$HOME"); ok {
+			name = "~" + rest
+		}
+		path, err := env.path(name)
+		if err != nil {
+			continue
+		}
+		if m[2] != "" {
+			env.Dir = path
+			continue
+		}
+		if seen[path] {
 			continue
 		}
 		seen[path] = true
@@ -99,7 +114,8 @@ func (t BashTool) Call(ctx context.Context, env ToolEnv, input []byte) (ToolResu
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, "bash", "-c", in.Command)
 	cmd.Dir = env.Dir
-	cmd.Env = append(os.Environ(), "COXSWAIN_SCRATCH="+env.Scratch)
+	// The directories that this process is and was in aren't its business.
+	cmd.Env = append(cmd.Environ(), "OLDPWD=")
 	out := &clippedBuffer{}
 	cmd.Stdout, cmd.Stderr = out, out
 	// A session of its own, so that it can't use the terminal that this
