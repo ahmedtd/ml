@@ -3,11 +3,9 @@
 // Package mtlops implements tensor operations on Apple GPUs with Metal
 // directly, without WebGPU.
 //
-// Like vkops, it runs the same WGSL kernels as wgpuops (see wgpuops.Kernels),
-// translated to MSL by gogpu/naga, and kernels of its own, written in MSL,
-// that WebGPU can't express: products on Metal 4's tensor ops, which run on
-// M5's neural accelerators (see tensorops.go).  Its host code for the
-// operations is vkops's (ops.go, transformer.go and weights.go are copies).
+// Its kernels are written in MSL (see catalog.go, and the kernels directory),
+// including products on Metal 4's tensor ops, which run on M5's neural
+// accelerators (see tensorops.go).
 // See package mtl for how it calls Metal, without cgo.
 //
 // Tensors live in buffers in memory the host and GPU share, which the host
@@ -29,7 +27,6 @@ import (
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/mtlops/mtl"
 	"github.com/ahmedtd/ml/toolbox/tensor"
-	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
 // ErrNoDevice is returned by NewAccelerator if there's no Metal device.
@@ -62,7 +59,7 @@ type device struct {
 }
 
 // maxWorkgroups is the most threadgroups a dispatch has along each
-// dimension: WebGPU's limit, which the WGSL kernels are written for.
+// dimension.  Metal has no such limit, but the kernels index them with u32.
 const maxWorkgroups = 65535
 
 // Accelerator holds a Metal device, the compute pipelines for each
@@ -102,8 +99,8 @@ type Accelerator struct {
 	// the tensor-op kernels' operands.
 	toBF16Q quantKernels
 	dequant *buffer
-	// toF32Q convert block-quantized tensors to float32, into dequant32:
-	// for F8B128, whose float32 scales BF16 would round.
+	// toF32Q converts F8B128 tensors to float32, into dequant32, since BF16
+	// would round their float32 scales.
 	toF32Q           quantKernels
 	dequant32        *buffer
 	djdw             *kernel
@@ -131,6 +128,8 @@ type Accelerator struct {
 	activationBackprop   *kernel
 	matmul               *kernel
 	matmulSmall          *kernel
+	matmulRows           *kernel
+	matmulRowsTransB     *kernel
 	permute              *kernel
 	softmax              *kernel
 	softmaxBackprop      *kernel
@@ -143,7 +142,7 @@ type Accelerator struct {
 	deltaRuleState       *kernel
 	lstm                 *kernel
 
-	// denseBig are the variants of wgpuops's dense-big kernel, by format
+	// denseBig are the variants of the dense_big kernel, by format
 	// of w.  Dense decodes block-quantized w to BF16 first, or else uses
 	// denseQ.
 	denseBig weightKernels
@@ -231,26 +230,12 @@ func NewAccelerator(opts *Options) (_ *Accelerator, retErr error) {
 		return nil, err
 	}
 
-	srcs := transferSources()
-	for _, k := range wgpuops.Kernels() {
-		if !k.Coop || dev.coop {
-			srcs = append(srcs, source{Kernel: k})
-		}
-	}
+	libs := libraries()
 	if dev.coop {
-		coop := coopSources(dev)
-		if len(coop) == 0 {
-			dev.coop = false
-		}
-		srcs = append(srcs, coop...)
+		libs = append(libs, tensorOpLibraries()...)
 	}
-	ks, err := newKernels(md, srcs)
-	for _, k := range ks {
-		if k != nil {
-			// Close releases them, if there was an error.
-			acc.kernels[k.label] = k
-		}
-	}
+	// Close releases the kernels, if there was an error.
+	acc.kernels, err = newKernels(md, libs)
 	if err != nil {
 		return nil, err
 	}
@@ -275,56 +260,58 @@ func (acc *Accelerator) assignKernels() error {
 		dst   **kernel
 		label string
 	}{
-		{&acc.fill.fill, "mtl-fill"},
-		{&acc.fill.copy, "mtl-copy"},
-		{&acc.denseBig.f32, "dense-big"},
-		{&acc.denseBig.f16, "dense-big-f16"},
-		{&acc.denseBig.bf16, "dense-big-bf16"},
-		{&acc.denseBig.f8, "dense-big-f8"},
+		{&acc.fill.fill, "fill"},
+		{&acc.fill.copy, "copy_words"},
+		{&acc.denseBig.f32, "dense_big"},
+		{&acc.denseBig.f16, "dense_big_f16"},
+		{&acc.denseBig.bf16, "dense_big_bf16"},
+		{&acc.denseBig.f8, "dense_big_f8"},
 		{&acc.gemvF32, "gemv"},
-		{&acc.gemvF16, "gemv-f16"},
-		{&acc.gemvBF16, "gemv-bf16"},
-		{&acc.gemvF8, "gemv-f8"},
-		{&acc.djdxF16, "djdx-f16"},
-		{&acc.embeddingF16, "embedding-f16"},
-		{&acc.djdxBF16, "djdx-bf16"},
-		{&acc.embeddingBF16, "embedding-bf16"},
-		{&acc.djdxF8, "djdx-f8"},
-		{&acc.embeddingF8, "embedding-f8"},
+		{&acc.gemvF16, "gemv_f16"},
+		{&acc.gemvBF16, "gemv_bf16"},
+		{&acc.gemvF8, "gemv_f8"},
+		{&acc.djdxF16, "djdx_f16"},
+		{&acc.embeddingF16, "embedding_f16"},
+		{&acc.djdxBF16, "djdx_bf16"},
+		{&acc.embeddingBF16, "embedding_bf16"},
+		{&acc.djdxF8, "djdx_f8"},
+		{&acc.embeddingF8, "embedding_f8"},
 		{&acc.djdw, "djdw"},
 		{&acc.djdx, "djdx"},
-		{&acc.colSumAccumulate, "col-sum-accumulate"},
-		{&acc.colSumPartial, "col-sum-partial"},
+		{&acc.colSumAccumulate, "col_sum_accumulate"},
+		{&acc.colSumPartial, "col_sum_partial"},
 		{&acc.conv2d, "conv2d"},
-		{&acc.conv2dDjdw, "conv2d-djdw"},
-		{&acc.conv2dDjdx, "conv2d-djdx"},
+		{&acc.conv2dDjdw, "conv2d_djdw"},
+		{&acc.conv2dDjdx, "conv2d_djdx"},
 		{&acc.add, "add"},
-		{&acc.addInto, "add-into"},
+		{&acc.addInto, "add_into"},
 		{&acc.copy, "copy"},
 		{&acc.relu, "relu"},
-		{&acc.reluBackprop, "relu-backprop"},
-		{&acc.crossEntropyGrad, "cross-entropy-grad"},
+		{&acc.reluBackprop, "relu_backprop"},
+		{&acc.crossEntropyGrad, "cross_entropy_grad"},
 		{&acc.adam, "adam"},
 		{&acc.embedding, "embedding"},
-		{&acc.embeddingDjdw, "embedding-djdw"},
-		{&acc.addBroadcast, "add-broadcast"},
+		{&acc.embeddingDjdw, "embedding_djdw"},
+		{&acc.addBroadcast, "add_broadcast"},
 		{&acc.mul, "mul"},
-		{&acc.mulAddInto, "mul-add-into"},
-		{&acc.colSumProductPartial, "col-sum-product-partial"},
+		{&acc.mulAddInto, "mul_add_into"},
+		{&acc.colSumProductPartial, "col_sum_product_partial"},
 		{&acc.activation, "activation"},
-		{&acc.activationBackprop, "activation-backprop"},
+		{&acc.activationBackprop, "activation_backprop"},
 		{&acc.matmul, "matmul"},
-		{&acc.matmulSmall, "matmul-small"},
+		{&acc.matmulSmall, "matmul_small"},
+		{&acc.matmulRows, "matmul_rows"},
+		{&acc.matmulRowsTransB, "matmul_rows_transb"},
 		{&acc.permute, "permute"},
 		{&acc.softmax, "softmax"},
-		{&acc.softmaxBackprop, "softmax-backprop"},
+		{&acc.softmaxBackprop, "softmax_backprop"},
 		{&acc.normalize, "normalize"},
-		{&acc.normalizeMul, "normalize-mul"},
-		{&acc.normalizeBackprop, "normalize-backprop"},
+		{&acc.normalizeMul, "normalize_mul"},
+		{&acc.normalizeBackprop, "normalize_backprop"},
 		{&acc.slice, "slice"},
 		{&acc.rope, "rope"},
-		{&acc.deltaRule, "delta-rule"},
-		{&acc.deltaRuleState, "delta-rule-state"},
+		{&acc.deltaRule, "delta_rule"},
+		{&acc.deltaRuleState, "delta_rule_state"},
 		{&acc.lstm, "lstm"},
 	} {
 		*f.dst = get(f.label)
@@ -337,25 +324,25 @@ func (acc *Accelerator) assignKernels() error {
 		{&acc.djdxQ, "djdx"},
 		{&acc.embeddingQ, "embedding"},
 		{&acc.gemvQ, "gemv"},
-		{&acc.toBF16Q, "to-bf16"},
-		{&acc.toF32Q, "to-f32"},
+		{&acc.toBF16Q, "to_bf16"},
 	} {
 		*q.dst = quantKernels{}
-		for _, dtype := range wgpuops.QuantDTypes() {
-			(*q.dst)[dtype] = get(q.label + "-" + dtype.String())
+		for _, dtype := range quantDTypes {
+			(*q.dst)[dtype] = get(q.label + "_" + dtype.String())
 		}
 	}
+	acc.toF32Q = quantKernels{tensor.F8B128: get("to_f32_F8B128")}
 	if acc.dev.coop {
 		for f, name := range denseNames {
-			acc.coop.dense[f] = get("coop-" + name)
+			acc.coop.dense[f] = get("coop_" + name)
 		}
-		acc.coop.matmul = get("coop-matmul")
-		acc.coop.matmulTransB = get("coop-matmul-transb")
-		acc.coop.softmax = get("softmax-bf16")
+		acc.coop.matmul = get("coop_matmul")
+		acc.coop.matmulTransB = get("coop_matmul_transb")
+		acc.coop.softmax = get("softmax_bf16")
 		acc.coop.toBF16 = weightKernels{
-			f32:   get("f32-to-bf16"),
-			f16:   get("f16-to-bf16"),
-			f8:    get("f8-to-bf16"),
+			f32:   get("f32_to_bf16"),
+			f16:   get("f16_to_bf16"),
+			f8:    get("f8_to_bf16"),
 			quant: acc.toBF16Q,
 		}
 	}
@@ -668,16 +655,16 @@ func (acc *Accelerator) scratch(key string, refs []*buffer, n int) (*buffer, err
 }
 
 // run records a dispatch of k over grid g, with bufs bound in order and then
-// the params (bound as bytes).  dynamic is for wgpuops's callers' sake:
+// the params (bound as bytes).  dynamic is unused:
 // params are copied into the command buffer, so whether they change from
 // call to call doesn't matter.
 func (acc *Accelerator) run(k *kernel, g grid, bufs []*buffer, params []uint32, dynamic bool) error {
 	_ = dynamic
+	if len(bufs) != len(k.buffers) {
+		return fmt.Errorf("%s: %d buffers, want %d", k.label, len(bufs), len(k.buffers))
+	}
 	if err := k.checkAliasing(bufs); err != nil {
 		return err
-	}
-	if len(bufs)+1 != len(k.bindings) {
-		return fmt.Errorf("%s: %d buffers for %d bindings", k.label, len(bufs), len(k.bindings))
 	}
 	if g.x == 0 || g.y == 0 || g.z == 0 {
 		return nil
@@ -708,14 +695,6 @@ func (acc *Accelerator) run(k *kernel, g grid, bufs []*buffer, params []uint32, 
 	}
 	copy(p, params)
 	enc.SetBytes(u32Bytes(p), uint64(len(bufs)))
-	if k.sizes != nil {
-		var sbuf [16]uint32
-		sizes := sbuf[:max(ceilDiv(len(k.sizes), 4), 1)*4]
-		for i, bi := range k.sizes {
-			sizes[i] = uint32(min(bufs[bi].mb.Len(), math.MaxUint32))
-		}
-		enc.SetBytes(u32Bytes(sizes), uint64(len(k.bindings)))
-	}
 	enc.Dispatch(mtl.Size{Width: uint64(g.x), Height: uint64(g.y), Depth: uint64(g.z)}, k.threads)
 	// Submit now and then, so that the GPU starts on the commands while more
 	// are recorded.
@@ -732,8 +711,8 @@ type grid struct {
 
 // tiledGrid returns the grid for a kernel that wants wgX x wgY workgroups.
 // If wgY exceeds the per-dimension limit, the y dimension is folded over y
-// and z, possibly overshooting wgY; see "Large grids" in wgpuops's
-// shaders.go.
+// and z, possibly overshooting wgY; see "Large grids" in
+// kernels/products.metal.
 func (acc *Accelerator) tiledGrid(label string, wgX, wgY int) (grid, error) {
 	maxWG := acc.maxWorkgroups
 	wgZ := ceilDiv(wgY, maxWG)
@@ -749,7 +728,7 @@ func (acc *Accelerator) tiledGrid(label string, wgX, wgY int) (grid, error) {
 // elementwiseGrid returns the grid for an elementwise kernel over n
 // elements; the kernels grid-stride over anything beyond it.
 func elementwiseGrid(n int) grid {
-	return grid{uint32(min(ceilDiv(n, wgpuops.ElementwiseWorkgroupSize), wgpuops.ElementwiseMaxWorkgroups)), 1, 1}
+	return grid{uint32(min(ceilDiv(n, elementwiseThreads), elementwiseMaxGroups)), 1, 1}
 }
 
 // checkBindingSize verifies that a tensor of n words fits in a buffer, and
@@ -765,7 +744,7 @@ func (acc *Accelerator) checkBindingSize(name string, n int) error {
 // u32 in the shaders.
 func (acc *Accelerator) checkElementCount(name string, n int) error {
 	// Leave headroom for the grid-stride loops' i + stride.
-	if uint64(n) > math.MaxUint32-wgpuops.ElementwiseMaxWorkgroups*wgpuops.ElementwiseWorkgroupSize {
+	if uint64(n) > math.MaxUint32-elementwiseMaxGroups*elementwiseThreads {
 		return fmt.Errorf("%s has %d elements, too many to index with u32", name, n)
 	}
 	return nil

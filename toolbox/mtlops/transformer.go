@@ -9,7 +9,6 @@ import (
 	"github.com/ahmedtd/ml/toolbox/act"
 	"github.com/ahmedtd/ml/toolbox/matmul"
 	"github.com/ahmedtd/ml/toolbox/tensor"
-	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
 // broadcast runs one of the broadcast elementwise kernels, with bindings
@@ -96,16 +95,18 @@ func (acc *Accelerator) ActivationBackprop(f act.Activation, x, djdy, djdx tenso
 }
 
 // matmulMinTiles is the fewest of the matmul kernel's tiles of output for
-// which matmulKernel picks it, rather than matmul-small.  See wgpuops.
+// which matmulKernel picks it, rather than matmul_small: with
+// fewer, some of the GPU's cores go idle.  On an M5 Pro (16 cores),
+// matmul_small is faster for 8 or 16, and matmul for 32 or more.
 const matmulMinTiles = 32
 
 // matmulKernel returns the kernel for a batch of products of M x N, and the
 // edge length of its tiles of output.
 func (acc *Accelerator) matmulKernel(M, N, batch int) (*kernel, int) {
-	if ceilDiv(M, denseBigRows)*ceilDiv(N, denseBigCols)*batch < matmulMinTiles {
+	if ceilDiv(M, bigTileSize)*ceilDiv(N, bigTileSize)*batch < matmulMinTiles {
 		return acc.matmulSmall, tileSize
 	}
-	return acc.matmul, denseBigRows
+	return acc.matmul, bigTileSize
 }
 
 // MatMul computes a batched matrix product.  See package matmul.
@@ -126,6 +127,13 @@ func (acc *Accelerator) MatMul(a, b, y tensor.Tensor, p matmul.Params) error {
 	}
 	k, tile := acc.matmulKernel(g.M, g.N, g.Batch)
 	wgX, wgY := ceilDiv(g.N, tile), ceilDiv(g.M, tile)
+	if g.M <= matmulRowsMax && !p.TransA && !p.Accumulate {
+		if p.TransB {
+			k, wgX, wgY = acc.matmulRowsTransB, ceilDiv(g.N, matmulRowsTransBCols), 1
+		} else {
+			k, wgX, wgY = acc.matmulRows, ceilDiv(g.N, matmulRowsCols), 1
+		}
+	}
 	if err := acc.checkTiles("matmul", wgX, wgY, g.Batch); err != nil {
 		return err
 	}
@@ -205,7 +213,7 @@ func (acc *Accelerator) runRows(k *kernel, bufs []*buffer, n, size int, eps floa
 	if center {
 		c = 1
 	}
-	return acc.run(k, grid{uint32(min(rows, wgpuops.RowKernelMaxWorkgroups)), 1, 1}, bufs,
+	return acc.run(k, grid{uint32(min(rows, rowsMaxGroups)), 1, 1}, bufs,
 		[]uint32{uint32(rows), uint32(n), math.Float32bits(eps), c}, false)
 }
 
@@ -283,7 +291,7 @@ func (acc *Accelerator) Attention(q, k, v, y tensor.Tensor, scale float32) error
 	chunk := max(most/(g.Batch*g.Tk)/coopTileM, 1) * coopTileM
 	chunk = min(chunk, g.Tq)
 	coop := acc.useCoop(g.Tq)
-	// The WGSL kernels' smallest tiles bound the grid; see matmulKernel.
+	// The kernels' smallest tiles bound the grid; see matmulKernel.
 	tile, softmax := tileSize, acc.softmax
 	probStride, probWords := g.Tk, g.Tk // per row
 	if coop {
@@ -343,7 +351,7 @@ func (acc *Accelerator) Attention(q, k, v, y tensor.Tensor, scale float32) error
 			return err
 		}
 		rows := g.Batch * n
-		if err := acc.run(softmax, grid{uint32(min(rows, wgpuops.RowKernelMaxWorkgroups)), 1, 1}, []*buffer{scores, probs},
+		if err := acc.run(softmax, grid{uint32(min(rows, rowsMaxGroups)), 1, 1}, []*buffer{scores, probs},
 			[]uint32{uint32(rows), uint32(g.Tk)}, false); err != nil {
 			return err
 		}

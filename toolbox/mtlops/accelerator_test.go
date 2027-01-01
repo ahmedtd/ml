@@ -157,7 +157,7 @@ func TestAttentionMatchesSIMD(t *testing.T) {
 func TestDenseCoopFormats(t *testing.T) {
 	acc := newTestAccelerator(t)
 	if !acc.SetBF16(true) {
-		t.Skip("no cooperative matrices")
+		t.Skip("no tensor ops")
 	}
 	defer acc.SetBF16(false)
 	var simd simdops.Accelerator

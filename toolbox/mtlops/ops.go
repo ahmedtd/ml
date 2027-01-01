@@ -2,8 +2,8 @@
 
 package mtlops
 
-// The operations' host code follows wgpuops's, for the same kernels, whose
-// documentation (in wgpuops) explains their params and grids.
+// The operations' host code: see their kernels, in the kernels directory, for
+// their params and grids.
 
 import (
 	"fmt"
@@ -11,13 +11,6 @@ import (
 
 	"github.com/ahmedtd/ml/toolbox/conv"
 	"github.com/ahmedtd/ml/toolbox/tensor"
-	"github.com/ahmedtd/ml/toolbox/wgpuops"
-)
-
-const (
-	tileSize     = wgpuops.TileSize
-	denseBigRows = wgpuops.DenseBigRows
-	denseBigCols = wgpuops.DenseBigCols
 )
 
 // Zero sets every element of t to 0.
@@ -152,7 +145,7 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	if err := tensor.CheckBatchShape("y", y, x, outputSize); err != nil {
 		return err
 	}
-	if batchSize <= wgpuops.GemvMaxRows {
+	if batchSize <= gemvMaxRows {
 		return acc.gemv(w, bufs[0], bufs[1], bufs[2], batchSize, inputSize, outputSize)
 	}
 	if acc.useCoop(batchSize) {
@@ -164,7 +157,7 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 	if err != nil {
 		return err
 	}
-	rows, cols := denseBigRows, denseBigCols
+	rows, cols := bigTileSize, bigTileSize
 	if w.DType().IsQuant() {
 		ok := false
 		if batchSize > tileSize {
@@ -188,8 +181,7 @@ func (acc *Accelerator) Dense(w, x, b, y tensor.Tensor) error {
 			}
 		}
 		if !ok {
-			// denseQ is a variant of wgpuops's dense kernel, with its
-			// smaller tiles.
+			// denseQ has small tiles.
 			rows, cols = tileSize, tileSize
 		}
 	}
@@ -256,7 +248,7 @@ func (acc *Accelerator) BackpropDjdb(djdy, djdb tensor.Tensor) error {
 	return acc.splitColumnSum(acc.colSumPartial, bufs[:1], bufs[1])
 }
 
-// Split sums: see wgpuops's split.go.
+// Split sums: see col_sum_partial, in kernels/products.metal.
 const (
 	splitTargetWorkgroups = 1024
 	splitMinRows          = 256
@@ -290,7 +282,7 @@ func (acc *Accelerator) runSplitSum(k *kernel, g grid, inputs []*buffer, splits 
 	if err := acc.run(k, g, append(append([]*buffer(nil), inputs...), partial), params, false); err != nil {
 		return err
 	}
-	reduceGrid := grid{uint32(min(ceilDiv(n, wgpuops.ColSumAccumulateWorkgroupSize), wgpuops.ColSumAccumulateMaxWorkgroups)), 1, 1}
+	reduceGrid := grid{uint32(min(ceilDiv(n, elementwiseThreads), elementwiseMaxGroups)), 1, 1}
 	return acc.run(acc.colSumAccumulate, reduceGrid, []*buffer{partial, out}, []uint32{uint32(splits), uint32(n)}, false)
 }
 
@@ -351,7 +343,7 @@ func (acc *Accelerator) Conv2DBackpropDjdw(x, djdy, djdw tensor.Tensor, p conv.P
 	m := g.N * g.OH * g.OW
 	tilesX, tilesY := ceilDiv(g.K(), tileSize), ceilDiv(g.Cout, tileSize)
 	splits, splitRows := sumSplits(m, tilesX*tilesY, acc.maxWorkgroups/tilesX)
-	wg, err := acc.tiledGrid("conv2d-djdw", tilesX*splits, tilesY)
+	wg, err := acc.tiledGrid("conv2d_djdw", tilesX*splits, tilesY)
 	if err != nil {
 		return err
 	}
@@ -505,14 +497,14 @@ func (acc *Accelerator) GatedDeltaRule(q, k, v, g, beta, s, y tensor.Tensor) err
 	if err != nil {
 		return err
 	}
-	if Dk > wgpuops.MaxDeltaRuleDk {
-		return fmt.Errorf("the keys have %d features, more than %d", Dk, wgpuops.MaxDeltaRuleDk)
+	if Dk > deltaRuleMaxDk {
+		return fmt.Errorf("the keys have %d features, more than %d", Dk, deltaRuleMaxDk)
 	}
 	if T == 0 || Dv == 0 {
 		return nil
 	}
 	params := []uint32{uint32(T), uint32(Hk), uint32(Hv), uint32(Dk), uint32(Dv)}
-	return acc.run(kern, grid{uint32(ceilDiv(Dv, wgpuops.DeltaRuleColumns)), uint32(Hv), 1}, bufs, params, false)
+	return acc.run(kern, grid{uint32(ceilDiv(Dv, deltaRuleColumns)), uint32(Hv), 1}, bufs, params, false)
 }
 
 // LSTM computes an LSTM layer's recurrence.  See toolbox.Accelerator.
@@ -533,5 +525,5 @@ func (acc *Accelerator) LSTM(z, w, y tensor.Tensor, reverse bool) error {
 		params[3] = 1
 	}
 	// One workgroup per sequence, up to a limit: each takes every nth.
-	return acc.run(acc.lstm, grid{uint32(min(n, wgpuops.RowKernelMaxWorkgroups)), 1, 1}, bufs, params, false)
+	return acc.run(acc.lstm, grid{uint32(min(n, rowsMaxGroups)), 1, 1}, bufs, params, false)
 }

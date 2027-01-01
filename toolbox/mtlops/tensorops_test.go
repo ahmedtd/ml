@@ -54,7 +54,7 @@ func checkClose(t *testing.T, got []float32, want, mag []float64) {
 	}
 }
 
-// TestDenseBF16 checks the cooperative matrix dense kernels on sizes that
+// TestDenseBF16 checks the tensor-op dense kernels on sizes that
 // are and aren't multiples of their blocks and tiles.  The output tensor is
 // followed by nothing, so it also runs out-of-bounds tiles.
 //
@@ -308,7 +308,7 @@ func benchmarkProduct(b *testing.B, acc *Accelerator, flop float64, f func() err
 	b.ReportMetric(flop*float64(b.N)/b.Elapsed().Seconds()/1e12, "TFLOPS")
 }
 
-// BenchmarkDenseFused times the cooperative matrix Dense, a Gemma 4 12B MLP's
+// BenchmarkDenseFused times the tensor-op Dense, a Gemma 4 12B MLP's
 // shape, with w converted to bfloat16 by the kernel ("fused") and first,
 // for each of denseFormats but BF16.  It's where denseFusedMaxRows is from.
 func BenchmarkDenseFused(b *testing.B) {

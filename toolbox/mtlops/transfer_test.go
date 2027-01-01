@@ -16,7 +16,7 @@ import (
 // TestTransferOrdering runs random sequences of uploads, clears, copies and
 // kernels on a few tensors, and checks that each tensor ends up with the
 // right value: the barriers must order every command after those it
-// depends on.  (wgpuops has the same test, for a driver bug wgpu ran into.)
+// depends on.
 func TestTransferOrdering(t *testing.T) {
 	acc := newTestAccelerator(t)
 	const n = 1 << 18

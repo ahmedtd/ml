@@ -64,7 +64,7 @@ func BenchmarkGemv(b *testing.B) {
 }
 
 // BenchmarkDensePrefill times Dense with a chunk of a prompt, as a language
-// model's prefill runs it, with the WGSL kernels, for each format of w.
+// model's prefill runs it, without the tensor ops, for each format of w.
 func BenchmarkDensePrefill(b *testing.B) {
 	const T, I, O = 256, 3840, 15360
 	for _, dtype := range []tensor.DType{tensor.F32, tensor.BF16, tensor.F16, tensor.F8E4M3, tensor.Q8_0, tensor.Q6_K, tensor.Q4_K} {

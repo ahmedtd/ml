@@ -3,8 +3,8 @@
 package mtlops
 
 // Weights in 16-bit, 8-bit and block-quantized formats, the products that
-// read them, and the cooperative matrix kernels.  See wgpuops's w16.go,
-// quant.go, gemv.go and coopmat.go for their layouts and kernels.
+// read them, and the tensor-op kernels.  See kernels/common.metal for
+// their layouts.
 
 import (
 	"fmt"
@@ -12,7 +12,6 @@ import (
 
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/tensor"
-	"github.com/ahmedtd/ml/toolbox/wgpuops"
 )
 
 // f16Words is the number of u32s that hold n 16-bit values.
@@ -205,7 +204,7 @@ func (acc *Accelerator) weightBuffer(name string, t tensor.Tensor, ks weightKern
 	return b, k, nil
 }
 
-// gemv is Dense with at most wgpuops.GemvMaxRows rows of x, given the
+// gemv is Dense with at most gemvMaxRows rows of x, given the
 // buffers of x, b and y.
 func (acc *Accelerator) gemv(w tensor.Tensor, x, b, y *buffer, batchSize, inputSize, outputSize int) error {
 	if batchSize*outputSize == 0 {
@@ -215,9 +214,9 @@ func (acc *Accelerator) gemv(w tensor.Tensor, x, b, y *buffer, batchSize, inputS
 	if err != nil {
 		return err
 	}
-	rows := wgpuops.GemvRowsPerWorkgroup
+	rows := gemvRowsPerGroup
 	if w.DType().IsQuant() {
-		rows = wgpuops.GemvQuantRowsPerWorkgroup(w.DType())
+		rows = gemvQuantRowsPerGroup
 	}
 	g, err := acc.tiledGrid("gemv", ceilDiv(outputSize, rows), 1)
 	if err != nil {
