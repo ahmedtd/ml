@@ -3,6 +3,7 @@ package qwen3
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/ahmedtd/ml/models/llm"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -323,6 +324,69 @@ func benchmarkDecode(b *testing.B, acc toolbox.Accelerator, dir string) {
 				}
 			}
 			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "tok/s")
+		})
+	}
+}
+
+// TestNewContext checks that contexts don't affect each other, when they take
+// turns, and past the first size of their caches, or after others are closed.
+func TestNewContext(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 6))
+	tokens := make([][]int, 3)
+	for i := range tokens {
+		tokens[i] = make([]int, 290+10*i)
+		for j := range tokens[i] {
+			tokens[i][j] = r.IntN(tinyLM.VocabSize)
+		}
+	}
+	for name, acc := range golden.Accelerators(t) {
+		t.Run(name, func(t *testing.T) {
+			m, err := Load(acc, "testdata/tiny_lm.safetensors", tinyLM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			// The model's own context is one of them.
+			models := []llm.Model{m, m.NewContext(), m.NewContext()}
+			defer models[2].(llm.Context).Close()
+			var got [3][]float32
+			for start := 0; start < 310; {
+				// A prompt, and then a token at a time.
+				end := max(start+1, 240)
+				for i, c := range models {
+					if start >= len(tokens[i]) {
+						continue
+					}
+					if got[i], err = c.Append(tokens[i][start:min(end, len(tokens[i]))]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				start = end
+			}
+			// Closing one leaves the others.
+			models[1].(llm.Context).Close()
+			fresh := m.NewContext()
+			defer fresh.Close()
+			for i := range tokens {
+				fresh.Truncate(0)
+				want, err := fresh.Append(tokens[i])
+				if err != nil {
+					t.Fatal(err)
+				}
+				compareLogits(t, fmt.Sprintf("context %d", i), got[i], want, 2e-5)
+			}
+			more, err := models[2].Append([]int{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := fresh.Append([]int{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			compareLogits(t, "going on", more, want, 2e-5)
+			if _, err := models[1].Append([]int{1}); err == nil {
+				t.Error("a closed context can be used")
+			}
 		})
 	}
 }

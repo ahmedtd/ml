@@ -491,7 +491,8 @@ func TestChatModelImages(t *testing.T) {
 	// not inside it.
 	m.given = nil
 	short := []Message{msgs[0]}
-	c.context, c.images = c.context[:before+2], c.images[:before+2]
+	cc := c.contexts[0]
+	cc.tokens, cc.images = cc.tokens[:before+2], cc.images[:before+2]
 	m.Truncate(before + 2)
 	collect(t, c, &ChatRequest{Messages: short})
 	if !slices.Equal(m.given, []string{"03"}) {

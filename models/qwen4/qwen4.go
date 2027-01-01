@@ -907,7 +907,8 @@ func mask(G, n, cache, pos int, inPlace bool, allowed func(t int) []bool) *array
 	return out
 }
 
-// appendChunk is the most tokens that run through the model at once.
+// appendChunk is the most tokens that run through the model at once. With a long
+// context, it's fewer: see llm.PromptChunk.
 const appendChunk = 256
 
 // MaxContext returns the most tokens that the context can hold.
@@ -979,7 +980,7 @@ func (m *Model) append(tokens []int, all bool) (*array.AF32, error) {
 	var outs []*array.AF32
 	for m.pos < len(m.tokens) {
 		start := m.pos
-		end := min(start+appendChunk, len(m.tokens))
+		end := min(start+llm.PromptChunk(appendChunk, m.Config.Heads, 2*start), len(m.tokens))
 		if start < old && end > old {
 			end = old // keep the new tokens' logits together
 		}

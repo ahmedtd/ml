@@ -4,6 +4,7 @@ package auto
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,11 +23,55 @@ import (
 
 // Options are choices about how a model runs.
 type Options struct {
-	// MaxContext is the most tokens of a chat, 8192 if 0.
+	// MaxContext is the most tokens of a chat, 8192 if 0, or as many as the
+	// model is made for if it's more than that, or LongestContext.
 	MaxContext int
 	// FP32 runs prompts in float32 even on an accelerator with fast bf16
 	// matrix hardware (see llm.PromptBF16).
 	FP32 bool
+}
+
+// LongestContext is the Options.MaxContext that is as many tokens as the model
+// is made for.  Memory for them is only taken as a chat gets longer.
+const LongestContext = -1
+
+// maxContext returns the most tokens for a model that's made for longest, or 0
+// if that isn't known.
+func (o Options) maxContext(longest int) (int, error) {
+	n := o.MaxContext
+	switch {
+	case n == 0:
+		n = 8192
+	case n < 0 && longest <= 0:
+		return 0, errors.New("the model doesn't say how long its context can be")
+	case n < 0:
+		n = longest
+	}
+	if longest > 0 {
+		n = min(n, longest)
+	}
+	return n, nil
+}
+
+// longestContext reads how many tokens the model in a directory is made for from
+// its config.json, or returns 0.
+func longestContext(dir string) (int, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return 0, err
+	}
+	type lengths struct {
+		Max int `json:"max_position_embeddings"`
+	}
+	var config struct {
+		lengths
+		// Of a model that sees images, too.
+		Text lengths `json:"text_config"`
+	}
+	if err := json.Unmarshal(data, &config); err != nil {
+		return 0, fmt.Errorf("%s: %w", filepath.Join(dir, "config.json"), err)
+	}
+	return max(config.Max, config.Text.Max), nil
 }
 
 // Model is a chat model on an accelerator.
@@ -52,7 +97,10 @@ func (m *Model) Sampler(think bool) llm.Sampler {
 }
 
 // Close frees the model.
-func (m *Model) Close() { m.close() }
+func (m *Model) Close() {
+	m.Reset()
+	m.close()
+}
 
 // Arch returns the architecture of the model in a directory, from its
 // config.json.
@@ -91,8 +139,12 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts.MaxContext == 0 {
-		opts.MaxContext = 8192
+	longest, err := longestContext(dir)
+	if err != nil {
+		return nil, err
+	}
+	if opts.MaxContext, err = opts.maxContext(longest); err != nil {
+		return nil, fmt.Errorf("%s: %w", dir, err)
 	}
 	m := &Model{Arch: arch, Dir: dir, sampler: sampler, noThinkSampler: sampler}
 
@@ -182,6 +234,7 @@ func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, err
 	}
 	tok, bos, err := gemma4.TokenizerGGUF(f)
 	chatTemplate, _ := f.String("tokenizer.chat_template")
+	longest, _ := f.Int(arch + ".context_length")
 	f.Close()
 	if err != nil {
 		return nil, fmt.Errorf("%s (%s): %w", om.Name, om.Weights, err)
@@ -213,8 +266,8 @@ func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, err
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", om.Name, err)
 	}
-	if opts.MaxContext == 0 {
-		opts.MaxContext = 8192
+	if opts.MaxContext, err = opts.maxContext(longest); err != nil {
+		return nil, fmt.Errorf("%s: %w", om.Name, err)
 	}
 
 	g, err := gemma4.LoadGGUF(acc, om.Weights, gemma4.Options{MaxContext: opts.MaxContext, Projector: om.Projector, FP32: opts.FP32})

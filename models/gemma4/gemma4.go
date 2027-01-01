@@ -95,7 +95,11 @@ func (l *layer) values() []*autograd.Value {
 type Model struct {
 	Config Config
 
-	mu     sync.Mutex
+	// isContext is whether NewContext made it, so that it only owns its
+	// context.  It shares the fields up to in with the model it's of.
+	isContext bool
+
+	mu     *sync.Mutex
 	acc    toolbox.Accelerator
 	w      weights // nil once closed
 	opts   Options
@@ -219,7 +223,7 @@ func load(acc toolbox.Accelerator, cfg Config, w weights, opts Options) (*Model,
 		opts.MaxContext = 8192
 	}
 	m := &Model{
-		Config: cfg, acc: acc, w: w, opts: opts, chunk: 256,
+		Config: cfg, mu: &sync.Mutex{}, acc: acc, w: w, opts: opts, chunk: 256,
 		in: autograd.NewInferrer(acc), steps: map[int]*graph{}, zeros: map[int]*autograd.Value{},
 	}
 	if err := m.load(); err != nil {
@@ -227,6 +231,19 @@ func load(acc toolbox.Accelerator, cfg Config, w weights, opts Options) (*Model,
 		return nil, err
 	}
 	return m, nil
+}
+
+// NewContext returns a Model with the same weights, and an empty context of its
+// own.  It has to be closed before m is.
+func (m *Model) NewContext() llm.Context {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return &Model{
+		isContext: true,
+		Config:    m.Config, mu: m.mu, acc: m.acc, w: m.w, opts: m.opts, layers: m.layers, norm: m.norm, out: m.out,
+		vision: m.vision, zeros: m.zeros, chunk: m.chunk, in: m.in,
+		steps: map[int]*graph{},
+	}
 }
 
 const embedding = prefix + "embed_tokens.weight"
@@ -869,7 +886,7 @@ func (m *Model) AppendImages(tokens []int, images []llm.PreparedImage) ([]float3
 	}
 	var logits []float32
 	for len(tokens) > 0 {
-		n := min(len(tokens), m.chunk)
+		n := min(len(tokens), llm.PromptChunk(m.chunk, m.Config.Heads, m.cacheSize(min(m.pos+len(tokens), m.pos+m.chunk))))
 		// An image is run whole: the chunk ends before it, or takes all
 		// of it.
 		if i := m.imageAt(m.pos + n - 1); i >= 0 {
@@ -1125,17 +1142,23 @@ func (m *Model) clearAfter(pos int) error {
 	return nil
 }
 
+// cacheSize is the size of global caches for n tokens.  They grow to twice the
+// size at a time.
+func (m *Model) cacheSize(n int) int {
+	size := 256
+	for size < n {
+		size *= 2
+	}
+	return min(size, m.opts.MaxContext)
+}
+
 // reserve makes the global caches hold at least n tokens, and the sliding
 // caches too, up to slidingSize, keeping their contents.
 func (m *Model) reserve(n int) error {
 	if m.cache != nil && m.cache.size >= n {
 		return nil
 	}
-	size := 256
-	for size < n {
-		size *= 2
-	}
-	size = min(size, m.opts.MaxContext)
+	size := m.cacheSize(n)
 	cfg := m.Config
 	c := &kvCache{size: size, slidingSize: min(size, m.slidingSize())}
 	var fresh []*autograd.Value
@@ -1255,12 +1278,14 @@ func (m *Model) Close() {
 	if m.slotsSliding != nil {
 		autograd.Release(m.slotsSliding, m.slotsGlobal)
 	}
-	m.in.Close()
-	autograd.Release(m.parameters()...)
+	if !m.isContext {
+		m.in.Close()
+		autograd.Release(m.parameters()...)
+		m.w.close()
+	}
 	m.steps, m.cache, m.tokens, m.images, m.pos, m.written, m.base = nil, nil, nil, nil, 0, 0, 0
 	m.vision = nil
 	m.slotsSliding, m.slotsGlobal = nil, nil
 	m.layers, m.norm, m.out, m.zeros = nil, nil, matrix{}, nil
-	m.w.close()
 	m.w = nil
 }

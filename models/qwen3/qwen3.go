@@ -95,7 +95,11 @@ func (l *layer) values() []*autograd.Value {
 type Model struct {
 	Config Config
 
-	mu     sync.Mutex
+	// isContext is whether NewContext made it, so that it only owns its
+	// context. It shares the fields up to in with the model it's of.
+	isContext bool
+
+	mu     *sync.Mutex
 	acc    toolbox.Accelerator
 	file   *array.MappedCheckpoint // nil once closed
 	layers []layer
@@ -138,12 +142,25 @@ func Load(acc toolbox.Accelerator, path string, cfg Config) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Model{Config: cfg, acc: acc, file: file, in: autograd.NewInferrer(acc), steps: map[int]*graph{}, zeros: map[int]*autograd.Value{}}
+	e := &Model{Config: cfg, mu: &sync.Mutex{}, acc: acc, file: file, in: autograd.NewInferrer(acc), steps: map[int]*graph{}, zeros: map[int]*autograd.Value{}}
 	if err := e.load(); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return e, nil
+}
+
+// NewContext returns a Model with the same weights, and an empty context of its
+// own. It has to be closed before e is.
+func (e *Model) NewContext() llm.Context {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return &Model{
+		isContext: true,
+		Config:    e.Config, mu: e.mu, acc: e.acc, file: e.file, layers: e.layers, norm: e.norm, out: e.out,
+		zeros: e.zeros, in: e.in,
+		steps: map[int]*graph{},
+	}
 }
 
 func (e *Model) load() error {
@@ -570,8 +587,9 @@ func (e *Model) check(tokens []int) error {
 //
 // The keys and values of the tokens are cached, so each token is only run
 // through the model once. The cache grows in steps, each twice the size of
-// the last, to Config.MaxContext tokens. Many tokens are run in chunks of
-// appendChunk, so that their attention scores fit in memory.
+// the last, to Config.MaxContext tokens. Many tokens are run in chunks of at
+// most appendChunk, so that their attention scores fit in memory: see
+// llm.PromptChunk.
 func (e *Model) Append(tokens []int) ([]float32, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -579,13 +597,16 @@ func (e *Model) Append(tokens []int) ([]float32, error) {
 		return nil, fmt.Errorf("qwen3: %d more tokens would exceed the context of %d (with %d already)", len(tokens), e.Config.maxContext(), e.pos)
 	}
 	defer llm.PromptBF16(e.acc, len(tokens), e.Config.FP32)()
-	for len(tokens) > appendChunk {
-		if _, err := e.append(tokens[:appendChunk]); err != nil {
+	for {
+		n := llm.PromptChunk(appendChunk, e.Config.Heads, e.cacheSize(min(e.pos+len(tokens), e.pos+appendChunk)))
+		if len(tokens) <= n {
+			return e.append(tokens)
+		}
+		if _, err := e.append(tokens[:n]); err != nil {
 			return nil, err
 		}
-		tokens = tokens[appendChunk:]
+		tokens = tokens[n:]
 	}
-	return e.append(tokens)
 }
 
 // appendChunk is the most tokens that run through the model at once. For
@@ -684,16 +705,22 @@ func (e *Model) clearAfter(pos int) error {
 	return nil
 }
 
+// cacheSize is the size of a cache for n tokens. It grows to twice the size at
+// a time.
+func (e *Model) cacheSize(n int) int {
+	size := 256
+	for size < n {
+		size *= 2
+	}
+	return min(size, e.Config.maxContext())
+}
+
 // reserve makes the cache hold at least n tokens, keeping its contents.
 func (e *Model) reserve(n int) error {
 	if e.cache != nil && e.cache.size >= n {
 		return nil
 	}
-	size := 256
-	for size < n {
-		size *= 2
-	}
-	size = min(size, e.Config.maxContext())
+	size := e.cacheSize(n)
 	c := &kvCache{size: size}
 	cfg := e.Config
 	for range e.layers {
@@ -781,10 +808,12 @@ func (e *Model) Close() {
 	if e.slots != nil {
 		autograd.Release(e.slots)
 	}
-	e.in.Close()
-	autograd.Release(e.parameters()...)
+	if !e.isContext {
+		e.in.Close()
+		autograd.Release(e.parameters()...)
+		e.file.Close()
+	}
 	e.steps, e.cache, e.pos, e.written, e.slots = nil, nil, 0, 0, nil
 	e.layers, e.norm, e.out, e.zeros = nil, nil, nil, nil
-	e.file.Close()
 	e.file = nil
 }

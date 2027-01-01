@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,22 @@ type Model interface {
 	Len() int
 	// MaxContext returns the most tokens that the context can hold.
 	MaxContext() int
+}
+
+// Context is one context of a MultiModel.
+type Context interface {
+	Model
+	// Close frees the context.
+	Close()
+}
+
+// MultiModel is a Model that can hold other contexts besides its own, which
+// share its weights.
+type MultiModel interface {
+	Model
+	// NewContext returns a new context, which is empty.  If the model is a
+	// VisionModel, so is it.
+	NewContext() Context
 }
 
 // VisionModel is a Model that can see images: runs of tokens in its context
@@ -92,7 +109,8 @@ type ToolFormat struct {
 //
 // Between requests, it keeps the tokens of the last chat and its reply in
 // the model's context, so that the next request runs only the tokens after
-// those that it has in common with them. A chat that adds to the last one
+// those that it has in common with them. With a MultiModel, it can keep
+// several chats, each in a context: see SetMaxContexts. A chat that adds to the last one
 // runs only what was added, and the end of the last reply (whose reasoning
 // is dropped from the chat). An image's tokens are in common only with the
 // same image's, and only if all of them are.
@@ -104,13 +122,27 @@ type ChatModel struct {
 	format Format
 
 	mu sync.Mutex
-	// context are the tokens in the model's context, and images, for each,
-	// the key of the image that it's part of (see withImages), or 0.
-	context []int
-	images  []uint64
+	// contexts are the chats that are kept, at most maxContexts of them, the
+	// last one used last.  If model isn't a MultiModel, there's only ever
+	// one, whose model it is.
+	contexts    []*chatContext
+	maxContexts int
 	// prepared are the images of the last chat, by the hash of their
 	// files.
 	prepared map[uint64]PreparedImage
+}
+
+// chatContext is a chat that's kept in a model's context.
+type chatContext struct {
+	model Model
+	// tokens are the tokens in the model's context, and images, for each,
+	// the key of the image that it's part of (see withImages), or 0.
+	tokens []int
+	images []uint64
+	// prompt is how many of the tokens were the last request's, the rest being
+	// its reply.
+	prompt int
+	used   time.Time // when it was last used
 }
 
 var _ Chatter = (*ChatModel)(nil)
@@ -119,7 +151,7 @@ var _ Chatter = (*ChatModel)(nil)
 // format. It starts with a new context.
 func NewChatModel(m Model, format Format) *ChatModel {
 	m.Truncate(0)
-	return &ChatModel{model: m, format: format}
+	return &ChatModel{model: m, format: format, maxContexts: 1}
 }
 
 // CanCallTools reports whether the model can call tools.
@@ -131,16 +163,109 @@ func (c *ChatModel) CanSeeImages() bool {
 	return ok && c.format.ImageToken != 0
 }
 
-// Reset empties the model's context.
+// MaxContext returns the most tokens that a chat can have.
+func (c *ChatModel) MaxContext() int { return c.model.MaxContext() }
+
+// SetMaxContexts sets how many chats are kept, from 1.  Each takes memory for
+// its tokens.  It only makes a difference with a MultiModel.
+func (c *ChatModel) SetMaxContexts(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.maxContexts = max(n, 1)
+	c.evict(c.maxContexts)
+}
+
+// Trim keeps only the n chats that were used last, for now, to free memory.
+func (c *ChatModel) Trim(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.evict(n)
+}
+
+// Reset empties the model's contexts, and frees those that can be.  It has to be
+// called before closing a MultiModel.
 func (c *ChatModel) Reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.reset()
+	c.evict(0)
 }
 
-func (c *ChatModel) reset() {
-	c.model.Truncate(0)
-	c.context, c.images = nil, nil
+// FreeIdle is Reset for the contexts that haven't been used since a time.  It
+// returns how many there were.
+func (c *ChatModel) FreeIdle(since time.Time) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for n < len(c.contexts) && c.contexts[n].used.Before(since) {
+		n++
+	}
+	c.evict(len(c.contexts) - n)
+	return n
+}
+
+// evict frees the contexts that were used longest ago, to leave n.
+func (c *ChatModel) evict(n int) {
+	for len(c.contexts) > n {
+		c.free(c.contexts[0])
+	}
+}
+
+// free frees a context.
+func (c *ChatModel) free(cc *chatContext) {
+	if ctx, ok := cc.model.(Context); ok && cc.model != c.model {
+		ctx.Close()
+	} else {
+		cc.model.Truncate(0)
+	}
+	c.contexts = slices.DeleteFunc(c.contexts, func(other *chatContext) bool { return other == cc })
+}
+
+// contextFor returns the context to run a prompt in, making it if need be, and
+// how many of its tokens the prompt starts with.  It's then the last in
+// contexts.
+func (c *ChatModel) contextFor(prompt []int, images []uint64) (*chatContext, int) {
+	// Choose what costs the fewest tokens to run, counting those of other
+	// chats that would have to be run again, when those go on.  (A reply
+	// isn't counted: its chat may go on without some of it.)
+	var best *chatContext
+	bestN, bestCost := 0, 0
+	for _, cc := range c.contexts {
+		n := cc.common(prompt, images)
+		cost := len(prompt) - n + max(cc.prompt-n, 0)
+		if best == nil || cost <= bestCost {
+			best, bestN, bestCost = cc, n, cost
+		}
+	}
+	mm, multi := c.model.(MultiModel)
+	switch {
+	case !multi:
+		if best == nil {
+			best = &chatContext{model: c.model}
+			c.contexts = append(c.contexts, best)
+		}
+	case best == nil || len(c.contexts) < c.maxContexts && len(prompt) < bestCost:
+		best, bestN = &chatContext{model: mm.NewContext()}, 0
+		c.contexts = append(c.contexts, best)
+	case len(c.contexts) > 1 && len(prompt)+c.contexts[0].prompt < bestCost:
+		// Take the place of the one used longest ago.
+		best, bestN = c.contexts[0], c.contexts[0].common(prompt, images)
+	}
+	c.contexts = append(slices.DeleteFunc(c.contexts, func(cc *chatContext) bool { return cc == best }), best)
+	return best, bestN
+}
+
+// common returns how much of a prompt is at the start of the context, but at
+// most all but its last token, which has to be run, for its logits.
+func (cc *chatContext) common(prompt []int, images []uint64) int {
+	n := 0
+	for n < min(len(cc.tokens), len(prompt)-1) && cc.tokens[n] == prompt[n] && cc.images[n] == images[n] {
+		n++
+	}
+	// Not in the middle of an image, which is run whole.
+	for n > 0 && images[n] != 0 && images[n-1] == images[n] {
+		n--
+	}
+	return n
 }
 
 // Chat implements Chatter. If ctx is cancelled during the reply, it returns
@@ -171,26 +296,19 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 		return nil, fmt.Errorf("%w (%d tokens, with room for %d)", ErrContextFull, len(prompt), maxContext)
 	}
 
-	// Keep what the context has in common with the prompt, but at least
-	// the prompt's last token has to be run, for its logits.
-	n := 0
-	for n < min(len(c.context), len(prompt)-1) && c.context[n] == prompt[n] && c.images[n] == images[n] {
-		n++
-	}
-	// Not in the middle of an image, which is run whole.
-	for n > 0 && images[n] != 0 && images[n-1] == images[n] {
-		n--
-	}
+	// Keep what a context has in common with the prompt.
+	cc, n := c.contextFor(prompt, images)
 	resp := &ChatResponse{
 		Message:         Message{Role: Assistant},
 		PromptTokens:    len(prompt),
 		PromptEvaluated: len(prompt) - n,
 	}
 	start := time.Now()
-	c.model.Truncate(n)
-	c.context, c.images = c.context[:n], c.images[:n]
+	cc.model.Truncate(n)
+	cc.tokens, cc.images, cc.prompt = cc.tokens[:n], cc.images[:n], len(prompt)
+	defer func() { cc.used = time.Now() }()
 	var logits []float32
-	if vm, ok := c.model.(VisionModel); ok && c.format.ImageToken != 0 {
+	if vm, ok := cc.model.(VisionModel); ok && c.format.ImageToken != 0 {
 		var imgs []PreparedImage
 		for i := n; i < len(prompt); i++ {
 			if images[i] != 0 && (i == n || images[i-1] != images[i]) {
@@ -199,13 +317,14 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 		}
 		logits, err = vm.AppendImages(prompt[n:], imgs)
 	} else {
-		logits, err = c.model.Append(prompt[n:])
+		logits, err = cc.model.Append(prompt[n:])
 	}
 	if err != nil {
-		c.reset()
+		// It may be out of memory.
+		c.evict(0)
 		return nil, err
 	}
-	c.context, c.images = append(c.context, prompt[n:]...), append(c.images, images[n:]...)
+	cc.tokens, cc.images = append(cc.tokens, prompt[n:]...), append(cc.images, images[n:]...)
 	c.prepared = prepared
 	resp.PromptDuration = time.Since(start)
 
@@ -249,7 +368,7 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 		if err := ctx.Err(); err != nil {
 			return finish("", err)
 		}
-		id := sampler.SampleAfter(logits, c.context)
+		id := sampler.SampleAfter(logits, cc.tokens)
 		if c.isStop(id) {
 			return finish(DoneStop, nil)
 		}
@@ -260,14 +379,14 @@ func (c *ChatModel) Chat(ctx context.Context, req *ChatRequest, updates chan<- D
 		if resp.ReplyTokens == req.MaxTokens {
 			return finish(DoneLength, nil)
 		}
-		if len(c.context) == maxContext {
+		if len(cc.tokens) == maxContext {
 			return finish(DoneContext, nil)
 		}
-		if logits, err = c.model.Append([]int{id}); err != nil {
-			c.reset()
+		if logits, err = cc.model.Append([]int{id}); err != nil {
+			c.evict(0)
 			return finish("", err)
 		}
-		c.context, c.images = append(c.context, id), append(c.images, 0)
+		cc.tokens, cc.images = append(cc.tokens, id), append(cc.images, 0)
 	}
 }
 
