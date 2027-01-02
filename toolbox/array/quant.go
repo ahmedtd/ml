@@ -53,6 +53,32 @@ func scaleMinK4(j int, q []byte) (uint8, uint8) {
 	return (q[j+4] & 0xf) | (q[j-4]>>6)<<4, (q[j+4] >> 4) | (q[j]>>6)<<4
 }
 
+// DecodeQ5_K decodes Q5_K blocks, 256 values each: d, dmin, and scales and mins
+// as in Q4_K, then 32 bytes of high bits, and 128 of low nibbles, which are
+// ordered as Q4_K's.  Byte l of the high bits has those of the values whose
+// nibbles are in bytes l, l+32, l+64 and l+96, two each.
+func DecodeQ5_K(dst []float32, src []byte) {
+	checkBlocks("DecodeQ5_K", dst, src, 256, 176)
+	for blk := range len(dst) / 256 {
+		b, out := src[blk*176:(blk+1)*176], dst[blk*256:(blk+1)*256]
+		d, dmin := f16(b), f16(b[2:])
+		scales, qh, qs := b[4:16], b[16:48], b[48:176]
+		for j := range 4 {
+			sc1, m1 := scaleMinK4(2*j, scales)
+			sc2, m2 := scaleMinK4(2*j+1, scales)
+			d1, min1 := d*float32(sc1), dmin*float32(m1)
+			d2, min2 := d*float32(sc2), dmin*float32(m2)
+			q := qs[32*j : 32*j+32]
+			o := out[64*j : 64*j+64]
+			for l := range 32 {
+				h := qh[l] >> (2 * j)
+				o[l] = d1*float32(q[l]&0xf|(h&1)<<4) - min1
+				o[32+l] = d2*float32(q[l]>>4|(h>>1&1)<<4) - min2
+			}
+		}
+	}
+}
+
 // DecodeQ6_K decodes Q6_K blocks, 256 values each: 128 bytes of low
 // nibbles, 64 of high pairs of bits, 16 int8 scales for sub-blocks of 16,
 // then d (f16).

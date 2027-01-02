@@ -18,7 +18,7 @@ import (
 // with and without compactions, and reports how many it gets right.  What's
 // asked was said by the assistant or a tool, except for the first, so only the
 // summary can have it.  Set COXSWAIN_COMPACT_MODEL to the model, such as
-// ollama:gemma4:12b.
+// hf:unsloth/gemma-4-12b-it-GGUF/gemma-4-12b-it-Q4_K_S.gguf.
 func TestCompactRecall(t *testing.T) {
 	name := os.Getenv("COXSWAIN_COMPACT_MODEL")
 	if name == "" {
@@ -27,10 +27,7 @@ func TestCompactRecall(t *testing.T) {
 	var flags modelFlags
 	flags.SetFlags(flag.NewFlagSet("", flag.PanicOnError))
 	flags.model, flags.compactAt = name, 0
-	ref, err := flags.ref()
-	if err != nil {
-		t.Fatal(err)
-	}
+	ref := flags.ref()
 	m := newModels(&flags)
 	defer m.close()
 

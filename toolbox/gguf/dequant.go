@@ -34,6 +34,8 @@ func dequantize(t Type, b []byte, out []float32) error {
 		array.DecodeQ8_0(out, b)
 	case Q4_K:
 		array.DecodeQ4_K(out, b)
+	case Q5_K:
+		array.DecodeQ5_K(out, b)
 	case Q6_K:
 		array.DecodeQ6_K(out, b)
 	}

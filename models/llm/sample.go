@@ -25,7 +25,7 @@ type Sampler struct {
 	// negative ones multiplied.  It's applied by SampleAfter, not Sample.
 	RepeatPenalty float64
 	// RepeatLastN is the number of tokens RepeatPenalty looks back over: 64
-	// if 0, as Ollama's default, and the whole context if negative.
+	// if 0, and the whole context if negative.
 	RepeatLastN int
 	// Rand is the source of randomness; nil means the global one.
 	Rand *rand.Rand

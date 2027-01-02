@@ -5,10 +5,7 @@ import {listModels, setModel, setSystem} from './api.js';
 const e = React.createElement;
 const {useEffect, useRef, useState} = React;
 
-const BACKENDS = {local: 'This machine (local)', ollama: 'Ollama server'};
-
 const ModelForm = ({id, model, onDone}) => {
-  const [backend, setBackend] = useState(model.backend);
   const [name, setName] = useState(model.model);
   const [available, setAvailable] = useState(null);
   const [error, setError] = useState('');
@@ -23,22 +20,19 @@ const ModelForm = ({id, model, onDone}) => {
     setBusy(true);
     setError('');
     try {
-      await setModel(id, {backend, model: name});
+      await setModel(id, {backend: 'local', model: name});
       onDone();
     } catch (err) {
       setError(err.message);
       setBusy(false);
     }
   };
-  const choices = (available || []).filter(choice => choice.backend === backend);
+  const choices = available || [];
   return e('dialog', {ref: dialog, 'aria-labelledby': 'model-title', onClose: onDone,
                       // Esc closes this, and shouldn't stop a reply too.
                       onKeyDown: ev => ev.stopPropagation()},
            e('form', {onSubmit: submit},
              e('h2', {id: 'model-title'}, 'Model for this conversation'),
-             e('label', {}, 'Runs on',
-               e('select', {value: backend, onChange: ev => setBackend(ev.target.value)},
-                 Object.entries(BACKENDS).map(([value, label]) => e('option', {key: value, value}, label)))),
              e('fieldset', {},
                e('legend', {}, 'Installed'),
                available === null ? e('p', {}, 'Looking…') :
@@ -49,9 +43,7 @@ const ModelForm = ({id, model, onDone}) => {
                                    onChange: () => setName(choice.model)}), choice.model))),
              e('label', {}, 'Identifier',
                e('input', {value: name, onChange: ev => setName(ev.target.value), spellCheck: false, autoCapitalize: 'off'}),
-               e('small', {}, backend === 'local' ?
-                 'hf: and a Hugging Face model, such as hf:Qwen/Qwen3-4B, or ollama: and one in Ollama’s store, such as ollama:gemma4:12b.' :
-                 'The model’s name on the server, such as gemma4:12b.')),
+               e('small', {}, 'hf: and a Hugging Face model, such as hf:Qwen/Qwen3-4B, or a GGUF file in one, such as hf:unsloth/gemma-4-12b-it-GGUF/gemma-4-12b-it-Q4_K_S.gguf.')),
              error ? e('p', {className: 'error', role: 'alert'}, error) : null,
              e('div', {className: 'buttons'},
                e('button', {type: 'button', onClick: () => dialog.current.close()}, 'Cancel'),
@@ -64,7 +56,7 @@ export const ModelButton = ({id, model, disabled}) => {
            e('button', {type: 'button', className: 'model', disabled,
                         title: disabled ? 'The model can’t be changed now' : 'Change the model',
                         onClick: () => setOpen(true)},
-             model.model, e('small', {}, model.backend === 'ollama' ? ' on Ollama' : ' local')),
+             model.model),
            open ? e(ModelForm, {id, model, onDone: () => setOpen(false)}) : null);
 };
 

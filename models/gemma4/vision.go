@@ -118,7 +118,7 @@ var hfVisionNames = visionNames{
 	proj: "model.embed_vision.embedding_projection.weight",
 }
 
-// The names in llama.cpp's projector files ("mmproj"), as Ollama has them.
+// The names in llama.cpp's projector files ("mmproj").
 var ggufVisionNames = visionNames{
 	ln1w: "v.patch_norm.1.weight", ln1b: "v.patch_norm.1.bias",
 	ln2w: "v.patch_norm.2.weight", ln2b: "v.patch_norm.2.bias",
@@ -187,7 +187,7 @@ func loadVision(acc toolbox.Accelerator, cfg *VisionConfig, width int, read visi
 }
 
 // ggufVision reads a Gemma 4 vision projector from a GGUF file, as
-// llama.cpp converts them and Ollama stores them, for a model whose
+// llama.cpp converts them, for a model whose
 // tokenizer has tokens.
 func ggufVision(acc toolbox.Accelerator, path string, width int, tokens []string) (*vision, error) {
 	f, err := gguf.Open(path)

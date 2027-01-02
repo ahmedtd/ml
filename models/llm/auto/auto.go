@@ -1,11 +1,12 @@
-// Package auto loads a chat model from a Hugging Face model directory, or
-// from Ollama's store, whichever of the supported architectures it is.
+// Package auto loads a chat model from a Hugging Face model directory, or from
+// a GGUF file, whichever of the supported architectures it is.
 package auto
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,6 @@ import (
 	"github.com/ahmedtd/ml/models/gemma4"
 	"github.com/ahmedtd/ml/models/hfhub"
 	"github.com/ahmedtd/ml/models/llm"
-	"github.com/ahmedtd/ml/models/ollama"
 	"github.com/ahmedtd/ml/models/qwen3"
 	"github.com/ahmedtd/ml/models/qwen4"
 	"github.com/ahmedtd/ml/toolbox"
@@ -120,13 +120,17 @@ func Arch(dir string) (string, error) {
 
 // Load loads a model onto acc, to chat with: Qwen3, Qwen4 or Gemma 4. name is its
 // directory, or its name in the Hugging Face cache (see hfhub.Resolve), which
-// may be written with an "hf:" prefix, or "ollama:" and its name in Ollama's
-// store (see LoadOllama).
+// may be written with an "hf:" prefix.  It can also be a GGUF file's path, or
+// its name in the cache (see hfhub.File and LoadGGUF).
 func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
-	if rest, ok := strings.CutPrefix(name, "ollama:"); ok {
-		return LoadOllama(acc, rest, opts)
-	}
 	name = strings.TrimPrefix(name, "hf:")
+	if isGGUF(name) {
+		path, err := hfhub.File(name)
+		if err != nil {
+			return nil, err
+		}
+		return LoadGGUF(acc, path, opts)
+	}
 	dir, err := hfhub.Resolve(name)
 	if err != nil {
 		return nil, err
@@ -210,128 +214,96 @@ func Load(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
 	return m, nil
 }
 
-// LoadOllama loads a model from Ollama's store, by its name there, such as
-// "gemma4:12b" (see ollama.ParseName).  Only Gemma 4
-// is supported.  The model chats as it does in Ollama: its system prompt, stop
-// strings and sampling parameters are its Modelfile's, and its chat template
-// is the one Ollama would choose (see ollama.Model.PrefersGGUFTemplate):
-// the Modelfile's, or the GGUF file's, which is taken to be Gemma 4's own.
-// The sampler is the same with thinking or without.  It sees images if
-// the model has a vision projector and Gemma 4's own template.
-func LoadOllama(acc toolbox.Accelerator, name string, opts Options) (*Model, error) {
-	om, err := ollama.Find(name)
+// isGGUF reports whether a model's name is a GGUF file's.
+func isGGUF(name string) bool { return strings.HasSuffix(name, ".gguf") }
+
+// LoadGGUF loads a model from a GGUF file, as llama.cpp converts them.  Only
+// Gemma 4 is supported, and its chat template is taken to be Gemma 4's own.
+// The sampler is the one that the file recommends, or else Gemma 4's, with
+// thinking or without.  The model sees images if there's a vision projector
+// next to the file (see projector).
+func LoadGGUF(acc toolbox.Accelerator, path string, opts Options) (*Model, error) {
+	f, err := gguf.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	f, err := gguf.Open(om.Weights)
-	if err != nil {
-		return nil, err
+	if err := checkGGUF(f); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	arch, _ := f.String("general.architecture")
-	if arch != "gemma4" {
-		f.Close()
-		return nil, fmt.Errorf("%s (%s): architecture %q isn't supported; gemma4 is", om.Name, om.Weights, arch)
-	}
-	tok, bos, err := gemma4.TokenizerGGUF(f)
+	tok, _, err := gemma4.TokenizerGGUF(f)
 	chatTemplate, _ := f.String("tokenizer.chat_template")
 	longest, _ := f.Int(arch + ".context_length")
+	sampler := ggufSampler(f)
 	f.Close()
 	if err != nil {
-		return nil, fmt.Errorf("%s (%s): %w", om.Name, om.Weights, err)
-	}
-	var render func([]llm.Message, []llm.ToolSpec, bool) (string, error)
-	tools, images := true, true
-	if om.PrefersGGUFTemplate(chatTemplate) {
-		// Gemma 4's template, which RenderChat implements, though a
-		// GGUF's may have thinking turned off for good.
-		thinks := strings.Contains(chatTemplate, "enable_thinking")
-		render = func(msgs []llm.Message, tools []llm.ToolSpec, think bool) (string, error) {
-			return gemma4.RenderChat(om.WithSystem(msgs), tools, think && thinks)
-		}
-	} else {
-		tmpl, err := om.ChatTemplate()
-		if err != nil {
-			return nil, err
-		}
-		// Ollama's templates leave <bos> to the tokenizer, as
-		// llama.cpp's add_bos_token says.  Tools aren't supported in
-		// them, or images.
-		tools, images = false, false
-		render = func(msgs []llm.Message, _ []llm.ToolSpec, think bool) (string, error) {
-			s, err := tmpl.Render(msgs, think)
-			return bos + s, err
-		}
-	}
-	sampler, err := ollamaSampler(om.Params)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", om.Name, err)
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if opts.MaxContext, err = opts.maxContext(longest); err != nil {
-		return nil, fmt.Errorf("%s: %w", om.Name, err)
-	}
-
-	g, err := gemma4.LoadGGUF(acc, om.Weights, gemma4.Options{MaxContext: opts.MaxContext, Projector: om.Projector, FP32: opts.FP32})
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	format, err := gemma4.ChatFormat(tok)
 	if err != nil {
-		g.Close()
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	// A file's template may have thinking turned off for good.
+	thinks := strings.Contains(chatTemplate, "enable_thinking")
+	format.Render = func(msgs []llm.Message, tools []llm.ToolSpec, think bool) (string, error) {
+		return gemma4.RenderChat(msgs, tools, think && thinks)
+	}
+
+	g, err := gemma4.LoadGGUF(acc, path, gemma4.Options{MaxContext: opts.MaxContext, Projector: projector(path), FP32: opts.FP32})
+	if err != nil {
 		return nil, err
 	}
-	format.Render = render
-	if !tools {
-		format.Tools = nil
-	}
-	if v := g.Vision(); v != nil && images {
+	if v := g.Vision(); v != nil {
 		format.ImageToken = v.ImageToken
-	}
-	for _, stop := range om.Params.Stop {
-		id, ok := tok.Token(stop)
-		if !ok {
-			g.Close()
-			return nil, fmt.Errorf("%s: stop string %q isn't a token; only tokens are supported", om.Name, stop)
-		}
-		format.Stop = append(format.Stop, id)
 	}
 	return &Model{
 		ChatModel: llm.NewChatModel(g, format),
 		Arch:      arch,
-		Dir:       om.Weights,
+		Dir:       path,
 		sampler:   sampler, noThinkSampler: sampler,
 		close: g.Close,
 	}, nil
 }
 
-// ollamaSampler returns Ollama's sampling for a model with params:
-// Ollama's defaults, overridden by the model's Modelfile.  min_p and other
-// samplers that Sampler doesn't have are rejected unless they're off.
-func ollamaSampler(p ollama.Params) (llm.Sampler, error) {
-	s := llm.Sampler{Temperature: 0.8, TopK: 40, TopP: 0.9, RepeatPenalty: 1, RepeatLastN: 64}
-	if p.Temperature != nil {
-		s.Temperature = *p.Temperature
+// checkGGUF returns an error if LoadGGUF can't load f.
+func checkGGUF(f *gguf.File) error {
+	if arch, _ := f.String("general.architecture"); arch != "gemma4" {
+		return fmt.Errorf("architecture %q isn't supported in GGUF files; gemma4 is", arch)
 	}
-	if p.TopK != nil {
-		s.TopK = *p.TopK
-	}
-	if p.TopP != nil {
-		s.TopP = *p.TopP
-	}
-	if p.RepeatPenalty != nil {
-		s.RepeatPenalty = *p.RepeatPenalty
-	}
-	if p.RepeatLastN != nil {
-		switch n := *p.RepeatLastN; {
-		case n == 0:
-			s.RepeatPenalty = 1 // off, in Ollama
-		default:
-			s.RepeatLastN = n // -1, the whole context, as for Sampler
+	return gemma4.CheckGGUF(f)
+}
+
+// projector returns the vision projector that's in the same directory as a GGUF
+// file, named as Hugging Face's repositories of GGUF files name them, or "" if
+// there's none.
+func projector(path string) string {
+	for _, format := range []string{"F16", "BF16", "F32"} {
+		p := filepath.Join(filepath.Dir(path), "mmproj-"+format+".gguf")
+		if _, err := os.Stat(p); err == nil {
+			return p
 		}
 	}
-	for name, off := range map[string]float64{"min_p": 0, "typical_p": 1, "presence_penalty": 0, "frequency_penalty": 0, "mirostat": 0} {
-		if v, ok := p.Other[name]; ok && v != off {
-			return llm.Sampler{}, fmt.Errorf("parameter %s = %v isn't supported", name, v)
-		}
+	return ""
+}
+
+// ggufSampler returns the sampling that a GGUF file recommends.  What it leaves
+// out is as Gemma 4's generation_config.json has it.
+func ggufSampler(f *gguf.File) llm.Sampler {
+	s := llm.Sampler{Temperature: 1, TopK: 64, TopP: 0.95}
+	// They're float32 in the file, which 0.95 isn't exactly.
+	round := func(x float64) float64 { return math.Round(x*1e6) / 1e6 }
+	if x, ok := f.Float("general.sampling.temp"); ok {
+		s.Temperature = round(x)
 	}
-	return s, nil
+	if n, ok := f.Int("general.sampling.top_k"); ok {
+		s.TopK = n
+	}
+	if x, ok := f.Float("general.sampling.top_p"); ok {
+		s.TopP = round(x)
+	}
+	return s
 }

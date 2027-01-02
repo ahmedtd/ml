@@ -321,7 +321,7 @@ func TestWebUIConversations(t *testing.T) {
 	if second == first {
 		t.Fatal("the new conversation is the old one")
 	}
-	other := ModelRef{backendOllama, "big:70b"}
+	other := ModelRef{backendLocal, "hf:org/big"}
 	if code, text := request(t, "PUT", second+"/model", other); code != 204 {
 		t.Errorf("model: %d %s", code, text)
 	}
@@ -344,7 +344,7 @@ func TestWebUIConversations(t *testing.T) {
 	if want := []ModelRef{testModel, other}; !slices.Equal(slices.Compact(slices.Clone(models.used)), want) {
 		t.Errorf("used %v, want %v", models.used, want)
 	}
-	if code, text := request(t, "GET", s.URL+"/api/models", nil); code != 200 || !strings.Contains(text, `{"backend":"ollama","model":"big:70b"}`) {
+	if code, text := request(t, "GET", s.URL+"/api/models", nil); code != 200 || !strings.Contains(text, `{"backend":"local","model":"hf:org/big"}`) {
 		t.Errorf("models: %d %s", code, text)
 	}
 	if code, _ := request(t, "GET", s.URL+"/api/conversations/nope/events", nil); code != 404 {

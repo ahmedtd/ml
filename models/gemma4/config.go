@@ -197,6 +197,20 @@ func attention(r ropeJSON, kvHeads, headDim int) (Attention, error) {
 	return a, nil
 }
 
+// CheckGGUF returns an error if LoadGGUF can't load f, because it isn't a Gemma
+// 4 model of a supported kind, or its weights are in formats that can't be read.
+func CheckGGUF(f *gguf.File) error {
+	if _, err := ggufConfig(f); err != nil {
+		return err
+	}
+	for name := range f.Tensors {
+		if _, _, err := f.Raw(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ggufConfig reads the config from a GGUF file's metadata, as llama.cpp
 // writes it for Gemma 4.
 func ggufConfig(f *gguf.File) (Config, error) {

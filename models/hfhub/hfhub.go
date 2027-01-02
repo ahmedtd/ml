@@ -73,3 +73,27 @@ func Resolve(name string) (string, error) {
 	}
 	return Snapshot(name)
 }
+
+// File returns the path of a file of a model in the Hugging Face cache, by the
+// model's name and the file's path in it, such as
+// "unsloth/gemma-4-12b-it-GGUF/gemma-4-12b-it-Q4_K_S.gguf".  name can also be
+// the path of a file itself.
+func File(name string) (string, error) {
+	if st, err := os.Stat(name); err == nil && st.Mode().IsRegular() {
+		return name, nil
+	}
+	parts := strings.SplitN(name, "/", 3)
+	if len(parts) != 3 || strings.HasPrefix(name, ".") || !filepath.IsLocal(name) || !filepath.IsLocal(parts[2]) {
+		return "", fmt.Errorf("%s is neither a file nor one of a Hugging Face model, such as unsloth/gemma-4-12b-it-GGUF/gemma-4-12b-it-Q4_K_S.gguf", name)
+	}
+	repo := parts[0] + "/" + parts[1]
+	dir, err := Snapshot(repo)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, parts[2])
+	if _, err := os.Stat(path); err != nil {
+		return "", fmt.Errorf("%s isn't in the Hugging Face cache (hf download %s %s): %w", name, repo, parts[2], err)
+	}
+	return path, nil
+}

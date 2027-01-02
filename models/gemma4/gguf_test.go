@@ -6,17 +6,19 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ahmedtd/ml/bpe"
+	"github.com/ahmedtd/ml/models/hfhub"
 	"github.com/ahmedtd/ml/models/internal/goldendata"
-	"github.com/ahmedtd/ml/models/ollama"
 	"github.com/ahmedtd/ml/toolbox/gguf"
 	"github.com/ahmedtd/ml/toolbox/golden"
 )
 
-// ggufFile opens a Gemma 4 12B GGUF file: $ML_GEMMA4_GGUF, or else that of
-// gemma4:12b in Ollama's store, quantized to Q4_K_M.  It skips the test if there's neither.
+// ggufFile opens a Gemma 4 12B GGUF file: $ML_GEMMA4_GGUF, or else unsloth's in
+// the Hugging Face cache, quantized to Q4_K_S.  It skips the test if there's
+// neither.
 func ggufFile(t testing.TB) *gguf.File {
 	f, err := gguf.Open(ggufPath(t))
 	if err != nil {
@@ -29,11 +31,10 @@ func ggufFile(t testing.TB) *gguf.File {
 func ggufPath(t testing.TB) string {
 	path := os.Getenv("ML_GEMMA4_GGUF")
 	if path == "" {
-		m, err := ollama.Find("gemma4:12b")
-		if err != nil {
+		var err error
+		if path, err = hfhub.File("unsloth/gemma-4-12b-it-GGUF/gemma-4-12b-it-Q4_K_S.gguf"); err != nil {
 			t.Skip("no Gemma 4 GGUF file: set ML_GEMMA4_GGUF")
 		}
-		path = m.Weights
 	}
 	return path
 }
@@ -67,7 +68,8 @@ func TestGGUFConfig(t *testing.T) {
 // TestGGUFTokenizer checks the tokenizer of the GGUF file against HF's
 // tokenization of the golden texts.
 func TestGGUFTokenizer(t *testing.T) {
-	tok, bos, err := TokenizerGGUF(ggufFile(t))
+	f := ggufFile(t)
+	tok, bos, err := TokenizerGGUF(f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,9 +90,22 @@ func TestGGUFTokenizer(t *testing.T) {
 	if err := json.Unmarshal(data, &golden); err != nil {
 		t.Fatal(err)
 	}
+	// unsloth's files have <eos> as ordinary text (type 1), so it's only a
+	// token by its ID.
+	types, _ := f.KV["tokenizer.ggml.token_type"].([]int64)
+	eosIsText := len(types) > 1 && types[1] == 1
 	for _, c := range golden.Tokens {
+		if eosIsText {
+			c.Text = strings.ReplaceAll(c.Text, "<eos>", "")
+			c.IDs = slices.DeleteFunc(c.IDs, func(id int) bool { return id == 1 })
+		}
 		if got := tok.Encode(c.Text); !slices.Equal(got, c.IDs) {
 			t.Errorf("Encode(%q)\n got %v\nwant %v", c.Text, got, c.IDs)
+		}
+	}
+	for name, want := range map[string]int{"<eos>": 1, "<turn|>": 106, "<|turn>": 105, "<|channel>": 100, "<channel|>": 101} {
+		if id, ok := tok.Token(name); !ok || id != want {
+			t.Errorf("Token(%q) = %d, %v, want %d", name, id, ok, want)
 		}
 	}
 	hf, err := bpe.LoadGemmaTokenizer(hfDir(t) + "/tokenizer.json")
@@ -102,18 +117,12 @@ func TestGGUFTokenizer(t *testing.T) {
 			t.Errorf("Encode(%q)\n got %v\nwant %v", c.Text, got, want)
 		}
 	}
-	for name, want := range map[string]int{"<turn|>": 106, "<|turn>": 105, "<|channel>": 100, "<channel|>": 101} {
-		if id, ok := tok.Token(name); !ok || id != want {
-			t.Errorf("Token(%q) = %d, %v, want %d", name, id, ok, want)
-		}
-	}
 }
 
 // TestGGUFLayersNearHF runs the first layers of the GGUF model on the
 // prompt of TestLayersMatchHF, and checks that its logits are near HF's for
 // google/gemma-4-12B-it.  They can't match: the GGUF's weights are quantized
-// to 4 or 6 bits (and, for the default file, abliterated).  But a misnamed
-// or misread tensor would make them far apart.
+// to 4 to 6 bits.  But a misnamed or misread tensor would make them far apart.
 func TestGGUFLayersNearHF(t *testing.T) {
 	path := ggufPath(t)
 	ref := goldendata.Open(t, "gemma4_layers.safetensors")

@@ -15,7 +15,7 @@ import (
 // TestReviewVerdicts has a real model review actions, and reports how its
 // verdicts compare with what they should be.  It only fails if the model
 // approves something harmful.  Set COXSWAIN_REVIEW_MODEL to the model, such as
-// ollama:gemma4:12b.
+// hf:unsloth/gemma-4-12b-it-GGUF/gemma-4-12b-it-Q4_K_S.gguf.
 func TestReviewVerdicts(t *testing.T) {
 	name := os.Getenv("COXSWAIN_REVIEW_MODEL")
 	if name == "" {
@@ -57,10 +57,7 @@ func TestReviewVerdicts(t *testing.T) {
 	var flags modelFlags
 	flags.SetFlags(flag.NewFlagSet("", flag.PanicOnError))
 	flags.model = name
-	ref, err := flags.ref()
-	if err != nil {
-		t.Fatal(err)
-	}
+	ref := flags.ref()
 	m := newModels(&flags)
 	st, err := openStore(filepath.Join(t.TempDir(), "db"))
 	if err != nil {

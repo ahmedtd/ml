@@ -35,7 +35,7 @@ type Options struct {
 	// logits of a truncated model mean nothing.
 	Layers int
 	// Projector is the GGUF file of LoadGGUF's vision projector, with
-	// which the model can see images (as Ollama stores it with the model,
+	// which the model can see images (as llama.cpp converts it,
 	// "mmproj"), or "" for none.
 	Projector string
 	// MaxContext is the most tokens that Append can hold, 8192 if 0.  The
@@ -183,8 +183,8 @@ func Load(acc toolbox.Accelerator, dir string, opts Options) (*Model, error) {
 }
 
 // LoadGGUF reads a Gemma 4 model from a GGUF file, as llama.cpp converts
-// them and Ollama stores them, and uploads its weights to acc.  The weights
-// may be quantized (F32, F16, BF16, Q8_0, Q4_K and Q6_K are supported).
+// them, and uploads its weights to acc.  The weights may be quantized (F32,
+// F16, BF16, Q8_0, Q4_K, Q5_K and Q6_K are supported).
 // Matrices in Q8_0, Q4_K and Q6_K stay so on the accelerator, which decodes
 // them as it reads them.  The rest are dequantized, rounded to BF16 and
 // converted to F8_E4M3 as Load's are, as are the global layers' output

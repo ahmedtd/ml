@@ -13,39 +13,30 @@ import (
 
 	"github.com/ahmedtd/ml/models/llm"
 	"github.com/ahmedtd/ml/models/llm/auto"
-	"github.com/ahmedtd/ml/models/llm/ollamachat"
 	"github.com/ahmedtd/ml/toolbox"
 	"github.com/ahmedtd/ml/toolbox/accel"
-	olapi "github.com/ollama/ollama/api"
 )
 
-// The backends that models run on.
-const (
-	backendOllama = "ollama" // an Ollama server, through its API
-	backendLocal  = "local"  // this repo's models, in this process
-)
+// backendLocal is the backend that models run on: this repo's models, in this
+// process.  It's the only one for now.
+const backendLocal = "local"
 
 // ModelRef names a model, and the backend that it runs on.
 type ModelRef struct {
 	Backend string `json:"backend"`
-	// Model is the model's name on the Ollama server, or with backendLocal,
-	// a name as auto.Load takes it: "hf:" and a Hugging Face model's, or
-	// "ollama:" and one in Ollama's store, or a model's directory.
+	// Model is a name as auto.Load takes it: "hf:" and a Hugging Face
+	// model's, or a GGUF file's in one, or the path of a model's directory or
+	// GGUF file.
 	Model string `json:"model"`
-}
-
-// hasStore reports whether a local model's name says where it's from.
-func hasStore(name string) bool {
-	return strings.HasPrefix(name, "hf:") || strings.HasPrefix(name, "ollama:")
 }
 
 // canonical returns r with the "hf:" prefix that auto.Load lets a Hugging Face
 // model's name go without, so that each model has one name.
 func (r ModelRef) canonical() ModelRef {
-	if r.Backend != backendLocal || r.Model == "" || hasStore(r.Model) {
+	if r.Backend != backendLocal || r.Model == "" || strings.HasPrefix(r.Model, "hf:") {
 		return r
 	}
-	if st, err := os.Stat(r.Model); err == nil && st.IsDir() {
+	if _, err := os.Stat(r.Model); err == nil {
 		return r
 	}
 	r.Model = "hf:" + r.Model
@@ -55,24 +46,20 @@ func (r ModelRef) canonical() ModelRef {
 func (r ModelRef) String() string { return r.Backend + " " + r.Model }
 
 // ParseModelRef parses a ModelRef as String writes it.  The backend may be
-// left out, if it's defaultBackend, or if the name can only be a local model's.
-func ParseModelRef(s, defaultBackend string) (ModelRef, error) {
+// left out.
+func ParseModelRef(s string) (ModelRef, error) {
 	f := strings.Fields(s)
 	switch {
-	case len(f) == 1 && f[0] != backendOllama && f[0] != backendLocal:
-		if hasStore(f[0]) {
-			defaultBackend = backendLocal
-		}
-		return ModelRef{defaultBackend, f[0]}.canonical(), nil
-	case len(f) == 2 && (f[0] == backendOllama || f[0] == backendLocal):
+	case len(f) == 1 && f[0] != backendLocal:
+		return ModelRef{backendLocal, f[0]}.canonical(), nil
+	case len(f) == 2 && f[0] == backendLocal:
 		return ModelRef{f[0], f[1]}.canonical(), nil
 	}
-	return ModelRef{}, fmt.Errorf("a model is written [%s|%s] <name>, not %q", backendLocal, backendOllama, s)
+	return ModelRef{}, fmt.Errorf("a model is written [%s] <name>, not %q", backendLocal, s)
 }
 
 // modelFlags say which model new conversations use, and how models run.
 type modelFlags struct {
-	backend    string
 	model      string
 	think      bool
 	maxTokens  int
@@ -87,8 +74,7 @@ type modelFlags struct {
 }
 
 func (c *modelFlags) SetFlags(f *flag.FlagSet) {
-	f.StringVar(&c.backend, "backend", backendLocal, `where new conversations' model runs: "local", on the GPU with this repo's models, or "ollama", through an Ollama server's API`)
-	f.StringVar(&c.model, "model", "", `new conversations' model: with -backend local, hf:<name> for one from Hugging Face, or ollama:<name> for one in Ollama's store (default "hf:Qwen/Qwen3-4B"); with -backend ollama, its name on the server (default "gemma4:12b")`)
+	f.StringVar(&c.model, "model", "hf:Qwen/Qwen3-4B", "new conversations' model: hf:<org>/<name> for one in the Hugging Face cache, hf:<org>/<name>/<file>.gguf for a GGUF file there, or the path of a model's directory or GGUF file")
 	f.BoolVar(&c.think, "think", true, "let models reason before they answer, if they can")
 	f.IntVar(&c.maxTokens, "max-tokens", 0, "the most tokens in a reply; 0 is as many as fit in the context")
 	f.IntVar(&c.maxContext, "context", 0, "the most tokens in a chat, with local models; 0 is as many as the model is made for")
@@ -101,18 +87,8 @@ func (c *modelFlags) SetFlags(f *flag.FlagSet) {
 }
 
 // ref is the model for new conversations.
-func (c *modelFlags) ref() (ModelRef, error) {
-	r := ModelRef{c.backend, c.model}
-	switch {
-	case r.Backend != backendOllama && r.Backend != backendLocal:
-		return r, fmt.Errorf("unknown -backend %q", r.Backend)
-	case r.Model != "":
-	case r.Backend == backendOllama:
-		r.Model = "gemma4:12b"
-	default:
-		r.Model = "hf:Qwen/Qwen3-4B"
-	}
-	return r.canonical(), nil
+func (c *modelFlags) ref() ModelRef {
+	return ModelRef{backendLocal, c.model}.canonical()
 }
 
 // backend is a model that's ready to chat.
@@ -259,21 +235,6 @@ func (m *models) acquire(ctx context.Context, ref ModelRef) (*backend, func(), e
 	}
 	release := func() {}
 	switch ref.Backend {
-	case backendOllama:
-		oc, info, err := m.ollama(ctx, ref)
-		if err != nil {
-			return nil, nil, err
-		}
-		b.opts.Sampler = info.Sampler
-		if !info.Thinking {
-			b.opts.Think = false
-		}
-		if !info.Tools {
-			b.tools = nil
-		}
-		b.vision, b.maxContext = info.Vision, info.MaxContext
-		b.chatter = oc
-
 	case backendLocal:
 		select {
 		case m.turn <- struct{}{}:
@@ -348,24 +309,8 @@ func (m *models) load(ref ModelRef) error {
 	return nil
 }
 
-func (m *models) ollama(ctx context.Context, ref ModelRef) (*ollamachat.Chatter, *ollamachat.Info, error) {
-	client, err := olapi.ClientFromEnvironment()
-	if err != nil {
-		return nil, nil, fmt.Errorf("while creating Ollama client: %w", err)
-	}
-	oc := ollamachat.New(client, ref.Model)
-	info, err := oc.Info(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("while getting the model's details: %w", err)
-	}
-	return oc, info, nil
-}
-
 func (m *models) check(ctx context.Context, ref ModelRef) error {
 	switch ref.Backend {
-	case backendOllama:
-		_, _, err := m.ollama(ctx, ref)
-		return err
 	case backendLocal:
 		return auto.Check(ref.Model)
 	}
@@ -399,16 +344,6 @@ func (m *models) available(ctx context.Context) []ModelRef {
 	var refs []ModelRef
 	for _, name := range auto.Available() {
 		refs = append(refs, ModelRef{backendLocal, name})
-	}
-	// There may be no server.
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	if client, err := olapi.ClientFromEnvironment(); err == nil {
-		if list, err := client.List(ctx); err == nil {
-			for _, om := range list.Models {
-				refs = append(refs, ModelRef{backendOllama, om.Name})
-			}
-		}
 	}
 	return refs
 }

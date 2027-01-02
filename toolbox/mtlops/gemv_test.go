@@ -92,7 +92,7 @@ func BenchmarkDensePrefill(b *testing.B) {
 }
 
 // BenchmarkGemvToken times the matrix-vector products of a step of Gemma 4
-// 12B, from Ollama's GGUF file (gemma4:12b), with the shapes and formats of
+// 12B, from a GGUF file quantized to Q4_K_M, with the shapes and formats of
 // its weights.  It reports the time per token, and the rate at which the
 // products read the weights.
 func BenchmarkGemvToken(b *testing.B) {

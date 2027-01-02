@@ -111,7 +111,7 @@ func (f *fakeModels) toolsFor(ref ModelRef) (tools []Tool, known bool) {
 func (f *fakeModels) context(ref ModelRef) (most, compactAt int) { return f.max, f.compactAt }
 
 func (f *fakeModels) available(ctx context.Context) []ModelRef {
-	return []ModelRef{{backendLocal, "hf:org/small"}, {backendOllama, "big:70b"}}
+	return []ModelRef{{backendLocal, "hf:org/small"}, {backendLocal, "hf:org/big"}}
 }
 
 // testConversation returns a conversation with chatter that isn't saved, and

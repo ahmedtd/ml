@@ -220,13 +220,13 @@ func TestTUIModel(t *testing.T) {
 		m = next.(Model)
 		return ansi.Strip(m.View().Content)
 	}
-	if v := run("/model"); !strings.Contains(v, "local hf:org/small") || !strings.Contains(v, "ollama big:70b") {
+	if v := run("/model"); !strings.Contains(v, "local hf:org/small") || !strings.Contains(v, "local hf:org/big") {
 		t.Errorf("/model shows\n%s", v)
 	}
-	if v := run("/model ollama big:70b"); !strings.Contains(v, "the model is now ollama big:70b") || m.convo.Snapshot().Model != (ModelRef{backendOllama, "big:70b"}) {
-		t.Errorf("/model ollama big:70b shows\n%s", v)
+	if v := run("/model hf:org/big"); !strings.Contains(v, "the model is now local hf:org/big") || m.convo.Snapshot().Model != (ModelRef{backendLocal, "hf:org/big"}) {
+		t.Errorf("/model hf:org/big shows\n%s", v)
 	}
-	if v := run("/model local missing"); !strings.Contains(v, "no such model") || m.convo.Snapshot().Model.Model != "big:70b" {
+	if v := run("/model local missing"); !strings.Contains(v, "no such model") || m.convo.Snapshot().Model.Model != "hf:org/big" {
 		t.Errorf("/model local missing shows\n%s", v)
 	}
 }

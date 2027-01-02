@@ -98,7 +98,7 @@ func TestSessionsSaved(t *testing.T) {
 	if before.SaveErr != nil {
 		t.Fatal(before.SaveErr)
 	}
-	if err := s.SetModel(context.Background(), c, ModelRef{backendOllama, "big:70b"}); err != nil {
+	if err := s.SetModel(context.Background(), c, ModelRef{backendLocal, "hf:org/big"}); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -118,7 +118,7 @@ func TestSessionsSaved(t *testing.T) {
 	if !reflect.DeepEqual(after.Messages, before.Messages) {
 		t.Errorf("messages\n%+v\nwant\n%+v", after.Messages, before.Messages)
 	}
-	if after.System != "Be brief." || !after.Started || after.Model != (ModelRef{backendOllama, "big:70b"}) {
+	if after.System != "Be brief." || !after.Started || after.Model != (ModelRef{backendLocal, "hf:org/big"}) {
 		t.Errorf("state %+v", after)
 	}
 	if !bytes.Equal(after.Messages[0].Images[0], png) {
@@ -183,19 +183,22 @@ func TestEmptySystemPrompt(t *testing.T) {
 
 func TestParseModelRef(t *testing.T) {
 	dir := t.TempDir()
+	file := filepath.Join(dir, "model.gguf")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for s, want := range map[string]ModelRef{
-		"hf:Qwen/Qwen3-4B":        {backendLocal, "hf:Qwen/Qwen3-4B"},
-		"ollama:gemma4:12b":       {backendLocal, "ollama:gemma4:12b"},
-		" gemma4:12b ":            {backendOllama, "gemma4:12b"},
-		"ollama gemma4:12b":       {backendOllama, "gemma4:12b"},
-		"local Qwen/Qwen3-4B":     {backendLocal, "hf:Qwen/Qwen3-4B"},
-		"local ollama:gemma4:12b": {backendLocal, "ollama:gemma4:12b"},
-		"local " + dir:            {backendLocal, dir},
-		"ollama":                  {},
-		"a b":                     {},
-		"":                        {},
+		"hf:Qwen/Qwen3-4B":    {backendLocal, "hf:Qwen/Qwen3-4B"},
+		" Qwen/Qwen3-4B ":     {backendLocal, "hf:Qwen/Qwen3-4B"},
+		"local Qwen/Qwen3-4B": {backendLocal, "hf:Qwen/Qwen3-4B"},
+		"org/repo/model.gguf": {backendLocal, "hf:org/repo/model.gguf"},
+		"local " + dir:        {backendLocal, dir},
+		file:                  {backendLocal, file},
+		"local":               {},
+		"a b":                 {},
+		"":                    {},
 	} {
-		got, err := ParseModelRef(s, backendOllama)
+		got, err := ParseModelRef(s)
 		if got != want || (err == nil) != (want != ModelRef{}) {
 			t.Errorf("ParseModelRef(%q) = %+v, %v", s, got, err)
 		}
@@ -204,11 +207,8 @@ func TestParseModelRef(t *testing.T) {
 
 func TestDefaultModel(t *testing.T) {
 	for args, want := range map[string]ModelRef{
-		"":                                  {backendLocal, "hf:Qwen/Qwen3-4B"},
-		"-model Qwen/Qwen3-8B":              {backendLocal, "hf:Qwen/Qwen3-8B"},
-		"-model ollama:gemma4:12b":          {backendLocal, "ollama:gemma4:12b"},
-		"-backend ollama":                   {backendOllama, "gemma4:12b"},
-		"-backend ollama -model qwen3:0.6b": {backendOllama, "qwen3:0.6b"},
+		"":                     {backendLocal, "hf:Qwen/Qwen3-4B"},
+		"-model Qwen/Qwen3-8B": {backendLocal, "hf:Qwen/Qwen3-8B"},
 	} {
 		var c modelFlags
 		f := flag.NewFlagSet("", flag.ContinueOnError)
@@ -216,8 +216,8 @@ func TestDefaultModel(t *testing.T) {
 		if err := f.Parse(strings.Fields(args)); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := c.ref(); got != want || err != nil {
-			t.Errorf("%q: %v, %v, want %v", args, got, err, want)
+		if got := c.ref(); got != want {
+			t.Errorf("%q: %v, want %v", args, got, want)
 		}
 	}
 }

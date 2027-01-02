@@ -49,7 +49,7 @@ conversations and back, and Ctrl+N starts a new one.  PgUp, PgDn and the
 mouse wheel scroll.  Ctrl+O opens the system
 prompt and the tools, to edit the prompt if the conversation hasn't started.
 Ctrl+Y allows what the model wants to do, when it asks, and Ctrl+X denies it.  There are commands too:
-/model [local|ollama] <name>, /model, which lists them, /image <file>, /clear, and /compact [focus], which replaces the start of the
+/model <name>, /model, which lists them, /image <file>, /clear, and /compact [focus], which replaces the start of the
 conversation with a summary, for the model.  The bar shows how near it is to
 that being done by itself.
 
@@ -554,7 +554,7 @@ func (m *Model) command(input string) tea.Cmd {
 			m.notice = "looking for models…"
 			return func() tea.Msg { return modelsMsg{sessions.models.available(context.Background())} }
 		}
-		ref, err := ParseModelRef(arg, m.snap.Model.Backend)
+		ref, err := ParseModelRef(arg)
 		if err != nil {
 			m.err = err
 			return nil
@@ -562,7 +562,7 @@ func (m *Model) command(input string) tea.Cmd {
 		m.notice = "checking the model…"
 		return func() tea.Msg { return setModelMsg{ref, sessions.SetModel(context.Background(), convo, ref)} }
 	default:
-		m.err = fmt.Errorf("unknown command %s: there are /model [local|ollama] <name>, or /model to list them; /image <file>, which sends an image with the next message; /clear, which unsends them; and /compact [focus], which replaces the start of the conversation with a summary, for the model", name)
+		m.err = fmt.Errorf("unknown command %s: there are /model <name>, or /model to list them; /image <file>, which sends an image with the next message; /clear, which unsends them; and /compact [focus], which replaces the start of the conversation with a summary, for the model", name)
 	}
 	return nil
 }

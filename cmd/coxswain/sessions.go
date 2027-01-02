@@ -29,16 +29,12 @@ func (c *sessionFlags) SetFlags(f *flag.FlagSet) {
 
 // open returns the Sessions that the flags describe.  They must be closed.
 func (c *sessionFlags) open() (*Sessions, error) {
-	ref, err := c.models.ref()
-	if err != nil {
-		return nil, err
-	}
 	st, err := openStore(c.db)
 	if err != nil {
 		return nil, err
 	}
 	m := newModels(&c.models)
-	s, err := newSessions(m, st, ref)
+	s, err := newSessions(m, st, c.models.ref())
 	if err != nil {
 		st.close()
 		return nil, err

@@ -3,12 +3,12 @@ package gemma4
 import (
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/ahmedtd/ml/models/internal/goldendata"
 	"github.com/ahmedtd/ml/models/llm"
-	"github.com/ahmedtd/ml/models/ollama"
 	"github.com/ahmedtd/ml/toolbox/array"
 	"github.com/ahmedtd/ml/toolbox/golden"
 )
@@ -196,20 +196,21 @@ func TestVisionMatchesHF(t *testing.T) {
 	}
 }
 
-// TestGGUFVision checks the vision projector of Ollama's gemma4:12b against
-// HF's embeddings of the image: they're the same weights, differently
+// TestGGUFVision checks the vision projector next to the GGUF file of ggufPath,
+// mmproj-F16.gguf, against HF's embeddings of the image: they're the same weights, differently
 // stored.
 func TestGGUFVision(t *testing.T) {
 	ref := goldendata.Open(t, "gemma4_vision.safetensors")
-	om, err := ollama.Find("gemma4:12b")
-	if err != nil || om.Projector == "" {
-		t.Skip("no gemma4:12b in Ollama's store")
+	path := ggufPath(t)
+	projector := filepath.Join(filepath.Dir(path), "mmproj-F16.gguf")
+	if _, err := os.Stat(projector); err != nil {
+		t.Skip("no vision projector: ", err)
 	}
 	acc := golden.Accelerators(t)["wgpu"]
 	if acc == nil {
 		t.Skip("no GPU")
 	}
-	m, err := LoadGGUF(acc, om.Weights, Options{Layers: 1, Projector: om.Projector, FP32: true})
+	m, err := LoadGGUF(acc, path, Options{Layers: 1, Projector: projector, FP32: true})
 	if err != nil {
 		t.Fatal(err)
 	}

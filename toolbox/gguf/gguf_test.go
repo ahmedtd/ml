@@ -115,6 +115,21 @@ func q4K(sc, m [8]uint8, q []uint8) ([]byte, []float32) {
 	return b, want
 }
 
+// q5K is q4K for a Q5_K block, whose values are 5 bits.
+func q5K(sc, m [8]uint8, q []uint8) ([]byte, []float32) {
+	low := make([]uint8, 256)
+	for n := range q {
+		low[n] = q[n] & 0xf
+	}
+	q4, want := q4K(sc, m, low)
+	high := make([]byte, 32)
+	for n := range q {
+		high[n%32] |= (q[n] >> 4) << (n / 32)
+		want[n] = float32(sc[n/32])*float32(q[n]) - 0.5*float32(m[n/32])
+	}
+	return slices.Concat(q4[:16], high, q4[16:]), want
+}
+
 // q6K encodes a Q6_K block from 16 scales and 256 6-bit values, for d = 0.5.
 func q6K(sc [16]int8, q []uint8) ([]byte, []float32) {
 	b := make([]byte, 210)
@@ -166,8 +181,8 @@ func TestRead(t *testing.T) {
 	w.tensor("q8", Q8_0, []int{32}, q8)
 
 	// Two rows of two blocks each.
-	var q4, q6 []byte
-	var wantQ4, wantQ6 []float32
+	var q4, q5, q6 []byte
+	var wantQ4, wantQ5, wantQ6 []float32
 	for range 4 {
 		var sc, m [8]uint8
 		for j := range 8 {
@@ -180,6 +195,12 @@ func TestRead(t *testing.T) {
 		b, want := q4K(sc, m, q)
 		q4, wantQ4 = append(q4, b...), append(wantQ4, want...)
 
+		for i := range q {
+			q[i] = uint8(rng.IntN(32))
+		}
+		b, want = q5K(sc, m, q)
+		q5, wantQ5 = append(q5, b...), append(wantQ5, want...)
+
 		var sc6 [16]int8
 		for j := range sc6 {
 			sc6[j] = int8(rng.IntN(256) - 128)
@@ -191,6 +212,7 @@ func TestRead(t *testing.T) {
 		q6, wantQ6 = append(q6, b...), append(wantQ6, want...)
 	}
 	w.tensor("q4", Q4_K, []int{512, 2}, q4)
+	w.tensor("q5", Q5_K, []int{512, 2}, q5)
 	w.tensor("q6", Q6_K, []int{512, 2}, q6)
 
 	f, err := Open(w.write(t))
@@ -221,7 +243,7 @@ func TestRead(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		want []float32
-	}{{"f32", f32}, {"f16", wantF16}, {"q8", wantQ8}, {"q4", wantQ4}, {"q6", wantQ6}} {
+	}{{"f32", f32}, {"f16", wantF16}, {"q8", wantQ8}, {"q4", wantQ4}, {"q5", wantQ5}, {"q6", wantQ6}} {
 		got, _, err := f.ReadF32(c.name)
 		if err != nil {
 			t.Fatal(err)

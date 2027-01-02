@@ -97,6 +97,8 @@ func (t Type) layout() (values, bytes int, ok bool) {
 		return 32, 34, true
 	case Q4_K:
 		return 256, 144, true
+	case Q5_K:
+		return 256, 176, true
 	case Q6_K:
 		return 256, 210, true
 	}
